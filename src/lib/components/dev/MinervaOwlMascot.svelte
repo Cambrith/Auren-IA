@@ -5,7 +5,7 @@
 	 * Mascote oficial da Minerva Dev (arte definitiva sem acessórios).
 	 * Aparece exclusivamente ao iniciar um novo chat, empoleirada na borda do composer
 	 * com pouso suave, respiração orgânica, aura ciano sutil, inclinação atenta ao digitar
-	 * e reverência/saudação discreta ao clicar.
+	 * e leve movimento animado ao clicar (sem texto).
 	 */
 	export let state: 'idle' | 'listening' | 'happy' = 'idle';
 	export let size = 104;
@@ -14,35 +14,24 @@
 	let landed = false;
 	let hovered = false;
 	let saluting = false;
-	let chirpText = '';
-	let chirpIdx = 0;
-
 	let saluteTimer: ReturnType<typeof setTimeout> | null = null;
-	let chirpTimer: ReturnType<typeof setTimeout> | null = null;
-
-	const CHIRPS = [
-		'Às suas ordens, Mestre.',
-		'Pronta para servir.',
-		'Em vigília no projeto.',
-		'Modo Harmonia ativo.'
-	];
 
 	$: isListening = state === 'listening';
 
 	function handleClick() {
 		if (!interactive) return;
-		saluting = true;
 		if (saluteTimer) clearTimeout(saluteTimer);
+		if (saluting) {
+			saluting = false;
+			requestAnimationFrame(() => {
+				saluting = true;
+			});
+		} else {
+			saluting = true;
+		}
 		saluteTimer = setTimeout(() => {
 			saluting = false;
 		}, 650);
-
-		chirpText = CHIRPS[chirpIdx % CHIRPS.length];
-		chirpIdx += 1;
-		if (chirpTimer) clearTimeout(chirpTimer);
-		chirpTimer = setTimeout(() => {
-			chirpText = '';
-		}, 2400);
 	}
 
 	onMount(() => {
@@ -53,7 +42,6 @@
 
 	onDestroy(() => {
 		if (saluteTimer) clearTimeout(saluteTimer);
-		if (chirpTimer) clearTimeout(chirpTimer);
 	});
 </script>
 
@@ -71,14 +59,6 @@
 	on:mouseleave={() => (hovered = false)}
 	on:click={handleClick}
 >
-	{#if chirpText}
-		<span
-			class="minerva-chirp pointer-events-none absolute -top-7 right-0 z-30 whitespace-nowrap rounded-full border border-sky-400/30 bg-[#0d1727]/95 px-2.5 py-1 text-[11px] font-medium text-sky-200 shadow-lg backdrop-blur-md"
-		>
-			{chirpText}
-		</span>
-	{/if}
-
 	<!-- Aura ciano sutil abaixo das garras pousadas na borda do composer -->
 	<span class="minerva-perch-glow pointer-events-none absolute bottom-0 left-1/2 -translate-x-1/2 h-3.5 w-14 rounded-full" aria-hidden="true"></span>
 
@@ -136,9 +116,6 @@
 		animation: minerva-salute 620ms cubic-bezier(0.34, 1.56, 0.64, 1);
 		filter: drop-shadow(0 10px 24px rgba(89, 224, 243, 0.55));
 	}
-	.minerva-chirp {
-		animation: minerva-chirp-in 200ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
-	}
 
 	@keyframes minerva-breathe {
 		0%,
@@ -153,24 +130,17 @@
 		0% {
 			transform: translateY(0) rotate(0deg) scale(1);
 		}
-		30% {
-			transform: translateY(2px) rotate(-8deg) scale(0.97, 0.96);
+		28% {
+			transform: translateY(1.5px) rotate(-5.5deg) scale(0.985, 0.97);
 		}
-		65% {
-			transform: translateY(-5px) rotate(2deg) scale(1.03);
+		62% {
+			transform: translateY(-4px) rotate(2.5deg) scale(1.025);
+		}
+		82% {
+			transform: translateY(-1px) rotate(-1deg) scale(1.005);
 		}
 		100% {
 			transform: translateY(0) rotate(0deg) scale(1);
-		}
-	}
-	@keyframes minerva-chirp-in {
-		from {
-			opacity: 0;
-			transform: translateY(5px) scale(0.95);
-		}
-		to {
-			opacity: 1;
-			transform: translateY(0) scale(1);
 		}
 	}
 	@media (prefers-reduced-motion: reduce) {

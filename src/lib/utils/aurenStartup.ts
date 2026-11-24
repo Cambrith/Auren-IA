@@ -5,11 +5,30 @@ function nextFrame() {
 	return new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 }
 
+async function waitFontsReady(timeoutMs = 1200): Promise<void> {
+	const fontsReady = document.fonts?.ready;
+	if (!fontsReady) return;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([
+			fontsReady.catch(() => undefined),
+			new Promise<void>((resolve) => {
+				timer = setTimeout(resolve, timeoutMs);
+			})
+		]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
 export async function stableAurenLayout() {
-	await document.fonts.ready;
+	await waitFontsReady();
 	let previous = '';
 	let stable = 0;
-	while (stable < 4) {
+	let frames = 0;
+	const maxFrames = 30;
+	while (stable < 4 && frames < maxFrames) {
+		frames += 1;
 		await nextFrame();
 		const geometry = ['#sidebar', '.lunvri-controls', '#chat-input', '#main-content'].map((selector) => {
 			const box = document.querySelector(selector)?.getBoundingClientRect();

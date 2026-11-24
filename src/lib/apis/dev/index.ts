@@ -1,5 +1,26 @@
 import { WEBUI_API_BASE_URL } from '$lib/constants';
 
+export interface DevModelModalities {
+	text: boolean;
+	image: boolean;
+	audio: boolean;
+	video: boolean;
+}
+
+export interface DevMediaAttachment {
+	id: string;
+	name: string;
+	kind: 'image' | 'video' | 'audio';
+	mime_type: string;
+	url: string;
+	size?: number;
+}
+
+export interface DevToolImage {
+	url: string;
+	label?: string;
+}
+
 export interface DevModeInfo {
 	id: string;
 	label: string;
@@ -7,6 +28,7 @@ export interface DevModeInfo {
 	model: string;
 	model_name: string;
 	fallbacks: string[];
+	modalities?: DevModelModalities;
 }
 
 export interface DevModelInfo {
@@ -14,6 +36,7 @@ export interface DevModelInfo {
 	name: string;
 	provider_id: string;
 	provider_name: string;
+	modalities?: DevModelModalities;
 }
 
 export interface DevProviderInfo {
@@ -27,6 +50,7 @@ export interface DevStatusResponse {
 	claude_installed: boolean;
 	active_model: string;
 	active_model_name: string;
+	active_model_modalities?: DevModelModalities;
 	active_mode: string | null;
 	providers: DevProviderInfo[];
 	modes: DevModeInfo[];
@@ -135,7 +159,7 @@ export interface DevStreamHandlers {
 		summary: string;
 		input?: Record<string, any>;
 	}) => void;
-	onToolResult?: (data: { text: string; is_error: boolean }) => void;
+	onToolResult?: (data: { text: string; is_error: boolean; images?: DevToolImage[] }) => void;
 	onResult?: (data: {
 		session_id: string | null;
 		text: string;
@@ -177,6 +201,7 @@ export async function setDevMode(
 	mode: string | null;
 	model: string;
 	model_name: string;
+	modalities?: DevModelModalities;
 	message: string;
 }> {
 	const res = await fetch(`${WEBUI_API_BASE_URL}/dev/mode`, {
@@ -203,6 +228,21 @@ export async function listDevDirs(token: string, path?: string): Promise<DevDirs
 	return res.json();
 }
 
+export async function pickDevDirectory(
+	token: string,
+	payload?: { start_dir?: string; title?: string }
+): Promise<{ path: string; cancelled: boolean }> {
+	const res = await fetch(`${WEBUI_API_BASE_URL}/dev/pick-dir`, {
+		method: 'POST',
+		headers: authHeaders(token),
+		body: JSON.stringify(payload || {})
+	});
+	if (!res.ok) {
+		throw new Error('Falha ao abrir seletor de pastas do dispositivo.');
+	}
+	return res.json();
+}
+
 export async function listDevSessions(
 	token: string,
 	cwd?: string
@@ -216,6 +256,24 @@ export async function listDevSessions(
 		throw new Error('Falha ao listar sessões.');
 	}
 	return res.json();
+}
+
+export async function uploadDevMedia(token: string, file: File): Promise<DevMediaAttachment> {
+	const formData = new FormData();
+	formData.append('file', file);
+	const res = await fetch(`${WEBUI_API_BASE_URL}/dev/media/upload`, {
+		method: 'POST',
+		headers: {
+			Accept: 'application/json',
+			...(token ? { Authorization: `Bearer ${token}` } : {})
+		},
+		body: formData
+	});
+	const body = await res.json().catch(() => ({}));
+	if (!res.ok) {
+		throw new Error(body.detail || 'Falha ao enviar arquivo de mídia.');
+	}
+	return body;
 }
 
 export async function stopDevRun(token: string, runId: string): Promise<void> {
@@ -524,6 +582,7 @@ export async function streamDevChat(
 		effort?: string | null;
 		extra_dirs?: string[];
 		run_id?: string;
+		media?: DevMediaAttachment[];
 	},
 	handlers: DevStreamHandlers,
 	signal?: AbortSignal

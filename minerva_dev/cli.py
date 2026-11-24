@@ -16,7 +16,9 @@ from rich.table import Table
 from . import __version__
 from .claude_harness import launch_native_claude_tui, run_minerva_turn
 from .fcc_bridge import (
+    DEFAULT_FCC_TOKEN,
     DEFAULT_FCC_URL,
+    DEFAULT_MINERVA_MODE,
     FREE_PROVIDER_PRESETS,
     MINERVA_DEV_MODES,
     FccStatus,
@@ -281,7 +283,7 @@ def handle_slash_command(raw_input: str, state: ReplState) -> str:
             console.print(table)
             console.print("  [minerva.muted]Para trocar: /modelo <id_do_modelo>[/]")
             return "handled"
-        ok, msg = apply_fcc_config({"MODEL": arg}, base_url=state.fcc_url)
+        ok, msg = apply_fcc_config({"MODEL": arg, "MODEL_FALLBACKS": ""}, base_url=state.fcc_url)
         if ok:
             state.model = arg
             print_info(f"Modelo alterado para {arg}.")
@@ -323,6 +325,10 @@ def main(argv: list[str] | None = None) -> int:
             selected_model = primary
         else:
             print_error(msg)
+    elif not selected_model and status.online and not status.active_model:
+        ok, primary, _msg = apply_minerva_mode(DEFAULT_MINERVA_MODE, base_url=DEFAULT_FCC_URL)
+        if ok and primary:
+            selected_model = primary
 
     permission_mode = MODE_ALIASES.get(args.modo, "acceptEdits")
     state = ReplState(

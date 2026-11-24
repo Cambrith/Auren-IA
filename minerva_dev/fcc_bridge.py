@@ -146,18 +146,9 @@ def format_model_name(model_id: str) -> str:
 
 # Modos inteligentes da Minerva Dev auditados por benchmarks oficiais (AA Index v5, SWE-bench,
 # DeepSWE, LiveCodeBench, Terminal-Bench) e estresse ao vivo de estabilidade, latência e tool calling.
+DEFAULT_MINERVA_MODE = "sabia"
+
 MINERVA_DEV_MODES: dict[str, dict[str, Any]] = {
-    "harmonia": {
-        "label": "Harmonia",
-        "description": "Equilíbrio entre código agêntico (SWE 70,9%), estabilidade 100% e resposta rápida",
-        "model": "nvidia_nim/poolside/laguna-xs-2.1",
-        "fallbacks": [
-            "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
-            "cerebras/qwen-3.8-27b",
-            "groq/qwen/qwen3.8-27b",
-            "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b",
-        ],
-    },
     "sabia": {
         "label": "Sábia",
         "description": "Máxima profundidade agêntica (550B MoE, 1M ctx, SWE 71,9%) com alta estabilidade",
@@ -168,6 +159,17 @@ MINERVA_DEV_MODES: dict[str, dict[str, Any]] = {
             "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b",
             "open_router/particle-ai/particle-1:free",
             "cerebras/qwen-3.8-27b",
+        ],
+    },
+    "harmonia": {
+        "label": "Harmonia",
+        "description": "Equilíbrio entre código agêntico (SWE 70,9%), estabilidade 100% e resposta rápida",
+        "model": "nvidia_nim/poolside/laguna-xs-2.1",
+        "fallbacks": [
+            "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+            "cerebras/qwen-3.8-27b",
+            "groq/qwen/qwen3.8-27b",
+            "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b",
         ],
     },
     "impeto": {
@@ -188,7 +190,7 @@ FREE_PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     "nvidia_nim": {
         "label": "NVIDIA NIM (Gratuito)",
         "env_key": "NVIDIA_NIM_API_KEY",
-        "default_model": "nvidia_nim/poolside/laguna-xs-2.1",
+        "default_model": "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
     },
     "gemini": {
         "label": "Google Gemini (Gratuito)",
@@ -276,6 +278,72 @@ def is_free_model(model_id: str, provider: str = "") -> bool:
     return False
 
 
+_VISION_MODEL_MARKERS: tuple[str, ...] = (
+    "-vl",
+    "vision",
+    "pixtral",
+    "llama-4",
+    "llama-3.2-11b-vision",
+    "llama-3.2-90b-vision",
+    "gemma-3",
+    "gpt-4o",
+    "gpt-5",
+    "claude-",
+    "qwen3.5",
+    "qwen3.8",
+    "qwen-3.8",
+    "nemotron-3.5-super-vl",
+    "aya-vision",
+    "command-a-vision",
+    "kimi-k2.5",
+    "glm-4.6v",
+    "minimax-m3",
+)
+
+_FULL_OMNI_MARKERS: tuple[str, ...] = (
+    "gemma-4",
+    "clef-omni",
+)
+
+
+def detect_model_modalities(model_id: str) -> dict[str, bool]:
+    """Detecta modalidades de entrada suportadas nativamente pelo modelo (text, image, audio, video)."""
+    low = (model_id or "").strip().lower()
+    if not low:
+        return {"text": True, "image": False, "audio": False, "video": False}
+
+    # Utilitários especializados de áudio/imagem não entram como chat multimodal geral aqui
+    if any(ex in low for ex in ("-tts", "transcribe", "embed", "lyria")):
+        return {"text": True, "image": False, "audio": False, "video": False}
+
+    # Modelos Gemini nativos (2.5, 3.x, 4.x, flash, pro, omni)
+    is_gemini_family = (
+        low.startswith("gemini/")
+        or "gemini-2.5" in low
+        or "gemini-3" in low
+        or "gemini-4" in low
+        or "gemini-flash" in low
+        or "gemini-pro" in low
+        or "gemini-omni" in low
+    )
+    if is_gemini_family:
+        return {"text": True, "image": True, "audio": True, "video": True}
+
+    # Gemma 4, Clef Omni e Qwen Omni
+    if any(m in low for m in _FULL_OMNI_MARKERS) or ("qwen" in low and "omni" in low):
+        return {"text": True, "image": True, "audio": True, "video": True}
+
+    # Nemotron 3 Nano Omni suporta imagem + áudio
+    if "nemotron-3-nano-omni" in low:
+        return {"text": True, "image": True, "audio": True, "video": False}
+
+    # Modelos com visão (imagem)
+    if any(m in low for m in _VISION_MODEL_MARKERS):
+        return {"text": True, "image": True, "audio": False, "video": False}
+
+    return {"text": True, "image": False, "audio": False, "video": False}
+
+
 def detect_minerva_mode(model: str) -> str | None:
     """Retorna o ID do modo da Minerva correspondente ao modelo ativo, ou None se manual."""
     for mode_id, cfg in MINERVA_DEV_MODES.items():
@@ -342,6 +410,8 @@ def build_claude_env(
             "DISABLE_FEEDBACK_COMMAND": "1",
             "DISABLE_ERROR_REPORTING": "1",
             "LANG": env.get("LANG") or "pt_BR.UTF-8",
+            # O computer use mostra "Minerva" (nome, cor e cursor) no lugar de "Claude".
+            "COMPUTER_USE_LINUX_AGENT_NAME": "Minerva",
         }
     )
     return env

@@ -1,3 +1,5 @@
+import type { DevMediaAttachment, DevToolImage } from '$lib/apis/dev';
+
 export type PermissionMode = 'plan' | 'acceptEdits' | 'bypassPermissions';
 export type EffortLevel = '' | 'low' | 'medium' | 'high';
 
@@ -15,12 +17,17 @@ export interface ToolCallItem {
 	summary: string;
 	input?: Record<string, any>;
 	result?: string;
+	images?: DevToolImage[];
 	isError?: boolean;
 	done: boolean;
 	expanded?: boolean;
 	startedAt?: number;
 	finishedAt?: number;
 }
+
+export type DevAssistantBlock =
+	| { type: 'text'; text: string }
+	| { type: 'tool_group'; toolIds: string[] };
 
 export interface SystemCardPayload {
 	kind: 'status' | 'memory' | 'side_question' | 'model_switch' | 'help';
@@ -30,6 +37,15 @@ export interface SystemCardPayload {
 	meta?: Record<string, any>;
 }
 
+export interface DevPastedSnippet {
+	id: string;
+	label: string;
+	language: string;
+	lineCount: number;
+	charCount: number;
+	content: string;
+}
+
 export interface DevMessage {
 	id: string;
 	role: 'user' | 'assistant' | 'system_card';
@@ -37,6 +53,9 @@ export interface DevMessage {
 	thinking?: string;
 	thinkingExpanded?: boolean;
 	attachments?: string[];
+	media?: DevMediaAttachment[];
+	pastedSnippets?: DevPastedSnippet[];
+	blocks?: DevAssistantBlock[];
 	tools: ToolCallItem[];
 	toolsCollapsed?: boolean;
 	phase: string;
@@ -147,7 +166,7 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
 		description: 'Escolhe uma pasta de projeto ou libera para controle total do PC (sem pasta)',
 		aliases: ['/sem-pasta', '/pc', '/cwd'],
 		options: [
-			{ value: 'nenhuma', label: 'Sem pasta (PC inteiro)', description: 'Operar livremente em todo o computador' },
+			{ value: 'nenhuma', label: 'Sem pasta', description: 'Trabalhar sem pasta fixa de projeto' },
 			{ value: 'escolher', label: 'Escolher pasta…', description: 'Abrir seletor de diretório do projeto' }
 		]
 	},

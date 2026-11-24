@@ -6,10 +6,12 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import {
+		devActiveCwd,
 		devActiveHistoryId,
 		devHistoryItems,
 		devLiveSessions,
 		devNewSessionTrigger,
+		devPendingNewCwd,
 		reloadDevHistory,
 		removeDevLiveSession
 	} from '$lib/stores/dev';
@@ -137,16 +139,101 @@
 	let shiftKey = false;
 	let showMinervaModeMenu = false;
 	let devSearchQuery = '';
+	let collapsedDevProjects: Record<string, boolean> = {};
+
+	function toggleDevProject(path: string) {
+		collapsedDevProjects = {
+			...collapsedDevProjects,
+			[path]: !collapsedDevProjects[path]
+		};
+	}
+
+	function startDevSessionInFolder(folderCwd: string | null) {
+		devPendingNewCwd.set(folderCwd);
+		devActiveHistoryId.set(null);
+		devNewSessionTrigger.update((n) => n + 1);
+		if ($mobile) showSidebar.set(false);
+	}
+
+	async function handleDeleteDevHistoryItem(item: { id: string }) {
+		const liveSession = $devLiveSessions[item.id];
+		if (liveSession?.abortController) {
+			liveSession.abortController.abort();
+		}
+		if (liveSession?.activeRunId) {
+			await stopDevRun(localStorage.token || '', liveSession.activeRunId).catch(() => {});
+		}
+		removeDevLiveSession(item.id);
+		await deleteDevHistoryItem(localStorage.token || '', item.id);
+		if ($devActiveHistoryId === item.id) {
+			devActiveHistoryId.set(null);
+			devNewSessionTrigger.update((n) => n + 1);
+		}
+		await reloadDevHistory(localStorage.token || '');
+	}
+
+	function normalizeDevCwd(raw?: string | null): string {
+		const trimmed = (raw || '').trim();
+		if (!trimmed) return '';
+		const clean = trimmed.replace(/\/+$/, '');
+		return clean || '/';
+	}
+
+	function formatDevFolderName(path: string): string {
+		const clean = normalizeDevCwd(path);
+		if (!clean) return 'Sem pasta';
+		return clean.split('/').filter(Boolean).pop() || clean;
+	}
 
 	$: currentPath = $page?.url?.pathname ?? '';
 	$: isMinervaDevRoute = currentPath === '/dev' || currentPath.startsWith('/dev/');
-	$: filteredDevHistory = devSearchQuery.trim()
+	$: normalizedDevQuery = devSearchQuery.trim().toLowerCase();
+	$: filteredDevHistory = normalizedDevQuery
 		? $devHistoryItems.filter(
 				(it) =>
-					it.title.toLowerCase().includes(devSearchQuery.trim().toLowerCase()) ||
-					(it.cwd || '').toLowerCase().includes(devSearchQuery.trim().toLowerCase())
+					it.title.toLowerCase().includes(normalizedDevQuery) ||
+					(it.cwd || '').toLowerCase().includes(normalizedDevQuery)
 			)
 		: $devHistoryItems;
+	$: devProjectGroups = (() => {
+		const groups = new Map<
+			string,
+			{ cwd: string; name: string; items: typeof filteredDevHistory; latestAt: number }
+		>();
+		for (const item of filteredDevHistory) {
+			const folder = normalizeDevCwd(item.cwd);
+			if (!folder) continue;
+			let grp = groups.get(folder);
+			if (!grp) {
+				grp = {
+					cwd: folder,
+					name: formatDevFolderName(folder),
+					items: [],
+					latestAt: item.updated_at || 0
+				};
+				groups.set(folder, grp);
+			}
+			grp.items.push(item);
+			if ((item.updated_at || 0) > grp.latestAt) {
+				grp.latestAt = item.updated_at || 0;
+			}
+		}
+		const activeFolder = normalizeDevCwd($devActiveCwd);
+		if (activeFolder && !normalizedDevQuery && !groups.has(activeFolder)) {
+			groups.set(activeFolder, {
+				cwd: activeFolder,
+				name: formatDevFolderName(activeFolder),
+				items: [],
+				latestAt: Number.MAX_SAFE_INTEGER
+			});
+		}
+		return Array.from(groups.values()).sort((a, b) => {
+			if (a.cwd === activeFolder && b.cwd !== activeFolder && a.items.length === 0) return -1;
+			if (b.cwd === activeFolder && a.cwd !== activeFolder && b.items.length === 0) return 1;
+			return b.latestAt - a.latestAt;
+		});
+	})();
+	$: devLooseConversations = filteredDevHistory.filter((it) => !normalizeDevCwd(it.cwd));
 	$: if (isMinervaDevRoute && typeof localStorage !== 'undefined') {
 		reloadDevHistory(localStorage.token || '');
 	}
@@ -1461,34 +1548,69 @@
 					}}
 				>
 					{#if isMinervaDevRoute}
-						<div class="pb-1 space-y-1.5">
-							<div class="px-1 flex justify-center text-gray-700 dark:text-gray-300">
+						{#snippet devConvRow(item, indented)}
+							{@const liveSession = $devLiveSessions[item.id]}
+							{@const isItemRunning = Boolean(liveSession?.isStreaming)}
+							<div
+								class="group flex items-center justify-between rounded-lg {indented ? 'pl-7 pr-1.5' : 'px-2.5'} py-1.5 text-[0.8125rem] leading-5 transition {$devActiveHistoryId === item.id
+									? 'bg-black/[0.055] dark:bg-white/[0.08] text-gray-900 dark:text-white font-medium'
+									: 'text-gray-600 dark:text-slate-300/90 hover:bg-gray-100/80 dark:hover:bg-white/[0.04]'}"
+							>
 								<button
 									type="button"
-									class="group grow flex items-center space-x-2 rounded-xl px-2 py-1.5 hover:bg-gray-100 dark:hover:bg-gray-800/80 transition outline-none"
+									class="min-w-0 flex-1 text-left"
 									on:click={() => {
-										devActiveHistoryId.set(null);
-										devNewSessionTrigger.update((n) => n + 1);
+										devActiveHistoryId.set(item.id);
 										if ($mobile) showSidebar.set(false);
 									}}
 								>
-									<div class="self-center flex size-4 shrink-0 items-center justify-center">
-										<EditPencilIcon className="size-4" strokeWidth="1.5" />
+									<div class="flex items-center gap-1.5 min-w-0">
+										{#if isItemRunning}
+											<span
+												class="size-1.5 shrink-0 rounded-full bg-sky-400 animate-pulse"
+												title="Trabalhando em paralelo…"
+											></span>
+										{/if}
+										<span class="truncate">{item.title}</span>
+									</div>
+								</button>
+								<button
+									type="button"
+									class="ml-1 hidden group-hover:flex size-5 shrink-0 items-center justify-center rounded-md text-gray-400 hover:bg-rose-500/15 hover:text-rose-400 transition"
+									aria-label="Excluir conversa Dev"
+									on:click|stopPropagation={() => handleDeleteDevHistoryItem(item)}
+								>
+									×
+								</button>
+							</div>
+						{/snippet}
+
+						<div class="pb-2 space-y-1">
+							<div class="px-1 flex justify-center text-gray-700 dark:text-slate-200">
+								<button
+									type="button"
+									class="group grow flex items-center space-x-2 rounded-xl px-2 py-1.5 hover:bg-gray-100 dark:hover:bg-white/[0.05] transition outline-none"
+									on:click={() => startDevSessionInFolder(null)}
+								>
+									<div class="self-center flex size-4 shrink-0 items-center justify-center text-gray-500 dark:text-slate-300">
+										<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="size-4">
+											<path d="M10.75 4.75a.75.75 0 0 0-1.5 0v4.5h-4.5a.75.75 0 0 0 0 1.5h4.5v4.5a.75.75 0 0 0 1.5 0v-4.5h4.5a.75.75 0 0 0 0-1.5h-4.5v-4.5Z" />
+										</svg>
 									</div>
 									<div class="flex flex-1 self-center translate-y-[0.5px]">
-										<div class="self-center text-[0.8125rem] leading-5">Nova sessão</div>
+										<div class="self-center text-[0.8125rem] leading-5 font-medium">Nova conversa</div>
 									</div>
 								</button>
 							</div>
 
 							{#if $devHistoryItems.length > 3}
-								<div class="px-2">
+								<div class="px-2 pt-0.5">
 									<div class="relative">
 										<input
 											type="text"
 											bind:value={devSearchQuery}
-											placeholder="Filtrar sessões…"
-											class="w-full rounded-lg border border-gray-200/80 dark:border-gray-700 bg-white/80 dark:bg-gray-950/70 pl-7 pr-2.5 py-1 text-xs outline-none focus:border-sky-500 transition"
+											placeholder="Filtrar conversas…"
+											class="w-full rounded-lg border border-gray-200/80 dark:border-white/[0.08] bg-white/80 dark:bg-white/[0.03] pl-7 pr-2.5 py-1 text-xs outline-none focus:border-sky-500 transition"
 										/>
 										<span class="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-gray-400">
 											<DevToolIcon name="search" className="size-3" />
@@ -1497,76 +1619,84 @@
 								</div>
 							{/if}
 
-							<div class="flex items-center justify-between px-3 pt-2 text-[11px] font-medium text-gray-500 dark:text-gray-400">
-								<span>Sessões</span>
-								{#if $devHistoryItems.length > 0}
-									<span class="font-mono tabular-nums text-[10px] opacity-70">{$devHistoryItems.length}</span>
-								{/if}
+							{#if devProjectGroups.length > 0}
+								<div class="px-3 pt-2.5 pb-0.5 text-[11px] font-medium text-gray-500 dark:text-slate-400">
+									Projetos
+								</div>
+								<div class="px-1.5 space-y-1">
+									{#each devProjectGroups as group (group.cwd)}
+										{@const isCollapsed = Boolean(collapsedDevProjects[group.cwd])}
+										{@const isActiveProj = normalizeDevCwd($devActiveCwd) === group.cwd}
+										<div class="space-y-0.5">
+											<div
+												class="group/proj flex items-center justify-between rounded-lg px-2 py-1 text-[0.8125rem] leading-5 transition {isActiveProj
+													? 'text-gray-900 dark:text-slate-100'
+													: 'text-gray-700 dark:text-slate-200 hover:bg-gray-100/60 dark:hover:bg-white/[0.035]'}"
+											>
+												<button
+													type="button"
+													class="flex min-w-0 flex-1 items-center gap-2 text-left"
+													title={group.cwd}
+													on:click={() => toggleDevProject(group.cwd)}
+												>
+													<DevToolIcon
+														name="folder"
+														className="size-3.5 shrink-0 {isActiveProj ? 'text-sky-400' : 'text-gray-400 dark:text-slate-400'}"
+													/>
+													<span class="truncate font-medium">{group.name}</span>
+												</button>
+												<button
+													type="button"
+													class="ml-1 hidden group-hover/proj:flex size-5 shrink-0 items-center justify-center rounded-md text-gray-400 hover:bg-gray-200/70 dark:hover:bg-white/[0.08] hover:text-gray-800 dark:hover:text-slate-100 transition"
+													title="Nova conversa nesta pasta"
+													aria-label={`Nova conversa em ${group.name}`}
+													on:click|stopPropagation={() => startDevSessionInFolder(group.cwd)}
+												>
+													+
+												</button>
+											</div>
+
+											{#if !isCollapsed}
+												{#if group.items.length === 0}
+													<div class="pl-7 pr-2 py-1 text-xs text-gray-400 dark:text-slate-500">
+														Nenhuma conversa ainda
+													</div>
+												{:else}
+													<div class="space-y-0.5">
+														{#each group.items as item (item.id)}
+															{@render devConvRow(item, true)}
+														{/each}
+													</div>
+												{/if}
+											{/if}
+										</div>
+									{/each}
+								</div>
+							{/if}
+
+							<div class="group/conv flex items-center justify-between px-3 pt-2.5 pb-0.5 text-[11px] font-medium text-gray-500 dark:text-slate-400">
+								<span>Conversas</span>
+								<button
+									type="button"
+									class="hidden group-hover/conv:inline-flex size-4 items-center justify-center rounded text-xs text-gray-400 hover:bg-gray-200/70 dark:hover:bg-white/[0.08] hover:text-gray-800 dark:hover:text-slate-100 transition"
+									title="Nova conversa sem pasta"
+									aria-label="Nova conversa sem pasta"
+									on:click={() => startDevSessionInFolder('')}
+								>
+									+
+								</button>
 							</div>
 
-							{#if filteredDevHistory.length === 0}
-								<div class="px-3 py-2 text-xs text-gray-500 dark:text-gray-400/80">
-									{devSearchQuery.trim()
-										? 'Nenhuma sessão encontrada.'
-										: 'Nenhuma sessão iniciada ainda.'}
+							{#if devLooseConversations.length === 0}
+								<div class="px-3 py-1 text-xs text-gray-400 dark:text-slate-500">
+									{normalizedDevQuery
+										? 'Nenhuma conversa encontrada.'
+										: 'Nenhuma conversa solta ainda.'}
 								</div>
 							{:else}
 								<div class="px-1.5 space-y-0.5">
-									{#each filteredDevHistory as item (item.id)}
-										{@const liveSession = $devLiveSessions[item.id]}
-										{@const isItemRunning = Boolean(liveSession?.isStreaming)}
-										<div
-											class="group flex items-center justify-between rounded-xl px-2 py-1.5 text-[0.8125rem] leading-5 transition {$devActiveHistoryId === item.id
-												? 'bg-black/[0.045] dark:bg-white/[0.08] text-gray-900 dark:text-white font-medium'
-												: 'text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800/80'}"
-										>
-											<button
-												type="button"
-												class="min-w-0 flex-1 text-left"
-												on:click={() => {
-													devActiveHistoryId.set(item.id);
-													if ($mobile) showSidebar.set(false);
-												}}
-											>
-												<div class="flex items-center gap-1.5 min-w-0">
-													{#if isItemRunning}
-														<span
-															class="size-2 shrink-0 rounded-full bg-sky-400 animate-pulse"
-															title="Trabalhando em paralelo…"
-														></span>
-													{/if}
-													<div class="truncate">{item.title}</div>
-												</div>
-												{#if item.cwd}
-													<div class="mt-0.5 flex items-center gap-1 truncate font-mono text-[10px] text-gray-500 dark:text-gray-400/80">
-														<DevToolIcon name="folder" className="size-2.5 shrink-0 text-sky-400/80" />
-														<span class="truncate">{item.cwd.split('/').filter(Boolean).pop() || item.cwd}</span>
-													</div>
-												{/if}
-											</button>
-											<button
-												type="button"
-												class="ml-1 hidden group-hover:flex size-5 shrink-0 items-center justify-center rounded-md text-gray-400 hover:bg-rose-500/15 hover:text-rose-400 transition"
-												aria-label="Excluir conversa Dev"
-												on:click|stopPropagation={async () => {
-													if (liveSession?.abortController) {
-														liveSession.abortController.abort();
-													}
-													if (liveSession?.activeRunId) {
-														await stopDevRun(localStorage.token || '', liveSession.activeRunId).catch(() => {});
-													}
-													removeDevLiveSession(item.id);
-													await deleteDevHistoryItem(localStorage.token || '', item.id);
-													if ($devActiveHistoryId === item.id) {
-														devActiveHistoryId.set(null);
-														devNewSessionTrigger.update((n) => n + 1);
-													}
-													await reloadDevHistory(localStorage.token || '');
-												}}
-											>
-												×
-											</button>
-										</div>
+									{#each devLooseConversations as item (item.id)}
+										{@render devConvRow(item, false)}
 									{/each}
 								</div>
 							{/if}

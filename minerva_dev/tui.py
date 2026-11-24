@@ -34,6 +34,7 @@ from .commands import MINERVA_COMMANDS, find_command_spec, match_slash_commands
 from .fcc_bridge import (
     DEFAULT_FCC_TOKEN,
     DEFAULT_FCC_URL,
+    DEFAULT_MINERVA_MODE,
     FREE_PROVIDER_PRESETS,
     MINERVA_DEV_MODES,
     apply_fcc_config,
@@ -508,6 +509,12 @@ class MinervaApp(App[int]):
 
     def on_mount(self) -> None:
         ensure_fcc_running(self.fcc_url)
+        if not self.model:
+            st = fetch_fcc_status(self.fcc_url)
+            if st.online and not st.active_model:
+                ok, primary, _msg = apply_minerva_mode(DEFAULT_MINERVA_MODE, base_url=self.fcc_url)
+                if ok and primary:
+                    self.model = primary
         self._refresh_chrome()
         self._append_welcome()
         self.query_one("#prompt-input", Input).focus()
@@ -879,7 +886,7 @@ class MinervaApp(App[int]):
             if not arg:
                 self.action_pick_model()
                 return
-            ok, msg = apply_fcc_config({"MODEL": arg}, base_url=self.fcc_url)
+            ok, msg = apply_fcc_config({"MODEL": arg, "MODEL_FALLBACKS": ""}, base_url=self.fcc_url)
             if ok:
                 self.model = arg
                 self._refresh_chrome()
@@ -1254,7 +1261,10 @@ class MinervaApp(App[int]):
                 else:
                     self._append_info(f"[#ef4444]{msg}[/]")
                 return
-            ok, msg = apply_fcc_config({"MODEL": selected}, base_url=self.fcc_url)
+            ok, msg = apply_fcc_config(
+                {"MODEL": selected, "MODEL_FALLBACKS": ""},
+                base_url=self.fcc_url,
+            )
             if ok:
                 self.model = selected
                 self._refresh_chrome()

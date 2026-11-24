@@ -144,12 +144,12 @@
 			{#if !gitIsRepo}
 				<div class="rounded-xl border border-dashed border-gray-200 dark:border-gray-800 px-4 py-10 text-center text-gray-400">
 					<div class="mx-auto mb-2 flex size-8 items-center justify-center rounded-lg bg-gray-100 dark:bg-gray-900">
-						<DevToolIcon name={cwd ? 'branch' : 'terminal'} className="size-4 text-gray-400" />
+						<DevToolIcon name={cwd ? 'branch' : 'folder-off'} className="size-4 text-gray-400" />
 					</div>
 					{#if cwd}
 						Esta pasta não é um repositório Git.
 					{:else}
-						Modo PC inteiro ativo (sem pasta fixa). Selecione uma pasta Git para acompanhar diffs.
+						Nenhuma pasta selecionada. Selecione uma pasta Git para acompanhar diffs.
 					{/if}
 				</div>
 			{:else}

@@ -315,6 +315,8 @@
 		} catch (e) {
 			console.error('Failed to load user settings:', e);
 			toast.error($i18n.t('Failed to load Interface settings'));
+			const { revealAuren } = await import('$lib/utils/aurenStartup');
+			void revealAuren();
 			return;
 		}
 
@@ -488,7 +490,7 @@
 
 		loaded = true;
 		await tick();
-		if ($config?.auren?.local && !($page.url.pathname === '/' || $page.url.pathname.startsWith('/c/') || $page.url.pathname.startsWith('/folders/'))) {
+		if (!($page.url.pathname === '/' || $page.url.pathname.startsWith('/c/') || $page.url.pathname.startsWith('/folders/'))) {
 			const { revealAuren } = await import('$lib/utils/aurenStartup');
 			void revealAuren();
 		}

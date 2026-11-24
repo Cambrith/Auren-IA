@@ -1,12 +1,19 @@
 <script lang="ts">
 	import { createEventDispatcher, onMount, tick } from 'svelte';
-	import type { DevFileEntry, DevModeInfo, DevModelInfo } from '$lib/apis/dev';
+	import type {
+		DevFileEntry,
+		DevMediaAttachment,
+		DevModeInfo,
+		DevModelInfo
+	} from '$lib/apis/dev';
 	import AurenProviderBadge from '$lib/components/common/AurenProviderBadge.svelte';
+	import DevCodeBlock from './DevCodeBlock.svelte';
 	import DevContextRing from './DevContextRing.svelte';
 	import DevToolIcon from './DevToolIcon.svelte';
 	import MinervaOwlMascot from './MinervaOwlMascot.svelte';
 	import {
 		SLASH_COMMANDS,
+		type DevPastedSnippet,
 		type EffortLevel,
 		type PermissionMode,
 		type SlashCommandItem,
@@ -19,17 +26,22 @@
 	export let mascotState: 'idle' | 'listening' | 'happy' = 'idle';
 	export let modes: DevModeInfo[] = [];
 	export let models: DevModelInfo[] = [];
-	export let activeMode: string | null = 'harmonia';
+	export let activeMode: string | null = 'sabia';
 	export let activeModel = '';
 	export let activeModelName = '';
 	export let permissionMode: PermissionMode = 'bypassPermissions';
 	export let effort: EffortLevel = '';
 	export let estTokens = 0;
 	export let attachedFiles: string[] = [];
+	export let attachedMedia: DevMediaAttachment[] = [];
+	export let pastedSnippets: DevPastedSnippet[] = [];
+	export let uploadingMedia = false;
 	export let extraDirs: string[] = [];
 	export let queuedPrompt: string | null = null;
 	export let projectFiles: DevFileEntry[] = [];
 	export let cwd = '';
+	export let recentDirs: string[] = [];
+	export let pickingDir = false;
 	export let gitBranch = '';
 	export let gitDirtyCount = 0;
 	export let fccOnline = false;
@@ -45,11 +57,17 @@
 		cyclePermission: void;
 		setEffort: EffortLevel;
 		openDirPicker: void;
+		pickNativeDir: void;
+		selectCwd: string;
 		clearCwd: void;
 		addExtraDir: void;
 		removeExtraDir: string;
 		removeAttachment: string;
 		addAttachment: string;
+		uploadMedia: File[];
+		removeMedia: string;
+		addPastedSnippet: DevPastedSnippet;
+		removePastedSnippet: string;
 		slashCommand: { name: string; raw: string };
 		queryFiles: string;
 		compact: void;
@@ -57,13 +75,18 @@
 	}>();
 
 	let textareaEl: HTMLTextAreaElement | null = null;
+	let mediaInputEl: HTMLInputElement | null = null;
 	let manualSearchInputEl: HTMLInputElement | null = null;
 	let showPlusMenu = false;
+	let showDirMenu = false;
 	let showModelMenu = false;
 	let showManualModels = false;
 	let showPermMenu = false;
 	let showEffortMenu = false;
+	let previewSnippet: DevPastedSnippet | null = null;
 	let modelSearch = '';
+	let isDraggingMedia = false;
+	let dragCounter = 0;
 
 	// Slash & @-mention popovers
 	let slashIndex = 0;
@@ -72,7 +95,7 @@
 	let mentionTokenStart = -1;
 	let mentionQuery = '';
 
-	$: folderShort = cwd ? cwd.split('/').filter(Boolean).pop() || cwd : 'PC inteiro';
+	$: folderShort = cwd ? cwd.split('/').filter(Boolean).pop() || cwd : 'Sem pasta';
 	$: activeModeObj = modes.find((m) => m.id === activeMode) ?? null;
 
 	$: isSlashOpen =
@@ -177,6 +200,7 @@
 
 	function closeAllMenus() {
 		showPlusMenu = false;
+		showDirMenu = false;
 		showModelMenu = false;
 		showManualModels = false;
 		showPermMenu = false;
@@ -287,7 +311,14 @@
 
 	function submitPrompt() {
 		const trimmed = value.trim();
-		if (!trimmed && attachedFiles.length === 0) return;
+		if (
+			!trimmed &&
+			attachedFiles.length === 0 &&
+			attachedMedia.length === 0 &&
+			pastedSnippets.length === 0
+		) {
+			return;
+		}
 
 		if (trimmed.startsWith('/')) {
 			const cmdWord = trimmed.split(/\s+/)[0].toLowerCase();
@@ -407,6 +438,135 @@
 	function handleInput() {
 		autoResize();
 		detectMentionToken();
+	}
+
+	function handleMediaInputChange(e: Event) {
+		const target = e.currentTarget as HTMLInputElement;
+		const files = target.files ? Array.from(target.files) : [];
+		if (files.length > 0) {
+			dispatch('uploadMedia', files);
+		}
+		target.value = '';
+	}
+
+	function detectCodeLanguage(text: string): { isCode: boolean; lang: string; label: string } {
+		const src = text.trim();
+		if (!src) return { isCode: false, lang: 'text', label: 'Texto' };
+		if (/^diff --git|^@@ -\d+/m.test(src)) return { isCode: true, lang: 'diff', label: 'Diff' };
+		if (/^\s*<script[\s>]|^\s*{#(if|each|await)/m.test(src)) return { isCode: true, lang: 'svelte', label: 'Svelte' };
+		if (/^\s*(<!DOCTYPE|<html|<div|<section|<svg)/im.test(src)) return { isCode: true, lang: 'html', label: 'HTML' };
+		if (
+			(src.startsWith('{') || src.startsWith('[')) &&
+			(() => {
+				try {
+					JSON.parse(src);
+					return true;
+				} catch {
+					return false;
+				}
+			})()
+		) {
+			return { isCode: true, lang: 'json', label: 'JSON' };
+		}
+		if (/^\s*#!/m.test(src) || /^\s*(sudo|systemctl|npm|git|curl|docker|export)\s+/m.test(src)) {
+			return { isCode: true, lang: 'bash', label: 'Bash' };
+		}
+		if (/^\s*(def\s+\w+\(|async\s+def\s+\w+|from\s+[\w.]+\s+import|import\s+\w+|if\s+__name__\s*==)/m.test(src)) {
+			return { isCode: true, lang: 'python', label: 'Python' };
+		}
+		if (/^\s*(interface\s+\w+|type\s+\w+\s*=|export\s+(const|function|type|interface|class)|const\s+\w+\s*[:=].*=>)/m.test(src)) {
+			return { isCode: true, lang: 'typescript', label: 'TypeScript' };
+		}
+		if (/^\s*(function\s+\w+|const\s+\w+\s*=|let\s+\w+\s*=|console\.log\()/m.test(src)) {
+			return { isCode: true, lang: 'javascript', label: 'JavaScript' };
+		}
+		if (/^\s*(fn\s+\w+\(|let\s+mut\s+|impl\s+\w+)/m.test(src)) return { isCode: true, lang: 'rust', label: 'Rust' };
+		if (/^\s*(package\s+\w+|func\s+\w+\()/m.test(src)) return { isCode: true, lang: 'go', label: 'Go' };
+		if (/^\s*(SELECT|INSERT\s+INTO|UPDATE|CREATE\s+TABLE)\s+/im.test(src)) return { isCode: true, lang: 'sql', label: 'SQL' };
+		const syntaxHits = (src.match(/[{};()=>[\]]/g) || []).length;
+		const lines = src.split('\n');
+		if (lines.length >= 3 && syntaxHits >= 4) {
+			return { isCode: true, lang: 'text', label: 'Código' };
+		}
+		return { isCode: false, lang: 'text', label: 'Texto' };
+	}
+
+	function handlePaste(e: ClipboardEvent) {
+		const dt = e.clipboardData;
+		if (!dt) return;
+		const files: File[] = [];
+		if (dt.files && dt.files.length > 0) {
+			for (const f of Array.from(dt.files)) {
+				if (f.type.startsWith('image/') || f.type.startsWith('video/') || f.type.startsWith('audio/')) {
+					files.push(f);
+				}
+			}
+		} else if (dt.items) {
+			for (const item of Array.from(dt.items)) {
+				if (item.kind === 'file') {
+					const f = item.getAsFile();
+					if (f && (f.type.startsWith('image/') || f.type.startsWith('video/') || f.type.startsWith('audio/'))) {
+						files.push(f);
+					}
+				}
+			}
+		}
+		if (files.length > 0) {
+			e.preventDefault();
+			dispatch('uploadMedia', files);
+			return;
+		}
+
+		const pastedText = dt.getData('text/plain');
+		if (!pastedText) return;
+		const normalized = pastedText.replace(/\r\n/g, '\n');
+		const lines = normalized.split('\n');
+		const lineCount = lines.length > 1 && lines[lines.length - 1] === '' ? lines.length - 1 : lines.length;
+		const detected = detectCodeLanguage(normalized);
+		if (lineCount >= 6 || (lineCount >= 4 && detected.isCode) || normalized.length >= 420) {
+			e.preventDefault();
+			dispatch('addPastedSnippet', {
+				id: crypto.randomUUID(),
+				label: detected.isCode
+					? detected.lang === 'text'
+						? 'Código colado'
+						: `Código ${detected.label}`
+					: 'Trecho colado',
+				language: detected.lang,
+				lineCount,
+				charCount: normalized.length,
+				content: normalized
+			});
+		}
+	}
+
+	function handleDragEnter(e: DragEvent) {
+		if (e.dataTransfer?.types?.includes('Files')) {
+			e.preventDefault();
+			dragCounter += 1;
+			isDraggingMedia = true;
+		}
+	}
+
+	function handleDragOver(e: DragEvent) {
+		if (e.dataTransfer?.types?.includes('Files')) {
+			e.preventDefault();
+		}
+	}
+
+	function handleDragLeave() {
+		dragCounter = Math.max(0, dragCounter - 1);
+		if (dragCounter === 0) isDraggingMedia = false;
+	}
+
+	function handleDrop(e: DragEvent) {
+		e.preventDefault();
+		dragCounter = 0;
+		isDraggingMedia = false;
+		const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+		if (files.length > 0) {
+			dispatch('uploadMedia', files);
+		}
 	}
 
 	export function focusInput() {
@@ -585,15 +745,56 @@
 		</div>
 	{/if}
 
+	<input
+		bind:this={mediaInputEl}
+		type="file"
+		multiple
+		accept="image/*,video/*,audio/*"
+		class="hidden"
+		on:change={handleMediaInputChange}
+	/>
+
 	<!-- Cartão Principal do Composer (elevado #0d1727 com borda #2a3b50 sobre o palco #080d17, harmonizado com o Chat) -->
 	<div
-		class="rounded-2xl border bg-white dark:bg-[#0d1727] transition-all {isStartStage
-			? 'border-gray-200/90 dark:border-[#2a3b50] shadow-lg shadow-black/[0.04] dark:shadow-black/40 focus-within:border-sky-500/70 focus-within:ring-1 focus-within:ring-sky-500/20'
-			: 'border-gray-200/80 dark:border-[#2a3b50] focus-within:border-sky-500/70 focus-within:ring-1 focus-within:ring-sky-500/15'}"
+		role="region"
+		aria-label="Campo de entrada da Minerva Dev"
+		on:dragenter={handleDragEnter}
+		on:dragover={handleDragOver}
+		on:dragleave={handleDragLeave}
+		on:drop={handleDrop}
+		class="rounded-2xl border bg-white dark:bg-[#0d1727] transition-all {isDraggingMedia
+			? 'border-sky-400 ring-2 ring-sky-400/30 bg-sky-500/[0.04]'
+			: isStartStage
+				? 'border-gray-200/90 dark:border-[#2a3b50] shadow-lg shadow-black/[0.04] dark:shadow-black/40 focus-within:border-sky-500/70 focus-within:ring-1 focus-within:ring-sky-500/20'
+				: 'border-gray-200/80 dark:border-[#2a3b50] focus-within:border-sky-500/70 focus-within:ring-1 focus-within:ring-sky-500/15'}"
 	>
-		<!-- Chips de arquivos anexados (@) e pastas extras (--add-dir) -->
-		{#if attachedFiles.length > 0 || extraDirs.length > 0}
+		<!-- Chips de arquivos (@), pastas extras (--add-dir), trechos colados e mídias anexadas -->
+		{#if attachedFiles.length > 0 || extraDirs.length > 0 || attachedMedia.length > 0 || pastedSnippets.length > 0 || uploadingMedia}
 			<div class="flex flex-wrap items-center gap-1.5 px-3.5 pt-3">
+				{#each pastedSnippets as snip (snip.id)}
+					<div
+						class="inline-flex items-center gap-2 rounded-xl border border-indigo-500/25 bg-indigo-500/10 px-2.5 py-1 text-[11px] text-indigo-700 dark:text-indigo-200"
+					>
+						<button
+							type="button"
+							class="inline-flex items-center gap-1.5 text-left hover:underline"
+							title="Visualizar código colado"
+							on:click={() => (previewSnippet = snip)}
+						>
+							<span class="font-mono text-[10px] font-semibold uppercase text-indigo-500 dark:text-indigo-300">&lt;/&gt;</span>
+							<span class="font-medium truncate max-w-[140px]">{snip.label}</span>
+							<span class="font-mono text-[10px] opacity-70 tabular-nums">· {snip.lineCount}L</span>
+						</button>
+						<button
+							type="button"
+							class="ml-0.5 text-current opacity-65 hover:opacity-100 hover:text-rose-400"
+							aria-label="Remover código colado"
+							on:click={() => dispatch('removePastedSnippet', snip.id)}
+						>
+							×
+						</button>
+					</div>
+				{/each}
 				{#each attachedFiles as fpath (fpath)}
 					<span
 						class="inline-flex items-center gap-1 rounded-lg border border-sky-500/20 bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] text-sky-700 dark:text-sky-300"
@@ -627,6 +828,48 @@
 						</button>
 					</span>
 				{/each}
+				{#each attachedMedia as item (item.id)}
+					<div
+						class="inline-flex items-center gap-2 rounded-xl border border-sky-500/25 bg-sky-500/10 px-2 py-1 text-[11px] text-sky-700 dark:text-sky-200"
+						title={item.name}
+					>
+						{#if item.kind === 'image'}
+							<img
+								src={item.url}
+								alt={item.name}
+								class="size-7 rounded-md object-cover border border-white/10 shrink-0"
+							/>
+						{:else if item.kind === 'video'}
+							<span class="inline-flex size-6 items-center justify-center rounded-md bg-violet-500/20 text-violet-400 text-[10px] font-semibold shrink-0">
+								▶
+							</span>
+						{:else}
+							<span class="inline-flex size-6 items-center justify-center rounded-md bg-emerald-500/20 text-emerald-400 text-[11px] font-semibold shrink-0">
+								♪
+							</span>
+						{/if}
+						<div class="flex flex-col min-w-0 max-w-[160px]">
+							<span class="truncate font-medium leading-tight">{item.name}</span>
+							<span class="text-[9.5px] opacity-70 uppercase leading-tight">
+								{item.kind === 'image' ? 'Imagem' : item.kind === 'video' ? 'Vídeo' : 'Áudio'}
+							</span>
+						</div>
+						<button
+							type="button"
+							class="ml-0.5 text-current opacity-65 hover:opacity-100 hover:text-rose-400"
+							aria-label="Remover mídia"
+							on:click={() => dispatch('removeMedia', item.id)}
+						>
+							×
+						</button>
+					</div>
+				{/each}
+				{#if uploadingMedia}
+					<span class="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/20 bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-400">
+						<span class="size-1.5 rounded-full bg-sky-400 animate-pulse"></span>
+						<span>Enviando mídia…</span>
+					</span>
+				{/if}
 			</div>
 		{/if}
 
@@ -637,10 +880,11 @@
 				bind:value
 				on:keydown={handleKeydown}
 				on:input={handleInput}
+				on:paste={handlePaste}
 				on:click={detectMentionToken}
 				rows={isStartStage ? 3 : 2}
 				placeholder={isStreaming
-					? 'Enfileire sua próxima instrução ou pressione Esc para interromper…'
+					? 'Digite ou pressione Ctrl+Enter para enfileirar…'
 					: cwd
 						? 'O que vamos construir ou corrigir hoje?'
 						: 'Peça qualquer tarefa, script ou comando no seu PC…'}
@@ -651,12 +895,12 @@
 		<!-- Rodapé minimalista dentro do cartão (exatamente como no Claude Code Desktop) -->
 		<div class="flex items-center justify-between gap-2 px-2.5 pb-2.5 pt-0.5">
 			<!-- Esquerda: apenas botão '+' -->
-			<div class="relative" data-dev-menu>
+			<div class="relative flex items-center gap-1.5" data-dev-menu>
 				<button
 					type="button"
 					class="inline-flex size-7 items-center justify-center rounded-lg text-gray-400 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-800/80 hover:text-gray-800 dark:hover:text-slate-100 transition"
-					aria-label="Adicionar arquivo, pasta ou comando"
-					title="Mencionar arquivo (@), adicionar pasta extra ou comandos (/)"
+					aria-label="Adicionar arquivo, mídia, pasta ou comando"
+					title="Anexar mídia, mencionar arquivo (@), adicionar pasta extra ou comandos (/)"
 					on:click|stopPropagation={() => {
 						const next = !showPlusMenu;
 						closeAllMenus();
@@ -670,8 +914,28 @@
 
 				{#if showPlusMenu}
 					<div
-						class="absolute bottom-full left-0 mb-2 w-60 rounded-xl border border-gray-200 dark:border-slate-800 bg-white dark:bg-[#0f1726] shadow-2xl z-50 p-1 space-y-0.5 text-xs"
+						class="absolute bottom-full left-0 mb-2 w-72 rounded-xl border border-gray-200 dark:border-slate-800 bg-white dark:bg-[#0f1726] shadow-2xl z-50 p-1 space-y-0.5 text-xs"
 					>
+						<button
+							type="button"
+							class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-gray-700 dark:text-slate-200 hover:bg-gray-100 dark:hover:bg-slate-800/80 transition"
+							on:click={() => {
+								showPlusMenu = false;
+								mediaInputEl?.click();
+							}}
+						>
+							<div class="min-w-0">
+								<div class="flex items-center gap-2">
+									<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="size-3.5 text-sky-400 shrink-0">
+										<path fill-rule="evenodd" d="M1 5.25A2.25 2.25 0 0 1 3.25 3h13.5A2.25 2.25 0 0 1 19 5.25v9.5A2.25 2.25 0 0 1 16.75 17H3.25A2.25 2.25 0 0 1 1 14.75v-9.5Zm1.5 5.81v3.69c0 .414.336.75.75.75h13.5a.75.75 0 0 0 .75-.75v-2.69l-2.22-2.219a.75.75 0 0 0-1.06 0l-1.91 1.909.47.47a.75.75 0 1 1-1.06 1.06L6.53 8.091a.75.75 0 0 0-1.06 0l-2.97 2.97ZM12 7a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z" clip-rule="evenodd" />
+									</svg>
+									<span>Anexar imagem, vídeo ou áudio</span>
+								</div>
+								<div class="pl-5 text-[10px] text-gray-400 dark:text-slate-500 truncate">
+									PNG, JPG, MP4, MP3, WAV… ou cole com Ctrl+V
+								</div>
+							</div>
+						</button>
 						<button
 							type="button"
 							class="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-gray-700 dark:text-slate-200 hover:bg-gray-100 dark:hover:bg-slate-800/80 transition"
@@ -736,7 +1000,7 @@
 				{:else}
 					<button
 						type="button"
-						disabled={!value.trim() && attachedFiles.length === 0}
+						disabled={(!value.trim() && attachedFiles.length === 0 && attachedMedia.length === 0 && pastedSnippets.length === 0) || uploadingMedia}
 						class="inline-flex size-8 items-center justify-center rounded-xl bg-sky-500 text-white hover:bg-sky-400 disabled:bg-gray-200 dark:disabled:bg-slate-800/90 disabled:text-gray-400 dark:disabled:text-slate-600 transition"
 						aria-label="Enviar instrução"
 						on:click={submitPrompt}
@@ -762,17 +1026,21 @@
 				<span>Local</span>
 			</span>
 
-			<div class="inline-flex items-center max-w-[230px]">
+			<div class="relative inline-flex items-center max-w-[230px]" data-dev-menu>
 				<button
 					type="button"
 					class="inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] leading-none text-gray-700 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-800/70 transition min-w-0"
-					title={cwd ? `Pasta ativa: ${cwd} (clique para trocar)` : 'Sem pasta fixa — controle total do PC (clique para escolher uma pasta)'}
-					on:click={() => dispatch('openDirPicker')}
+					title={cwd ? `Pasta ativa: ${cwd} (clique para trocar)` : 'Sem pasta'}
+					on:click|stopPropagation={() => {
+						const next = !showDirMenu;
+						closeAllMenus();
+						showDirMenu = next;
+					}}
 				>
 					{#if cwd}
 						<DevToolIcon name="folder" className="size-3.5 text-sky-400/90 shrink-0" />
 					{:else}
-						<DevToolIcon name="terminal" className="size-3.5 text-emerald-400/90 shrink-0" />
+						<DevToolIcon name="folder-off" className="size-3.5 text-gray-400 dark:text-slate-400 shrink-0" />
 					{/if}
 					<span class="truncate">{folderShort}</span>
 					<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="size-3 shrink-0 opacity-60">
@@ -783,12 +1051,84 @@
 					<button
 						type="button"
 						class="inline-flex size-6 items-center justify-center rounded-md text-gray-400 hover:bg-gray-100 dark:hover:bg-slate-800/80 hover:text-rose-400 transition shrink-0"
-						title="Remover pasta (usar controle total do PC)"
-						aria-label="Usar sem pasta (PC inteiro)"
+						title="Remover pasta"
+						aria-label="Usar sem pasta"
 						on:click|stopPropagation={() => dispatch('clearCwd')}
 					>
 						×
 					</button>
+				{/if}
+
+				{#if showDirMenu}
+					<div
+						class="absolute bottom-full left-0 mb-2 w-72 rounded-2xl border border-gray-200/90 dark:border-slate-800 bg-white dark:bg-[#0f1726] shadow-2xl z-50 p-1.5 space-y-0.5 text-xs"
+					>
+						<button
+							type="button"
+							class="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition {!cwd
+								? 'bg-sky-500/12 text-sky-700 dark:text-sky-300 font-medium'
+								: 'text-gray-700 dark:text-slate-200 hover:bg-gray-100/80 dark:hover:bg-slate-800/70'}"
+							on:click={() => {
+								showDirMenu = false;
+								dispatch('clearCwd');
+							}}
+						>
+							<span class="flex items-center gap-2 min-w-0">
+								<DevToolIcon name="folder-off" className="size-3.5 text-gray-400 dark:text-slate-400 shrink-0" />
+								<span class="truncate">Sem pasta</span>
+							</span>
+							{#if !cwd}
+								<span class="text-sky-400 text-xs shrink-0">✓</span>
+							{/if}
+						</button>
+
+						{#if recentDirs.length > 0}
+							<div class="px-2.5 pt-1.5 pb-0.5 text-[10px] font-medium text-gray-400 dark:text-slate-500">
+								Pastas recentes
+							</div>
+							{#each recentDirs.slice(0, 6) as rdir (rdir)}
+								{@const rname = rdir.split('/').filter(Boolean).pop() || rdir}
+								<button
+									type="button"
+									class="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left transition {cwd === rdir
+										? 'bg-sky-500/12 text-sky-700 dark:text-sky-300 font-medium'
+										: 'text-gray-700 dark:text-slate-200 hover:bg-gray-100/80 dark:hover:bg-slate-800/70'}"
+									title={rdir}
+									on:click={() => {
+										showDirMenu = false;
+										dispatch('selectCwd', rdir);
+									}}
+								>
+									<div class="flex items-center gap-2 min-w-0">
+										<DevToolIcon name="folder" className="size-3.5 text-sky-400/90 shrink-0" />
+										<div class="min-w-0">
+											<div class="truncate leading-tight">{rname}</div>
+											<div class="truncate text-[10px] text-gray-400 dark:text-slate-500 font-mono">{rdir}</div>
+										</div>
+									</div>
+									{#if cwd === rdir}
+										<span class="text-sky-400 text-xs shrink-0">✓</span>
+									{/if}
+								</button>
+							{/each}
+						{/if}
+
+						<div class="my-1 border-t border-gray-100/80 dark:border-slate-800/80"></div>
+						<button
+							type="button"
+							disabled={pickingDir}
+							class="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-gray-700 dark:text-slate-200 hover:bg-gray-100/80 dark:hover:bg-slate-800/70 disabled:opacity-60 transition"
+							on:click={() => {
+								showDirMenu = false;
+								dispatch('pickNativeDir');
+							}}
+						>
+							<span class="flex items-center gap-2">
+								<DevToolIcon name="folder" className="size-3.5 text-sky-400 shrink-0" />
+								<span>{pickingDir ? 'Abrindo seletor do dispositivo…' : 'Escolher pasta…'}</span>
+							</span>
+						</button>
+					</div>
 				{/if}
 			</div>
 
@@ -826,7 +1166,7 @@
 					}}
 				>
 					<span class="size-1.5 rounded-full shrink-0 {activeModeObj ? 'bg-sky-400' : 'bg-violet-400'}"></span>
-					<span class="truncate">{activeModeObj ? activeModeObj.label : activeModelName || 'Harmonia'}</span>
+					<span class="truncate">{activeModeObj ? activeModeObj.label : activeModelName || 'Sábia'}</span>
 					<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="size-3 shrink-0 opacity-60">
 						<path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 11.168l3.71-3.938a.75.75 0 1 1 1.08 1.04l-4.25 4.5a.75.75 0 0 1-1.08 0l-4.25-4.5a.75.75 0 0 1 .02-1.06Z" clip-rule="evenodd" />
 					</svg>
@@ -853,7 +1193,7 @@
 										<div class="min-w-0 flex-1">
 											<div class="flex items-center gap-1.5 text-[12.5px] font-medium leading-tight">
 												<span>{m.label}</span>
-												{#if m.id === 'harmonia'}
+												{#if m.id === 'sabia'}
 													<span class="inline-flex items-center rounded bg-sky-500/12 px-1.5 py-0.5 text-[9.5px] font-medium text-sky-500 dark:text-sky-400 leading-none">
 														Padrão
 													</span>
@@ -1064,3 +1404,38 @@
 		</div>
 	</div>
 </div>
+
+{#if previewSnippet}
+	<div
+		class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
+		role="dialog"
+		aria-modal="true"
+	>
+		<div class="w-full max-w-2xl rounded-2xl border border-gray-200 dark:border-slate-800 bg-white dark:bg-[#0f1726] p-4 shadow-2xl space-y-3">
+			<div class="flex items-center justify-between gap-2">
+				<div class="min-w-0">
+					<h3 class="text-sm font-semibold text-gray-900 dark:text-slate-100 truncate">
+						{previewSnippet.label}
+					</h3>
+					<p class="text-[11px] font-mono text-gray-400">
+						{previewSnippet.lineCount} linhas · {previewSnippet.charCount} chars
+					</p>
+				</div>
+				<button
+					type="button"
+					class="rounded-lg px-2 py-1 text-xs text-gray-500 hover:bg-gray-100 dark:hover:bg-slate-800 hover:text-gray-900 dark:hover:text-white"
+					on:click={() => (previewSnippet = null)}
+				>
+					Fechar
+				</button>
+			</div>
+			<DevCodeBlock
+				code={previewSnippet.content}
+				lang={previewSnippet.language}
+				label={previewSnippet.label}
+				compact={true}
+				on:copy={() => navigator.clipboard?.writeText(previewSnippet?.content || '')}
+			/>
+		</div>
+	</div>
+{/if}

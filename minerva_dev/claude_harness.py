@@ -36,6 +36,7 @@ class ParsedEvent:
     is_error: bool = False
     duration_ms: int | None = None
     cost_usd: float | None = None
+    images: list[dict[str, str]] = field(default_factory=list)
 
 
 def parse_stream_event(raw_line: str) -> list[ParsedEvent]:
@@ -117,13 +118,31 @@ def parse_stream_event(raw_line: str) -> list[ParsedEvent]:
                 continue
             if block.get("type") == "tool_result":
                 raw_res = block.get("content")
+                res_images: list[dict[str, str]] = []
                 if isinstance(raw_res, list):
-                    text_parts = [
-                        str(item.get("text") or "")
-                        for item in raw_res
-                        if isinstance(item, dict) and item.get("type") == "text"
-                    ]
-                    res_text = "\n".join(p for p in text_parts if p)
+                    text_parts = []
+                    for item in raw_res:
+                        if not isinstance(item, dict):
+                            continue
+                        itype = item.get("type")
+                        if itype == "text":
+                            txt = str(item.get("text") or "")
+                            if txt:
+                                text_parts.append(txt)
+                        elif itype == "image":
+                            source = item.get("source")
+                            if (
+                                isinstance(source, dict)
+                                and source.get("type") == "base64"
+                                and source.get("data")
+                            ):
+                                res_images.append(
+                                    {
+                                        "media_type": str(source.get("media_type") or "image/png"),
+                                        "data": str(source["data"]),
+                                    }
+                                )
+                    res_text = "\n".join(text_parts)
                 else:
                     res_text = str(raw_res or "")
                 events.append(
@@ -131,6 +150,7 @@ def parse_stream_event(raw_line: str) -> list[ParsedEvent]:
                         kind="tool_result",
                         text=res_text,
                         is_error=bool(block.get("is_error")),
+                        images=res_images,
                     )
                 )
         return events
@@ -200,19 +220,27 @@ def build_claude_command(
     extra_dirs: list[str] | None = None,
     effort: str | None = None,
     folderless: bool = False,
+    use_stream_json_input: bool = False,
 ) -> list[str]:
     """Monta os argumentos de linha de comando para o harness Claude Code."""
     cmd = [
         resolve_claude_binary(),
         "-p",
-        prompt,
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--include-partial-messages",
-        "--append-system-prompt",
-        build_minerva_dev_system_prompt(folderless=folderless),
     ]
+    if use_stream_json_input:
+        cmd.extend(["--input-format", "stream-json"])
+    else:
+        cmd.append(prompt)
+    cmd.extend(
+        [
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--append-system-prompt",
+            build_minerva_dev_system_prompt(folderless=folderless),
+        ]
+    )
     if session_id:
         cmd.extend(["--resume", session_id])
     elif continue_last:

@@ -178,7 +178,7 @@
 	let loading = true;
 	let aurenChatRestored = false;
 	let aurenDraftRestored = false;
-	$: if (!loading && aurenChatRestored && aurenDraftRestored && $config?.auren?.local && typeof document !== 'undefined') {
+	$: if (!loading && aurenChatRestored && aurenDraftRestored && typeof document !== 'undefined') {
 		void tick().then(async () => {
 			const { revealAuren } = await import('$lib/utils/aurenStartup');
 			await revealAuren();

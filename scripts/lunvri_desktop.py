@@ -19,19 +19,27 @@ URL = 'http://127.0.0.1:8175'
 
 
 def startup_html():
-    """The service-wait screen paints the same blue before any HTTP request."""
+    """The service-wait screen paints the same monochrome splash before any HTTP request."""
     import base64
-    icon = base64.b64encode((ROOT / 'static/lunvri-logo.png').read_bytes()).decode()
+    webp_path = ROOT / 'static/minerva-splash-mono.webp'
+    if webp_path.exists():
+        icon = base64.b64encode(webp_path.read_bytes()).decode('ascii')
+        src = f'data:image/webp;base64,{icon}'
+        extra_filter = ''
+    else:
+        icon = base64.b64encode((ROOT / 'static/lunvri-logo.png').read_bytes()).decode('ascii')
+        src = f'data:image/png;base64,{icon}'
+        extra_filter = 'filter:grayscale(1) brightness(.74);'
     return f"""<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
     <meta name="color-scheme" content="dark">
     <style>
     html,body{{margin:0;width:100%;height:100%;background:{AUREN_BACKGROUND};overflow:hidden}}
     body{{display:grid;place-items:center}}
-    @keyframes pulse{{0%,100%{{opacity:.58;transform:scale(.985)}}50%{{opacity:.92;transform:scale(1.015)}}}}
-    @media(prefers-reduced-motion:reduce){{img{{animation:none!important}}}}
+    @keyframes auren-loading{{0%,100%{{opacity:.58;transform:scale(.985)}}50%{{opacity:.92;transform:scale(1.015)}}}}
+    @media(prefers-reduced-motion:reduce){{img{{animation:none!important;opacity:.82;transform:none}}}}
     </style></head><body>
-    <script>document.documentElement.style.setProperty('--auren-pulse-delay', -((Date.now()-window.__aurenLoadStarted)%2600)+'ms');</script>
-    <img alt="Carregando Minerva" src="data:image/png;base64,{icon}" style="width:104px;height:104px;object-fit:contain;filter:grayscale(1) brightness(.74);animation:pulse 2.6s ease-in-out infinite;animation-delay:var(--auren-pulse-delay,0ms);will-change:transform,opacity"/></body></html>"""
+    <script>document.documentElement.style.setProperty('--auren-pulse-delay', -((Date.now()-(window.__aurenLoadStarted||Date.now()))%2600)+'ms');</script>
+    <img alt="Carregando Minerva" width="104" height="104" src="{src}" style="width:104px;height:104px;object-fit:contain;display:block;{extra_filter}animation:auren-loading 2.6s ease-in-out infinite;animation-delay:var(--auren-pulse-delay,0ms);will-change:transform,opacity"/></body></html>"""
 
 
 def main():

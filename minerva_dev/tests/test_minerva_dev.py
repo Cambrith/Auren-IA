@@ -10,6 +10,19 @@ from minerva_dev.fcc_bridge import build_claude_env
 from minerva_dev.theme import format_tool_summary, translate_tool_name
 
 
+def test_build_claude_env_names_agent_minerva_for_computer_use():
+    env = build_claude_env(base_env={"PATH": "/usr/bin", "COMPUTER_USE_LINUX_AGENT_NAME": "Claude"})
+    assert env["COMPUTER_USE_LINUX_AGENT_NAME"] == "Minerva"
+
+
+def test_dev_prompt_documents_computer_use_rules():
+    from minerva_dev.persona import build_minerva_dev_system_prompt
+
+    prompt = build_minerva_dev_system_prompt()
+    assert "Computer Use" in prompt
+    assert "background" in prompt and "list_windows" in prompt
+
+
 def test_build_claude_env_overrides_anthropic_vars():
     env = build_claude_env(
         base_env={
@@ -302,3 +315,86 @@ def test_filter_claude_stderr_and_corrupted_session_detection():
         'API Error: 400 {"message":"invalid request: invalid message provided at index 269: must have non-empty content or tool calls."}'
     ) is True
     assert is_corrupted_session_error("Conexão recusada") is False
+
+
+def test_default_sabia_mode_and_modalities():
+    from minerva_dev.fcc_bridge import (
+        DEFAULT_MINERVA_MODE,
+        FREE_PROVIDER_PRESETS,
+        MINERVA_DEV_MODES,
+        detect_model_modalities,
+    )
+
+    assert DEFAULT_MINERVA_MODE == "sabia"
+    assert next(iter(MINERVA_DEV_MODES.keys())) == "sabia"
+    assert FREE_PROVIDER_PRESETS["nvidia_nim"]["default_model"] == MINERVA_DEV_MODES["sabia"]["model"]
+
+    assert detect_model_modalities("nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b") == {
+        "text": True,
+        "image": False,
+        "audio": False,
+        "video": False,
+    }
+    assert detect_model_modalities("nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b") == {
+        "text": True,
+        "image": True,
+        "audio": False,
+        "video": False,
+    }
+    assert detect_model_modalities("cerebras/qwen-3.8-27b") == {
+        "text": True,
+        "image": True,
+        "audio": False,
+        "video": False,
+    }
+    assert detect_model_modalities("gemini/models/gemini-3.6-flash") == {
+        "text": True,
+        "image": True,
+        "audio": True,
+        "video": True,
+    }
+    assert detect_model_modalities("nvidia_nim/google/gemma-4-31b-it") == {
+        "text": True,
+        "image": True,
+        "audio": True,
+        "video": True,
+    }
+
+
+def test_parse_stream_event_tool_result_images_and_stream_input_cmd():
+    tool_res_events = parse_stream_event(
+        json.dumps(
+            {
+                "type": "user",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "is_error": False,
+                            "content": [
+                                {"type": "text", "text": '{"ok": true}'},
+                                {
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "image/png",
+                                        "data": "AQID",
+                                    },
+                                },
+                            ],
+                        }
+                    ]
+                },
+            }
+        )
+    )
+    assert len(tool_res_events) == 1
+    assert tool_res_events[0].kind == "tool_result"
+    assert tool_res_events[0].text == '{"ok": true}'
+    assert tool_res_events[0].images == [{"media_type": "image/png", "data": "AQID"}]
+
+    cmd = build_claude_command("", use_stream_json_input=True, permission_mode="plan")
+    assert "--input-format" in cmd
+    idx = cmd.index("--input-format")
+    assert cmd[idx + 1] == "stream-json"
+    assert "" not in cmd
