@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { jarvisActive, jarvisVoice } from '$lib/stores/jarvisVoice';
 	import { config, models, settings, showCallOverlay, TTSWorker } from '$lib/stores';
 	import { onMount, tick, getContext, onDestroy, createEventDispatcher } from 'svelte';
 
@@ -43,6 +44,13 @@
 
 	let chatStreaming = false;
 	let rmsLevel = 0;
+
+	// Informa a tela Jarvis (que desenha o orbe) o que está acontecendo agora.
+	$: if ($showCallOverlay)
+		jarvisVoice.set({
+			state: muted ? 'muted' : loading ? 'thinking' : assistantSpeaking ? 'speaking' : 'listening',
+			level: Math.min(1, rmsLevel * 14)
+		});
 	let hasStartedSpeaking = false;
 	let mediaRecorder;
 	let audioStream = null;
@@ -1049,6 +1057,8 @@
 							>
 								{emoji}
 							</div>
+						{:else if $jarvisActive}
+							<!-- o orbe é desenhado pela tela Jarvis -->
 						{:else if loading || assistantSpeaking}
 							<svg
 								class="size-44 text-gray-900 dark:text-gray-400"

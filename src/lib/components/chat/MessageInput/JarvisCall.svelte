@@ -1,9 +1,11 @@
 <script lang="ts">
-	import { getContext } from 'svelte';
+	import { getContext, onDestroy } from 'svelte';
 
 	import { showCallOverlay } from '$lib/stores';
+	import { jarvisActive } from '$lib/stores/jarvisVoice';
 	import type { RealtimeCall } from '$lib/utils/realtime';
 	import CallPanel from './CallPanel.svelte';
+	import JarvisOrb from './JarvisOrb.svelte';
 
 	const i18n = getContext<any>('i18n');
 
@@ -18,6 +20,10 @@
 	export let eventTarget: EventTarget;
 
 	// Fechar a tela desmonta o CallPanel, que solta o microfone e para o áudio sozinho.
+	// O orbe completo só existe na chamada comum; a ponte em tempo real mantém o dela.
+	$: jarvisActive.set(callMode !== 'bridge');
+	onDestroy(() => jarvisActive.set(false));
+
 	const leave = () => showCallOverlay.set(false);
 	const onKeydown = (event: KeyboardEvent) => {
 		if (event.key === 'Escape') leave();
@@ -37,10 +43,9 @@
 	aria-modal="true"
 	aria-label={$i18n.t('Voice mode')}
 >
-	<div class="jarvis-glow" aria-hidden="true"></div>
-	<div class="jarvis-ring jarvis-ring-1" aria-hidden="true"></div>
-	<div class="jarvis-ring jarvis-ring-2" aria-hidden="true"></div>
-	<div class="jarvis-ring jarvis-ring-3" aria-hidden="true"></div>
+	{#if callMode !== 'bridge'}
+		<JarvisOrb />
+	{/if}
 
 	<header class="jarvis-header">
 		<div class="jarvis-title">MINERVA</div>
@@ -80,64 +85,6 @@
 				transparent 100%
 			),
 			#060b14;
-	}
-
-	.jarvis-glow {
-		position: absolute;
-		left: 50%;
-		top: 42%;
-		width: 28rem;
-		height: 28rem;
-		transform: translate(-50%, -50%);
-		border-radius: 9999px;
-		background: radial-gradient(circle, rgba(96, 165, 250, 0.28), transparent 68%);
-		filter: blur(8px);
-		pointer-events: none;
-	}
-
-	.jarvis-ring {
-		position: absolute;
-		left: 50%;
-		top: 42%;
-		border-radius: 9999px;
-		border: 1px solid rgba(96, 165, 250, 0.28);
-		transform: translate(-50%, -50%) scale(1);
-		pointer-events: none;
-		animation: jarvis-pulse 5.4s ease-in-out infinite;
-	}
-	.jarvis-ring-1 {
-		width: 15rem;
-		height: 15rem;
-	}
-	.jarvis-ring-2 {
-		width: 21rem;
-		height: 21rem;
-		animation-delay: 1.2s;
-		border-color: rgba(96, 165, 250, 0.18);
-	}
-	.jarvis-ring-3 {
-		width: 28rem;
-		height: 28rem;
-		animation-delay: 2.4s;
-		border-color: rgba(96, 165, 250, 0.1);
-	}
-
-	@keyframes jarvis-pulse {
-		0%,
-		100% {
-			transform: translate(-50%, -50%) scale(0.94);
-			opacity: 0.55;
-		}
-		50% {
-			transform: translate(-50%, -50%) scale(1.06);
-			opacity: 1;
-		}
-	}
-
-	@media (prefers-reduced-motion: reduce) {
-		.jarvis-ring {
-			animation: none;
-		}
 	}
 
 	.jarvis-header {
