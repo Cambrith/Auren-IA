@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import re
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 SYSTEM_PROFILE_PATH = Path.home() / ".local" / "share" / "auren" / "minerva_system_profile.md"
 
@@ -28,6 +31,30 @@ MINERVA_DEV_ADDENDUM = """
 _CACHE_MTIME: float | None = None
 _CACHE_TEXT: str = ""
 
+_TIMEZONE = "America/Sao_Paulo"
+_WEEKDAYS = ("segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo")
+_PROFILE_STAMP = re.compile(r"\(atualizado em ([^)]*)\)")
+
+
+def current_datetime_block(now: datetime | None = None) -> str:
+    """Data e hora reais de agora, em horário de Brasília. Muda a cada chamada (nunca entra em cache)."""
+    if now is None:
+        try:
+            now = datetime.now(ZoneInfo(_TIMEZONE))
+        except Exception:
+            now = datetime.now().astimezone()
+    return (
+        "## Data e hora atuais\n"
+        f"- Agora: **{_WEEKDAYS[now.weekday()]}, {now:%d/%m/%Y}, {now:%H:%M}** (horário de Brasília).\n"
+        '- Esta é a ÚNICA fonte da data de "hoje". Datas de carimbos, arquivos ou do perfil técnico abaixo '
+        "indicam só quando aquele dado foi gerado, nunca a data atual."
+    )
+
+
+def _label_profile_stamp(text: str) -> str:
+    """O perfil traz "(atualizado em ...)"; deixa claro que isso não é a data de hoje."""
+    return _PROFILE_STAMP.sub(r"(snapshot técnico gerado em \1; não é a data de hoje)", text, count=1)
+
 
 def load_master_system_profile() -> str:
     """Lê o perfil técnico do sistema do Mestre com cache por mtime."""
@@ -37,7 +64,9 @@ def load_master_system_profile() -> str:
             return ""
         mtime = SYSTEM_PROFILE_PATH.stat().st_mtime
         if _CACHE_MTIME != mtime:
-            _CACHE_TEXT = SYSTEM_PROFILE_PATH.read_text(encoding="utf-8", errors="replace").strip()
+            _CACHE_TEXT = _label_profile_stamp(
+                SYSTEM_PROFILE_PATH.read_text(encoding="utf-8", errors="replace").strip()
+            )
             _CACHE_MTIME = mtime
         return _CACHE_TEXT
     except OSError:
@@ -47,9 +76,8 @@ def load_master_system_profile() -> str:
 def build_minerva_chat_system_prompt() -> str:
     """System prompt oficial da Minerva Chat (identidade vassala + dados do sistema do Mestre)."""
     profile = load_master_system_profile()
-    if not profile:
-        return MINERVA_VASSAL_CORE_PROMPT
-    return f"{MINERVA_VASSAL_CORE_PROMPT}\n\n{profile}"
+    base = MINERVA_VASSAL_CORE_PROMPT if not profile else f"{MINERVA_VASSAL_CORE_PROMPT}\n\n{profile}"
+    return f"{base}\n\n{current_datetime_block()}"
 
 
 def build_minerva_dev_system_prompt(*, folderless: bool = False) -> str:
@@ -63,6 +91,6 @@ def build_minerva_dev_system_prompt(*, folderless: bool = False) -> str:
         else ""
     )
     base = f"{MINERVA_VASSAL_CORE_PROMPT}{MINERVA_DEV_ADDENDUM}{scope_note}"
-    if not profile:
-        return base
-    return f"{base}\n\n{profile}"
+    if profile:
+        base = f"{base}\n\n{profile}"
+    return f"{base}\n\n{current_datetime_block()}"
