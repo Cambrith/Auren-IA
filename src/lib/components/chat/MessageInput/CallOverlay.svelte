@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { jarvisActive, jarvisVoice } from '$lib/stores/jarvisVoice';
+	import { jarvisActive, pushAudio, pushSilence, setJarvisState } from '$lib/stores/jarvisVoice';
+	import type { JarvisState } from '$lib/stores/jarvisVoice';
 	import { config, models, settings, showCallOverlay, TTSWorker } from '$lib/stores';
 	import { onMount, tick, getContext, onDestroy, createEventDispatcher } from 'svelte';
 
@@ -46,11 +47,10 @@
 	let rmsLevel = 0;
 
 	// Informa a tela Jarvis (que desenha o orbe) o que está acontecendo agora.
-	$: if ($showCallOverlay)
-		jarvisVoice.set({
-			state: muted ? 'muted' : loading ? 'thinking' : assistantSpeaking ? 'speaking' : 'listening',
-			level: Math.min(1, rmsLevel * 14)
-		});
+	$: jarvisState = (
+		muted ? 'muted' : loading ? 'thinking' : assistantSpeaking ? 'speaking' : 'listening'
+	) as JarvisState;
+	$: if ($showCallOverlay) setJarvisState(jarvisState);
 	let hasStartedSpeaking = false;
 	let mediaRecorder;
 	let audioStream = null;
@@ -79,6 +79,7 @@
 		playbackFrame = 0;
 		avatarSpeaking = false;
 		outputLevel = 0;
+		pushSilence();
 	};
 	const cancelAvatarAnimation = () => {
 		interrupted = true;
@@ -102,12 +103,12 @@
 	const analysePlayback = async (audio: HTMLAudioElement) => {
 		resetAvatarPlayback();
 		avatarSpeaking = true;
-		if (!showAvatar) return;
+		if (!showAvatar && !$jarvisActive) return;
 		try {
 			if (!playbackContext) {
 				playbackContext = new AudioContext();
 				playbackAnalyser = playbackContext.createAnalyser();
-				playbackAnalyser.fftSize = 256;
+				playbackAnalyser.fftSize = 512;
 			}
 			await playbackContext.resume();
 			if (destroyed || audio.paused || audio.ended || playbackContext.state !== 'running') return;
@@ -118,6 +119,7 @@
 			}
 			cancelAnimationFrame(playbackFrame);
 			const samples = new Float32Array(playbackAnalyser!.fftSize);
+			const spectrum = new Uint8Array(playbackAnalyser!.frequencyBinCount);
 			const sample = () => {
 				if (destroyed || audio.paused || audio.ended) {
 					resetAvatarPlayback();
@@ -127,6 +129,11 @@
 				outputLevel = Math.sqrt(
 					samples.reduce((sum, value) => sum + value * value, 0) / samples.length
 				);
+				if ($jarvisActive) {
+					// A voz da Minerva move o orbe: volume (RMS) e espectro reais do áudio tocando.
+					playbackAnalyser!.getByteFrequencyData(spectrum);
+					pushAudio(spectrum, playbackContext!.sampleRate, outputLevel * 4.5, 'voice');
+				}
 				playbackFrame = requestAnimationFrame(sample);
 			};
 			sample();
@@ -445,6 +452,13 @@
 
 				if (muted || (assistantSpeaking && !($settings?.voiceInterruption ?? false))) {
 					rmsLevel = 0;
+				}
+
+				// Sua voz move o orbe (enquanto a Minerva fala, quem manda é o áudio dela).
+				if ($jarvisActive) {
+					if (muted) pushSilence();
+					else if (!assistantSpeaking)
+						pushAudio(domainData, audioContext!.sampleRate, rmsLevel * 14, 'mic');
 				}
 
 				// Check if initial speech/noise has started
