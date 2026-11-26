@@ -49,3 +49,11 @@ def test_prompts_still_work_without_a_profile_file(monkeypatch):
     monkeypatch.setattr(persona, "load_master_system_profile", lambda: "")
     assert "## Data e hora atuais" in persona.build_minerva_chat_system_prompt()
     assert "## Data e hora atuais" in persona.build_minerva_dev_system_prompt(folderless=True)
+
+
+def test_chat_prompt_tells_minerva_to_search_on_her_own_but_dev_does_not(monkeypatch):
+    monkeypatch.setattr(persona, "load_master_system_profile", lambda: "")
+    chat = persona.build_minerva_chat_system_prompt()
+    assert "## Pesquisa na web" in chat and "`search_web`" in chat and "sem pedir permissão" in chat
+    assert chat.index("## Pesquisa na web") < chat.index("## Data e hora atuais")  # a data continua no fim
+    assert "## Pesquisa na web" not in persona.build_minerva_dev_system_prompt()

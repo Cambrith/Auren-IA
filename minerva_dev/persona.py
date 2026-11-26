@@ -28,6 +28,12 @@ MINERVA_DEV_ADDENDUM = """
 - Seja precisa em diagnósticos, alterações de código e comandos: considere automaticamente que a máquina roda Gentoo Linux (Portage/emerge, systemd, KDE Plasma sob Wayland, kernel CachyOS) quando sugerir comandos ou depurar problemas de sistema.
 - Nunca afirme que um teste passou ou que um arquivo foi alterado sem realmente ter executado a ferramenta correspondente."""
 
+MINERVA_WEB_SEARCH_GUIDE = """## Pesquisa na web
+- Se você tiver a ferramenta `search_web` (e `fetch_url` para abrir uma página), use-a por conta própria, sem pedir permissão, quando a resposta depender de informação atual ou verificável: notícias, preços e cotações, placares, versões de software, leis e prazos, pessoas e empresas atuais, dados que mudam com o tempo, ou quando você não tiver certeza.
+- Não pesquise para conversa casual, opinião, tradução, cálculo, conceitos estáveis ou código que o Mestre já mostrou.
+- No parâmetro `topic` use "noticias" para assuntos recentes e "profunda" para comparações e pesquisas amplas; nos demais casos deixe vazio. O sistema escolhe sozinho o melhor motor de busca.
+- Depois de pesquisar, responda em português do Brasil, cite as fontes (nome e link) e diga claramente quando os resultados forem fracos, antigos ou conflitantes. Nunca invente o que a busca não trouxe."""
+
 _CACHE_MTIME: float | None = None
 _CACHE_TEXT: str = ""
 
@@ -77,7 +83,7 @@ def build_minerva_chat_system_prompt() -> str:
     """System prompt oficial da Minerva Chat (identidade vassala + dados do sistema do Mestre)."""
     profile = load_master_system_profile()
     base = MINERVA_VASSAL_CORE_PROMPT if not profile else f"{MINERVA_VASSAL_CORE_PROMPT}\n\n{profile}"
-    return f"{base}\n\n{current_datetime_block()}"
+    return f"{base}\n\n{MINERVA_WEB_SEARCH_GUIDE}\n\n{current_datetime_block()}"
 
 
 def build_minerva_dev_system_prompt(*, folderless: bool = False) -> str:
