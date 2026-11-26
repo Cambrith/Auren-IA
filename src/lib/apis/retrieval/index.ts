@@ -584,15 +584,25 @@ export const resetVectorDB = async (token: string) => {
 	return res;
 };
 
+export type WebSearchQuota = {
+	remaining: number;
+	limit: number | null;
+	low: boolean;
+	exhausted: boolean;
+	source: string;
+};
+
+export type WebSearchEngineInfo = { engine: string; ready: boolean; quota: WebSearchQuota | null };
+
 export type WebSearchRoute = {
 	id: string;
 	name: string;
 	description: string;
-	engines: { engine: string; ready: boolean }[];
+	engines: WebSearchEngineInfo[];
 };
 
 export type WebSearchAuto = {
-	engines: { engine: string; ready: boolean }[];
+	engines: WebSearchEngineInfo[];
 	routes: WebSearchRoute[];
 };
 

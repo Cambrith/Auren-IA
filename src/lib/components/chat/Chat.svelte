@@ -1196,7 +1196,8 @@
 				selectedFilterIds: [
 					...new Set(currentModels.flatMap((model) => model.info?.meta?.defaultFilterIds ?? []))
 				],
-				webSearchEnabled: !!defaultFeature('web_search'),
+				// A Minerva pesquisa sozinha quando precisa; o "+" continua permitindo desligar em um chat.
+				webSearchEnabled: !!(defaultFeature('web_search') || featureAvailable('web_search')),
 				imageGenerationEnabled: !!defaultFeature('image_generation'),
 				codeInterpreterEnabled: !!defaultFeature('code_interpreter'),
 				terminalId:

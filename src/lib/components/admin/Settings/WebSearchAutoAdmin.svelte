@@ -1,7 +1,11 @@
 <script lang="ts">
 	import { getContext, onMount } from 'svelte';
 
-	import { getWebSearchAuto, type WebSearchRoute } from '$lib/apis/retrieval';
+	import {
+		getWebSearchAuto,
+		type WebSearchEngineInfo,
+		type WebSearchRoute
+	} from '$lib/apis/retrieval';
 	import SensitiveInput from '$lib/components/common/SensitiveInput.svelte';
 	import AdminSettingField from './AdminSettingField.svelte';
 
@@ -13,6 +17,7 @@
 	export let refresh = 0;
 
 	let routes: WebSearchRoute[] = [];
+	let engines: WebSearchEngineInfo[] = [];
 	let loaded = false;
 
 	const keyEngines: { label: string; field: string; note: string; url?: boolean }[] = [
@@ -53,11 +58,25 @@
 		const data = await getWebSearchAuto(localStorage.token);
 		if (!data) return;
 		routes = data.routes;
+		engines = data.engines;
 		loaded = true;
 	};
 
 	onMount(load);
 	$: refresh, loaded && load();
+
+	// Verde = pronto; âmbar = cota baixa (a Minerva poupa); vermelho = sem saldo; cinza = sem chave
+	const chipClass = (e: WebSearchEngineInfo) =>
+		!e.ready
+			? 'bg-gray-100 text-gray-400 dark:bg-gray-800 dark:text-gray-500'
+			: e.quota?.exhausted
+				? 'bg-red-500/15 text-red-700 dark:text-red-300'
+				: e.quota?.low
+					? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+					: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300';
+
+	const quotaText = (q: { remaining: number; limit: number | null }) =>
+		q.limit ? `${q.remaining}/${q.limit}` : `${q.remaining}`;
 
 	const engineLabel = (id: string) =>
 		({
@@ -74,7 +93,7 @@
 <AdminSettingField
 	label={$i18n.t('Automatic search')}
 	description={$i18n.t(
-		'Minerva chooses the best engine for each question on its own. Green means the engine already has its key; gray is skipped. DuckDuckGo is the last resort and needs no key.'
+		'Minerva searches the web on her own when a question needs it, and picks the best engine by question type and remaining quota. Green: ready. Amber: low quota, spared. Red: out of quota. Gray: no key, skipped. DuckDuckGo is the last resort and needs no key. Search is on by default in every chat; use the + button to turn it off in one chat.'
 	)}
 >
 	<div class="flex flex-col gap-1.5">
@@ -85,11 +104,10 @@
 				<div class="mt-1 flex flex-wrap gap-1">
 					{#each r.engines as e (e.engine)}
 						<span
-							class="rounded-md px-1.5 py-0.5 text-[0.6875rem] {e.ready
-								? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-								: 'bg-gray-100 text-gray-400 dark:bg-gray-800 dark:text-gray-500'}"
+							class="rounded-md px-1.5 py-0.5 text-[0.6875rem] {chipClass(e)}"
+							title={e.quota ? `${$i18n.t('Remaining quota')}: ${quotaText(e.quota)}` : ''}
 						>
-							{engineLabel(e.engine)}
+							{engineLabel(e.engine)}{e.quota ? ` · ${quotaText(e.quota)}` : ''}
 						</span>
 					{/each}
 				</div>
