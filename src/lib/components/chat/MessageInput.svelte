@@ -3079,7 +3079,6 @@
 														on:click={async () => {
 															if (callActive) {
 																showCallOverlay.set(true);
-																showTabs.set('voice');
 																return;
 															}
 															if (selectedModels.length > 1) {
@@ -3090,7 +3089,6 @@
 
 															if ($config?.audio?.realtime?.enabled) {
 																showCallOverlay.set(true);
-																showTabs.set(true);
 																return;
 															}
 
@@ -3122,7 +3120,6 @@
 																}
 
 																showCallOverlay.set(true);
-																showTabs.set(true);
 															} catch (err) {
 																// If the user denies the permission or an error occurs, show an error message
 																toast.error(

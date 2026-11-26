@@ -469,7 +469,9 @@
 		}
 		// Persist showTabs: track open/close state separately from saved size
 		// chatControlsSize always retains the last width for openPane()
-		await showTabs.set(!$mobile ? localStorage.showTabs === 'true' : false);
+		// O painel de abas não é reaberto ao iniciar: o estado salvo (ligado pelo modo de voz) abria o
+		// painel vazio por cima de tudo. Abas com conteúdo abrem o painel quando necessário.
+		await showTabs.set(false);
 		showTabs.subscribe((value) => {
 			localStorage.showTabs = value ? 'true' : 'false';
 		});

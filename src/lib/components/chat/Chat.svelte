@@ -139,6 +139,7 @@
 	import Messages from '$lib/components/chat/Messages.svelte';
 	import Navbar from '$lib/components/chat/Navbar.svelte';
 	import ChatTabs from './ChatTabs.svelte';
+	import JarvisCall from './MessageInput/JarvisCall.svelte';
 	import EventConfirmDialog from '../common/ConfirmDialog.svelte';
 	import ElicitationDialog from './ElicitationDialog.svelte';
 	import DeleteConfirmDialog from '../common/ConfirmDialog.svelte';
@@ -2732,8 +2733,8 @@
 			return;
 		}
 
+		// A tela de voz é a JarvisCall (tela cheia), montada abaixo; não abre mais o painel de abas.
 		showCallOverlay.set(true);
-		showTabs.set(true);
 	};
 
 	const initNewChat = async () => {
@@ -6057,6 +6058,19 @@
 		</div>
 	</div>
 </div>
+
+{#if $showCallOverlay && !embedded}
+	<JarvisCall
+		{bridge}
+		bind:callMode
+		bind:files
+		submitPrompt={submitHandler}
+		{stopResponse}
+		modelId={selectedModelIds?.at(0) ?? ''}
+		chatId={$chatId ?? ''}
+		{eventTarget}
+	/>
+{/if}
 
 <style>
 	:global(:where(html:not(.native-scrollbars))) ::-webkit-scrollbar {
