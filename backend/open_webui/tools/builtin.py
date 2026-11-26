@@ -297,8 +297,10 @@ async def search_web(
     __user__: dict = None,
 ) -> str:
     """
-    Search the public web for information. Best for current events, external references,
-    or topics not covered in internal documents.
+    Search the public web. Use it on your own initiative, without asking, whenever the answer depends on
+    current or verifiable information: news, prices and exchange rates, scores, software versions, laws and
+    deadlines, current people or companies, or anything you are unsure about. Do not use it for casual chat,
+    math, translation or stable concepts. The best search engine is chosen automatically.
 
     :param query: The search query to look up
     :param count: Number of results to return (default: chosen automatically)

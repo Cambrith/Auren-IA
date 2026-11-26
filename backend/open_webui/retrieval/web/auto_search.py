@@ -14,6 +14,10 @@ Três rotas internas:
 
 Se nenhum motor com chave responder, o DuckDuckGo (sem chave) é o último recurso.
 Os motores sem chave são ignorados.
+
+Cota: o saldo real de Tavily e Serper é consultado (com cache). Motor sem saldo sai da
+busca; motor com saldo baixo é poupado (a busca usa o outro, e ele só entra se for o único);
+e o Tavily avançado, que custa 2 créditos, vira básico quando o saldo está curto.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ import re
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 
+from open_webui.retrieval.web import quota as Q
 from open_webui.retrieval.web.brave import search_brave
 from open_webui.retrieval.web.duckduckgo import search_duckduckgo
 from open_webui.retrieval.web.exa import search_exa
@@ -234,8 +239,37 @@ def fuse_results(result_lists: list[list[SearchResult]], count: int) -> list[Sea
     return [best[k] for k in ordered[:count]]
 
 
+ADVANCED_TAVILY_MIN_CREDITS = 100
+
+
+def _plan_by_quota(ready: list[dict], quotas: dict, strategy: str) -> tuple[list[dict], list[str]]:
+    """Ordena/filtra os motores prontos pela cota. Devolve (motores a usar, motores poupados ou sem saldo)."""
+    usable, skipped = [], []
+    for e in ready:
+        q = quotas.get(e['engine'])
+        (skipped if q is not None and q.remaining <= 0 else usable).append(e)
+    normal = [e for e in usable if not (quotas.get(e['engine']) and quotas[e['engine']].low)]
+    low = [e for e in usable if e not in normal]
+    if strategy == 'merge' and normal:
+        # Há motor com folga: poupa os que estão acabando.
+        return normal, [e['engine'] for e in skipped + low]
+    return normal + low, [e['engine'] for e in skipped]
+
+
+def _effective_params(e: dict, quotas: dict) -> dict:
+    """Ajusta os parâmetros ao saldo: Tavily avançado (2 créditos) vira básico se o saldo está curto."""
+    params = dict(e.get('params') or {})
+    q = quotas.get(e['engine'])
+    if e['engine'] == 'tavily' and params.get('search_depth') == 'advanced' and q is not None:
+        if q.low or q.remaining < ADVANCED_TAVILY_MIN_CREDITS:
+            params.pop('search_depth')
+    return params
+
+
 async def _run_engine(request, e: dict, query: str, user, cfg: dict, legacy_search: LegacySearch) -> list[SearchResult]:
-    results = await _call_engine(request, e['engine'], query, user, cfg, e.get('params') or {}, legacy_search)
+    params = e.get('params') or {}
+    results = await _call_engine(request, e['engine'], query, user, cfg, params, legacy_search)
+    Q.note_usage(e['engine'], Q.cost_of(e['engine'], params))  # só chega aqui se a chamada não falhou
     return _drop_google_pages(list(results or [])) if e['engine'] == 'serper' else list(results or [])
 
 
@@ -247,7 +281,10 @@ async def run_route(
     count = route.get('count') or config.get('web.search.result_count') or 5
     cfg['web.search.result_count'] = count
     ready = [e for e in route['engines'] if engine_ready(e['engine'], config)]
-    info: dict[str, Any] = {'route': route.get('id'), 'engines': [], 'failed': []}
+    info: dict[str, Any] = {'route': route.get('id'), 'engines': [], 'failed': [], 'spared': []}
+    quotas = await Q.get_quotas([e['engine'] for e in ready], config)
+    ready, info['spared'] = _plan_by_quota(ready, quotas, route['strategy'])
+    ready = [{**e, 'params': _effective_params(e, quotas)} for e in ready]
 
     if route['strategy'] == 'merge':
         chosen = ready[: route.get('max_engines') or len(ready)]
@@ -302,20 +339,26 @@ async def search_auto(
     kind = classify_query(query, hint)
     route = {**ROUTES[kind], 'id': kind}
     results, info = await run_route(request, route, query, user, config, legacy_search)
-    log.info('Pesquisa web automática: rota=%s motores=%s falhas=%s', kind, info['engines'], info['failed'])
+    log.info('Pesquisa web automática: rota=%s motores=%s falhas=%s poupados=%s', kind, info['engines'], info['failed'], info['spared'])
     return results, info
 
 
-def describe_routing(config: dict) -> dict[str, Any]:
-    """Resumo para o painel do administrador: motores prontos e como a Minerva decide."""
+async def describe_routing(config: dict) -> dict[str, Any]:
+    """Resumo para o painel do administrador: motores prontos, cota e como a Minerva decide."""
+    quotas = await Q.get_quotas([n for n in ENGINE_REQUIREMENTS if engine_ready(n, config)], config)
+
+    def engine_info(name: str) -> dict[str, Any]:
+        q = quotas.get(name)
+        return {'engine': name, 'ready': engine_ready(name, config), 'quota': q.public() if q else None}
+
     return {
-        'engines': [{'engine': name, 'ready': engine_ready(name, config)} for name in ENGINE_REQUIREMENTS],
+        'engines': [engine_info(name) for name in ENGINE_REQUIREMENTS],
         'routes': [
             {
                 'id': rid,
                 'name': route['name'],
                 'description': route['description'],
-                'engines': [{'engine': e['engine'], 'ready': engine_ready(e['engine'], config)} for e in route['engines']],
+                'engines': [engine_info(e['engine']) for e in route['engines']],
             }
             for rid, route in ROUTES.items()
         ],

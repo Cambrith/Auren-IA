@@ -6,6 +6,7 @@ import asyncio
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 # O backend exige uma chave e grava dados ao importar; usa valores de teste e uma pasta temporária.
@@ -16,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
 
 import pytest  # noqa: E402
 from open_webui.retrieval.web import auto_search as A  # noqa: E402
+from open_webui.retrieval.web import quota as Q  # noqa: E402
 from open_webui.retrieval.web.main import SearchResult  # noqa: E402
 
 BASE = {
@@ -46,6 +48,22 @@ def res(link, snippet='x'):
 @pytest.fixture(autouse=True)
 def ddgs_present(monkeypatch):
     monkeypatch.setattr(A.importlib.util, 'find_spec', lambda name: object() if name == 'ddgs' else None)
+
+
+@pytest.fixture(autouse=True)
+def no_quota_by_default(monkeypatch):
+    # Os testes nunca chamam a internet para ler saldo; cada teste de cota define o seu.
+    set_quotas(monkeypatch, {})
+    Q.clear_cache()
+
+
+def set_quotas(monkeypatch, table):
+    """table: motor -> (restante, limite). Motores fora da tabela não informam cota."""
+
+    async def fake_get_quotas(engines, config):
+        return {e: (Q.Quota(e, *table[e], 'api', time.time()) if e in table else None) for e in engines}
+
+    monkeypatch.setattr(A.Q, 'get_quotas', fake_get_quotas)
 
 
 def fake_engines(monkeypatch, table):
@@ -215,8 +233,99 @@ def test_unknown_engine_goes_to_legacy_dispatcher():
 
 
 def test_describe_routing_reports_readiness_without_leaking_keys():
-    d = A.describe_routing(cfg(web__search__tavily_api_key='segredo-123'))
+    d = run(A.describe_routing(cfg(web__search__tavily_api_key='segredo-123')))
     assert {e['engine']: e['ready'] for e in d['engines']}['tavily'] is True
     assert {e['engine']: e['ready'] for e in d['engines']}['serper'] is False
     assert [r['id'] for r in d['routes']] == ['noticias', 'geral', 'profunda']
     assert 'segredo-123' not in str(d)
+
+
+# ---------------------------------- cota ----------------------------------
+
+BOTH = dict(web__search__tavily_api_key='k', web__search__serper_api_key='k')
+
+
+def test_engine_without_balance_is_skipped(monkeypatch):
+    set_quotas(monkeypatch, {'tavily': (0, 1000), 'serper': (2000, 2500)})
+    calls = fake_engines(monkeypatch, {'tavily': [res('https://t.com')], 'serper': [res('https://s.com')]})
+    results, info = run(A.search_auto(None, 'oi', None, cfg(**BOTH), None))
+    assert [e for e, _ in calls] == ['serper'] and info['spared'] == ['tavily']
+
+
+def test_low_quota_engine_is_spared_in_a_merge(monkeypatch):
+    set_quotas(monkeypatch, {'tavily': (40, 1000), 'serper': (2000, 2500)})
+    calls = fake_engines(monkeypatch, {'tavily': [res('https://t.com')], 'serper': [res('https://s.com')]})
+    run(A.search_auto(None, 'oi', None, cfg(**BOTH), None))
+    assert [e for e, _ in calls] == ['serper']
+
+
+def test_when_every_engine_is_low_they_are_still_used(monkeypatch):
+    set_quotas(monkeypatch, {'tavily': (40, 1000), 'serper': (100, 2500)})
+    calls = fake_engines(monkeypatch, {'tavily': [res('https://t.com')], 'serper': [res('https://s.com')]})
+    run(A.search_auto(None, 'oi', None, cfg(**BOTH), None))
+    assert sorted(e for e, _ in calls) == ['serper', 'tavily']
+
+
+def test_low_quota_engine_becomes_reserve_in_news(monkeypatch):
+    set_quotas(monkeypatch, {'tavily': (40, 1000), 'serper': (2000, 2500)})
+    calls = fake_engines(monkeypatch, {'tavily': [res('https://t.com')], 'serper': [res('https://s.com/1')]})
+    results, info = run(A.search_auto(None, 'notícias de hoje', None, cfg(**BOTH), None))
+    assert [e for e, _ in calls] == ['serper']  # serper responde primeiro; o Tavily fica de reserva
+    assert info['engines'] == ['serper']
+
+
+def test_advanced_tavily_falls_back_to_basic_when_credits_are_short():
+    low = {'tavily': Q.Quota('tavily', 60, 1000, 'api', time.time())}
+    plenty = {'tavily': Q.Quota('tavily', 900, 1000, 'api', time.time())}
+    e = {'engine': 'tavily', 'params': {'search_depth': 'advanced', 'country': 'brazil'}}
+    assert A._effective_params(e, low) == {'country': 'brazil'}
+    assert A._effective_params(e, plenty)['search_depth'] == 'advanced'
+    assert A._effective_params(e, {})['search_depth'] == 'advanced'  # sem cota conhecida: não mexe
+
+
+def test_successful_search_discounts_the_cached_balance(monkeypatch):
+    Q.clear_cache()
+    Q._cache['tavily'] = Q.Quota('tavily', 100, 1000, 'api', time.time())
+    Q._cache['serper'] = Q.Quota('serper', 100, 2500, 'api', time.time())
+    Q.note_usage('tavily', Q.cost_of('tavily', {'search_depth': 'advanced'}))
+    Q.note_usage('serper', Q.cost_of('serper', {}))
+    assert Q._cache['tavily'].remaining == 98 and Q._cache['serper'].remaining == 99
+    Q.note_usage('tavily', 500)
+    assert Q._cache['tavily'].remaining == 0  # nunca fica negativo
+
+
+def test_quota_low_and_exhausted_flags():
+    now = time.time()
+    assert not Q.Quota('t', 900, 1000, 'api', now).low
+    assert Q.Quota('t', 100, 1000, 'api', now).low  # abaixo de 15%
+    assert Q.Quota('t', 20, 10000, 'api', now).low  # poucas consultas absolutas
+    assert Q.Quota('t', 0, 1000, 'api', now).public()['exhausted']
+
+
+def test_get_quota_uses_cache_and_ignores_unknown_or_unkeyed_engines(monkeypatch):
+    Q.clear_cache()
+    hits = []
+
+    async def fake_fetch(key):
+        hits.append(key)
+        return Q.Quota('tavily', 500, 1000, 'api', time.time())
+
+    monkeypatch.setitem(Q._FETCHERS, 'tavily', ('web.search.tavily_api_key', fake_fetch))
+    c = cfg(web__search__tavily_api_key='k')
+    first = run(Q.get_quota('tavily', c))
+    second = run(Q.get_quota('tavily', c))
+    assert first.remaining == 500 and second is first and hits == ['k']  # segunda vez vem do cache
+    assert run(Q.get_quota('tavily', cfg())) is None  # sem chave
+    assert run(Q.get_quota('duckduckgo', c)) is None  # motor sem API de saldo
+
+
+def test_get_quota_keeps_last_value_when_the_balance_api_fails(monkeypatch):
+    Q.clear_cache()
+    Q._cache['tavily'] = Q.Quota('tavily', 321, 1000, 'api', time.time() - 10_000)  # vencido
+
+    async def boom(key):
+        raise RuntimeError('fora do ar')
+
+    monkeypatch.setitem(Q._FETCHERS, 'tavily', ('web.search.tavily_api_key', boom))
+    got = run(Q.get_quota('tavily', cfg(web__search__tavily_api_key='k')))
+    assert got is not None and got.remaining == 321

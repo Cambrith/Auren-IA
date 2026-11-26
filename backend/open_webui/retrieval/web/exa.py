@@ -2,6 +2,7 @@ import logging
 
 import requests
 from open_webui.retrieval.web.main import SearchResult
+from open_webui.utils.misc import get_allow_block_lists
 
 log = logging.getLogger(__name__)
 
@@ -29,14 +30,18 @@ def search_exa(
 
     headers = {'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json'}
 
+    # A lista do administrador mistura permitidos e bloqueados ("!dominio"); o Exa tem um campo para cada.
+    allow_domains, block_domains = get_allow_block_lists(filter_list)
     payload = {
         'query': query,
         'numResults': count or 5,
-        'includeDomains': filter_list,
+        'includeDomains': allow_domains or None,
+        'excludeDomains': block_domains or None,
         'contents': {'text': {'maxCharacters': max_content_length} if max_content_length is not None else True},
         'type': 'auto',  # Use the auto search type (keyword or neural)
         **(extra or {}),
     }
+    payload = {k: v for k, v in payload.items() if v is not None}
 
     try:
         response = requests.post(f'{EXA_API_BASE}/search', headers=headers, json=payload)

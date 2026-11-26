@@ -2664,7 +2664,7 @@ async def get_web_search_auto(request: Request, user=Depends(get_verified_user))
     from open_webui.retrieval.web.auto_search import describe_routing
 
     config = await Config.get_many(*RETRIEVAL_CONFIG_KEYS.values())
-    return describe_routing(config)
+    return await describe_routing(config)
 
 
 @router.post('/process/web/search')
