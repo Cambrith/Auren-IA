@@ -386,12 +386,53 @@ input[type='number'] {
 	outline: none;
 }
 
+/* Blocos de código limpos: uma superfície suave, sem preto puro. */
+:root {
+	--code-surface: #f6f8fa;
+	--code-border: rgba(15, 23, 42, 0.1);
+	--code-label: #6b7280;
+}
+
+.dark {
+	--code-surface: #0e131e;
+	--code-border: rgba(255, 255, 255, 0.08);
+	--code-label: #8b94a7;
+}
+
 .cm-gutters {
-	@apply !bg-white dark:!bg-black !border-none;
+	background: var(--code-surface) !important;
+	border: none !important;
 }
 
 .cm-editor {
-	@apply bg-white dark:bg-black;
+	background: var(--code-surface);
+}
+
+/* Código só para leitura: sem números de linha, setas de dobra nem linha ativa. */
+:is(.code-readonly, .code-clean) .cm-gutters {
+	display: none !important;
+}
+
+:is(.code-readonly, .code-clean) .cm-activeLine,
+:is(.code-readonly, .code-clean) .cm-activeLineGutter {
+	background: transparent !important;
+}
+
+:is(.code-readonly, .code-clean) .cm-content {
+	padding: 0.875rem 0;
+}
+
+:is(.code-readonly, .code-clean) .cm-line {
+	padding: 0 1.25rem;
+}
+
+:is(.code-readonly, .code-clean) .cm-selectionBackground,
+:is(.code-readonly, .code-clean) .cm-focused .cm-selectionBackground {
+	background: rgba(120, 160, 255, 0.28) !important;
+}
+
+pre.hljs.code-surface {
+	background: var(--code-surface) !important;
 }
 
 .tippy-box[data-theme~='dark'] {

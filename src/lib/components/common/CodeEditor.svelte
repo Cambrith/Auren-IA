@@ -11,7 +11,47 @@
 	import { indentUnit } from '@codemirror/language';
 	import { languages } from '@codemirror/language-data';
 
-	import { oneDark } from '@codemirror/theme-one-dark';
+	import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
+	import { tags as t } from '@lezer/highlight';
+
+	// Tema escuro calmo (sem preto puro e sem cores berrantes), parecido com o de editores
+	// modernos: contraste suficiente para ler, tons suaves para não cansar.
+	const minervaDarkTheme = EditorView.theme(
+		{
+			'&': { color: '#d6dae3', backgroundColor: 'var(--code-surface)' },
+			'.cm-content': { caretColor: '#8ab4f8' },
+			'&.cm-focused .cm-cursor': { borderLeftColor: '#8ab4f8' },
+			'.cm-gutters': {
+				backgroundColor: 'var(--code-surface)',
+				color: '#566077',
+				border: 'none'
+			},
+			'.cm-activeLine': { backgroundColor: 'rgba(255, 255, 255, 0.03)' },
+			'.cm-activeLineGutter': { backgroundColor: 'transparent', color: '#8b94a7' },
+			'&.cm-focused .cm-selectionBackground, .cm-selectionBackground': {
+				backgroundColor: 'rgba(120, 160, 255, 0.28)'
+			}
+		},
+		{ dark: true }
+	);
+
+	const minervaDarkHighlight = HighlightStyle.define([
+		{ tag: [t.keyword, t.controlKeyword, t.moduleKeyword, t.operatorKeyword], color: '#c9a0dc' },
+		{ tag: [t.comment, t.lineComment, t.blockComment], color: '#6c7488', fontStyle: 'italic' },
+		{ tag: [t.string, t.regexp, t.special(t.string)], color: '#a5c9a1' },
+		{ tag: [t.number, t.bool, t.null, t.atom], color: '#e0b27a' },
+		{ tag: [t.function(t.variableName), t.function(t.propertyName)], color: '#8ab4f8' },
+		{ tag: [t.definition(t.variableName), t.definition(t.propertyName)], color: '#d6dae3' },
+		{ tag: [t.typeName, t.className, t.namespace], color: '#9ccfd8' },
+		{ tag: [t.propertyName, t.attributeName], color: '#b8c2d8' },
+		{ tag: [t.operator, t.punctuation, t.bracket], color: '#9aa3b5' },
+		{ tag: [t.tagName, t.self], color: '#e6a3a3' },
+		{ tag: [t.meta, t.annotation], color: '#e0b27a' },
+		{ tag: t.link, color: '#8ab4f8', textDecoration: 'underline' },
+		{ tag: t.invalid, color: '#e6a3a3' }
+	]);
+
+	const minervaDark = [minervaDarkTheme, syntaxHighlighting(minervaDarkHighlight)];
 
 	import { onMount, createEventDispatcher, getContext, tick, onDestroy } from 'svelte';
 
@@ -278,7 +318,7 @@ print("${endTag}")
 
 		if (isDarkMode) {
 			codeEditor.dispatch({
-				effects: editorTheme.reconfigure(oneDark)
+				effects: editorTheme.reconfigure(minervaDark)
 			});
 		}
 
@@ -292,7 +332,7 @@ print("${endTag}")
 						isDarkMode = _isDarkMode;
 						if (_isDarkMode) {
 							codeEditor.dispatch({
-								effects: editorTheme.reconfigure(oneDark)
+								effects: editorTheme.reconfigure(minervaDark)
 							});
 						} else {
 							codeEditor.dispatch({
@@ -347,5 +387,5 @@ print("${endTag}")
 <div
 	bind:this={codeEditorContainerElement}
 	id="code-textarea-{id}"
-	class="{className} h-full w-full min-w-0 overflow-hidden"
+	class="{className} {readOnly ? 'code-readonly' : ''} h-full w-full min-w-0 overflow-hidden"
 />
