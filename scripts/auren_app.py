@@ -11,7 +11,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from PySide6.QtCore import QEventLoop, QStandardPaths, QTimer, QUrl
+from PySide6.QtCore import QEventLoop, QLibraryInfo, QStandardPaths, QTimer, QTranslator, QUrl
 from PySide6.QtGui import QIcon
 from PySide6.QtWebEngineCore import (
     QWebEnginePage,
@@ -461,11 +461,24 @@ class PortalWebEnginePage(QWebEnginePage):
         return super().chooseFiles(mode, oldFiles, acceptedMimeTypes)
 
 
+def _install_qt_translations(app):
+    """Carrega as traduções pt-BR do Qt (menu do botão direito, diálogos nativos)."""
+    folder = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+    for name in ('qtbase', 'qtwebengine'):
+        translator = QTranslator(app)
+        if translator.load(f'{name}_pt_BR', folder):
+            app.installTranslator(translator)
+
+
 def main():
     os.environ.setdefault('QT_QPA_PLATFORMTHEME', 'xdgdesktopportal')
+    flags = os.environ.get('QTWEBENGINE_CHROMIUM_FLAGS', '')
+    if '--lang' not in flags:
+        os.environ['QTWEBENGINE_CHROMIUM_FLAGS'] = f'{flags} --lang=pt-BR'.strip()
     already_up = healthy(timeout=0.25)
 
     app = QApplication(sys.argv)
+    _install_qt_translations(app)
     app.setApplicationName('Minerva')
     app.setDesktopFileName('auren')
     app.setWindowIcon(QIcon(str(ROOT / 'static/favicon.png')))
