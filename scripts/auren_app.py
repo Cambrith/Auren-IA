@@ -19,6 +19,7 @@ from PySide6.QtWebEngineCore import (
     QWebEngineProfile,
     QWebEngineSettings,
 )
+from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -405,6 +406,25 @@ _GRANTED_PERMISSIONS = frozenset(
 )
 
 
+class _NewWindowPage(QWebEnginePage):
+    """Recebe o pedido de "nova janela" do Qt e abre só o visualizador de código-fonte."""
+
+    def __init__(self, owner):
+        super().__init__(owner.profile(), owner)
+        self._owner = owner
+
+    def acceptNavigationRequest(self, url, nav_type, is_main_frame):
+        # O Qt pede a aba do código-fonte apontando para a própria página atual
+        # (não para "view-source:"); links com target=_blank apontam para outro lugar.
+        owner_url = self._owner.url().toString().split('#')[0]
+        if url.scheme() == 'view-source':
+            self._owner.show_source(url)
+        elif url.toString().split('#')[0] == owner_url:
+            self._owner.show_source(QUrl(f'view-source:{owner_url}'))
+        QTimer.singleShot(0, self.deleteLater)
+        return False
+
+
 class PortalWebEnginePage(QWebEnginePage):
     """QWebEnginePage que usa o diálogo nativo do KDE Plasma ao anexar arquivos/pastas.
 
@@ -418,6 +438,20 @@ class PortalWebEnginePage(QWebEnginePage):
         settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanAccessClipboard, True)
         settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanPaste, True)
         self.permissionRequested.connect(self._on_permission_requested)
+
+    def createWindow(self, window_type):
+        """"Ver código da página" pede uma aba nova; sem isto o Qt a descartava."""
+        return _NewWindowPage(self)
+
+    def show_source(self, url):
+        view = QWebEngineView()
+        view.setPage(QWebEnginePage(self.profile(), view))
+        view.setWindowTitle('Código da página — Minerva')
+        view.resize(1100, 760)
+        view.setUrl(url)
+        view.show()
+        # Guarda a referência: sem ela o Python destrói a janela logo após abrir.
+        self._source_views = [*getattr(self, '_source_views', []), view]
 
     @staticmethod
     def _on_permission_requested(permission):
