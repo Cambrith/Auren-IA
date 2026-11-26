@@ -12,6 +12,7 @@
 	import AdminSettingField from './AdminSettingField.svelte';
 	import AdminSettingRow from './AdminSettingRow.svelte';
 	import AdminSettingSection from './AdminSettingSection.svelte';
+	import WebSearchProfilesAdmin from './WebSearchProfilesAdmin.svelte';
 
 	const i18n: any = getContext('i18n');
 
@@ -60,6 +61,7 @@
 	];
 
 	let webConfig: any = null;
+	let profilesRefresh = 0;
 	const inputClass =
 		'w-full rounded-lg border border-gray-100/50 bg-gray-50/40 px-2 py-1.5 text-xs text-gray-700 outline-hidden transition-colors placeholder:text-gray-300 focus:border-blue-400 dark:border-white/[0.04] dark:bg-white/[0.03] dark:text-gray-300 dark:placeholder:text-gray-700 dark:focus:border-blue-500';
 	const textareaClass =
@@ -112,6 +114,8 @@
 				LINKUP_SEARCH_PARAMS: linkupParams
 			}
 		});
+
+		profilesRefresh += 1;
 
 		// Convert arrays back to strings for display
 		if (Array.isArray(webConfig.WEB_SEARCH_DOMAIN_FILTER_LIST)) {
@@ -213,6 +217,8 @@
 						</AdminSettingField>
 					{/if}
 
+					<WebSearchProfilesAdmin bind:webConfig bind:refresh={profilesRefresh} />
+
 					<AdminSettingRow
 						label={$i18n.t('settings.admin.web.webSearchEngine.label')}
 						description={$i18n.t('settings.admin.web.webSearchEngine.description')}
@@ -222,9 +228,8 @@
 							id={`${labelId}-control`}
 							bind:value={webConfig.WEB_SEARCH_ENGINE}
 							placeholder={$i18n.t('Select a engine')}
-							required
 						>
-							<option disabled selected value="">{$i18n.t('Select a engine')}</option>
+							<option value="">{$i18n.t('None (use profiles)')}</option>
 							{#each webSearchEngines as engine}
 								{#if engine === 'duckduckgo' || engine === 'ddgs'}
 									<option value={engine} disabled={$config?.features?.slim}>DDGS</option>

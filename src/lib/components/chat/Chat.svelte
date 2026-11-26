@@ -9,6 +9,7 @@
 	} from '$lib/utils/contextUsage';
 	import { v4 as uuidv4 } from 'uuid';
 	import { toast } from 'svelte-sonner';
+	import { webSearchProfile } from '$lib/stores/webSearchProfile';
 
 	import { getContext, setContext, onDestroy, onMount, tick } from 'svelte';
 	import { fade } from 'svelte/transition';
@@ -178,7 +179,7 @@
 	let loading = true;
 	let aurenChatRestored = false;
 	let aurenDraftRestored = false;
-	$: if (!loading && aurenChatRestored && aurenDraftRestored && $config?.auren?.local && typeof document !== 'undefined') {
+	$: if (!loading && aurenChatRestored && aurenDraftRestored && typeof document !== 'undefined') {
 		void tick().then(async () => {
 			const { revealAuren } = await import('$lib/utils/aurenStartup');
 			await revealAuren();
@@ -4476,7 +4477,8 @@
 					($user?.role === 'admin' || $user?.permissions?.features?.code_interpreter)
 						? codeInterpreterEnabled
 						: false,
-				web_search: webSearchActive
+				web_search: webSearchActive,
+				...(webSearchActive ? { web_search_profile: $webSearchProfile } : {})
 			};
 
 		if ($settings?.memory ?? $config?.features?.enable_memories ?? false) {
