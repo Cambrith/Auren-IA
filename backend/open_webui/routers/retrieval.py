@@ -269,6 +269,8 @@ RETRIEVAL_CONFIG_KEYS = {
     'DATALAB_MARKER_STRIP_EXISTING_OCR': 'rag.datalab_marker_strip_existing_ocr',
     'DATALAB_MARKER_USE_LLM': 'rag.datalab_marker_use_llm',
     'DDGS_BACKEND': 'web.search.ddgs_backend',
+    'WEB_SEARCH_PROFILES': 'web.search.profiles',
+    'WEB_SEARCH_DEFAULT_PROFILE': 'web.search.default_profile',
     'DOCLING_API_KEY': 'rag.docling_api_key',
     'DOCLING_PARAMS': 'rag.docling_params',
     'DOCLING_SERVER_URL': 'rag.docling_server_url',
@@ -434,6 +436,8 @@ class ProcessUrlResponse(BaseModel):
 
 class SearchForm(BaseModel):
     queries: list[str]
+    # Perfil de pesquisa escolhido na interface (None = padrão do administrador)
+    profile: str | None = None
 
 
 @router.get('/embedding')
@@ -2638,6 +2642,58 @@ async def search_web(
         raise Exception('No search engine API key found in environment variables')
 
 
+def _use_search_profiles(config: dict, requested: str | None) -> bool:
+    """Perfis valem quando pedidos, quando há perfil padrão ou quando não há motor único configurado."""
+    return bool(requested or config.get('web.search.default_profile') or not config.get('web.search.engine'))
+
+
+async def _search_one_query(
+    request: Request, query: str, user, config: dict, profile: str | None = None
+) -> list[SearchResult]:
+    """Uma consulta: pelos perfis (reserva, junção, idioma) ou pelo motor único de sempre."""
+    if _use_search_profiles(config, profile):
+        from open_webui.retrieval.web.profiles import NoEngineReady, search_with_profiles
+
+        try:
+            results, _info = await search_with_profiles(
+                request, query, user, config, search_web, requested=profile
+            )
+        except NoEngineReady as exc:
+            raise Exception(str(exc)) from exc
+        return results
+    return await search_web(request, config['web.search.engine'], query, user, config=config)
+
+
+@router.get('/web/profiles')
+async def get_web_search_profiles(request: Request, user=Depends(get_verified_user)):
+    """Perfis de pesquisa disponíveis e se cada um tem motor pronto (para o seletor do chat)."""
+    from open_webui.retrieval.web.profiles import describe_profiles
+
+    config = await Config.get_many(*RETRIEVAL_CONFIG_KEYS.values())
+    return describe_profiles(config)
+
+
+class WebSearchProfilesForm(BaseModel):
+    profiles: list[dict] | None = None
+    default: str | None = None
+
+
+@router.post('/web/profiles')
+async def update_web_search_profiles(request: Request, form_data: WebSearchProfilesForm, user=Depends(get_admin_user)):
+    """Salva os perfis e o padrão (somente administrador). Lista vazia volta aos perfis originais."""
+    from open_webui.retrieval.web.profiles import describe_profiles, normalize_profiles
+
+    updates: dict = {}
+    if form_data.profiles is not None:
+        updates['web.search.profiles'] = [] if not form_data.profiles else normalize_profiles(form_data.profiles)
+    if form_data.default is not None:
+        updates['web.search.default_profile'] = form_data.default.strip().lower()
+    if updates:
+        await Config.upsert(updates)
+    config = await Config.get_many(*RETRIEVAL_CONFIG_KEYS.values())
+    return describe_profiles(config)
+
+
 @router.post('/process/web/search')
 async def process_web_search(request: Request, form_data: SearchForm, user=Depends(get_verified_user)):
     config = await Config.get_many(*RETRIEVAL_CONFIG_KEYS.values())
@@ -2670,27 +2726,12 @@ async def process_web_search(request: Request, form_data: SearchForm, user=Depen
 
             async def search_query_with_semaphore(query):
                 async with semaphore:
-                    return await search_web(
-                        request,
-                        config['web.search.engine'],
-                        query,
-                        user,
-                        config=config,
-                    )
+                    return await _search_one_query(request, query, user, config, form_data.profile)
 
             search_tasks = [search_query_with_semaphore(query) for query in form_data.queries]
         else:
             # Unlimited parallel execution
-            search_tasks = [
-                search_web(
-                    request,
-                    config['web.search.engine'],
-                    query,
-                    user,
-                    config=config,
-                )
-                for query in form_data.queries
-            ]
+            search_tasks = [_search_one_query(request, query, user, config, form_data.profile) for query in form_data.queries]
 
         search_results = await asyncio.gather(*search_tasks)
 

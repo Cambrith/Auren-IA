@@ -15,6 +15,7 @@ def search_duckduckgo(
     filter_list: list[str] | None = None,
     concurrent_requests: int | None = None,
     backend: str | None = 'auto',
+    extra: dict | None = None,
 ) -> list[SearchResult]:
     """
     Search using DuckDuckGo's Search API and return the results as a list of SearchResult objects.
@@ -41,7 +42,10 @@ def search_duckduckgo(
         if concurrent_requests:
             ddgs.threads = concurrent_requests
 
-        search_results = ddgs.text(query, safesearch='moderate', max_results=count, backend=backend or 'auto')
+        # extra aceita 'region' (ex.: 'br-pt') e 'timelimit' ('d', 'w', 'm', 'y').
+        search_results = ddgs.text(
+            query, safesearch='moderate', max_results=count, backend=backend or 'auto', **(extra or {})
+        )
     if filter_list:
         search_results = get_filtered_results(search_results, filter_list)
 

@@ -292,8 +292,10 @@ async def calculate_timestamp(
 async def search_web(
     query: str,
     count: Optional[int] = None,
+    profile: Optional[str] = None,
     __request__: Request = None,
     __user__: dict = None,
+    __metadata__: dict = None,
 ) -> str:
     """
     Search the public web for information. Best for current events, external references,
@@ -301,23 +303,39 @@ async def search_web(
 
     :param query: The search query to look up
     :param count: Number of results to return (default: admin-configured value)
+    :param profile: Optional search profile. Use "noticias" for recent events, "profunda" for broad research across several engines, "rapida" for simple lookups, "geral" otherwise. Omit it to let the system choose.
     :return: JSON with search results containing title, link, and snippet for each result
     """
     if __request__ is None:
         return JSONCodec.dumps({'error': 'Request context not available'})
 
     try:
-        engine = await Config.get('web.search.engine')
+        from open_webui.routers.retrieval import RETRIEVAL_CONFIG_KEYS, _search_one_query, _use_search_profiles
+
         user = UserModel(**__user__) if __user__ else None
+        config = await Config.get_many(*RETRIEVAL_CONFIG_KEYS.values())
 
-        configured = await Config.get('web.search.result_count')
+        # A escolha do usuário na interface vale mais; "auto" deixa o modelo (ou o sistema) decidir.
+        ui_choice = ((__metadata__ or {}).get('features') or {}).get('web_search_profile')
+        model_choice = (profile or '').strip().lower() or None
+        if ui_choice and ui_choice != 'auto':
+            chosen = ui_choice
+        elif ui_choice == 'auto':
+            chosen = model_choice or 'auto'
+        else:
+            chosen = model_choice
+
+        configured = config.get('web.search.result_count')
         max_count = 5 if configured is None else configured
-        count = max(1, min(count, max_count)) if count is not None else max_count
 
-        results = await _search_web(__request__, engine, query, user)
+        results = await _search_one_query(__request__, query, user, config, chosen)
 
-        # Limit results
-        results = results[:count] if results else []
+        if _use_search_profiles(config, chosen):
+            # O perfil define quantos resultados traz; só limita se o modelo pediu menos.
+            limit = max(1, min(count, 20)) if count is not None else len(results or [])
+        else:
+            limit = max(1, min(count, max_count)) if count is not None else max_count
+        results = results[:limit] if results else []
 
         return JSONCodec.dumps(
             [{'title': r.title, 'link': r.link, 'snippet': r.snippet} for r in results],

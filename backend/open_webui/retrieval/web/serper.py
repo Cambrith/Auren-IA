@@ -14,6 +14,7 @@ async def search_serper(
     query: str,
     count: int,
     filter_list: list[str] | None = None,
+    extra: dict | None = None,
 ) -> list[SearchResult]:
     """Query the serper.dev Google Search API and return normalised results.
 
@@ -23,7 +24,7 @@ async def search_serper(
     headers = {'X-API-KEY': api_key, 'Content-Type': 'application/json'}
 
     session = await get_session()
-    async with session.post(url, headers=headers, data=JSONCodec.dumps({'q': query})) as response:
+    async with session.post(url, headers=headers, data=JSONCodec.dumps({'q': query, **(extra or {})})) as response:
         response.raise_for_status()
         payload = await response.json()
 

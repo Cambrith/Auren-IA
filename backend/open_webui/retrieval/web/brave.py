@@ -17,6 +17,7 @@ async def search_brave(
     query: str,
     count: int,
     filter_list: list[str] | None = None,
+    extra: dict | None = None,
 ) -> list[SearchResult]:
     """Query the Brave Web Search API and return normalised results.
 
@@ -28,7 +29,7 @@ async def search_brave(
         'Accept-Encoding': 'gzip',
         'X-Subscription-Token': api_key,
     }
-    params = {'q': query, 'count': count}
+    params = {'q': query, 'count': count, **(extra or {})}
 
     session = await get_session()
     async with session.get(url, headers=headers, params=params) as response:

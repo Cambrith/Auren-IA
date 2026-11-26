@@ -14,6 +14,7 @@ def search_exa(
     count: int,
     filter_list: list[str] | None = None,
     max_content_length: int | None = None,
+    extra: dict | None = None,
 ) -> list[SearchResult]:
     """Search using Exa Search API and return the results as a list of SearchResult objects.
 
@@ -34,6 +35,7 @@ def search_exa(
         'includeDomains': filter_list,
         'contents': {'text': {'maxCharacters': max_content_length} if max_content_length is not None else True},
         'type': 'auto',  # Use the auto search type (keyword or neural)
+        **(extra or {}),
     }
 
     try:

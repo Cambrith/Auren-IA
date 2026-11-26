@@ -1295,9 +1295,11 @@ async def chat_web_search_handler(request: Request, form_data: dict, extra_param
     )
 
     try:
+        # Perfil de pesquisa escolhido na interface (vem em features.web_search_profile)
+        chosen_profile = ((extra_params.get('__metadata__') or {}).get('features') or {}).get('web_search_profile')
         results = await process_web_search(
             request,
-            SearchForm(queries=queries),
+            SearchForm(queries=queries, profile=chosen_profile or None),
             user=user,
         )
 

@@ -15,7 +15,7 @@ def search_tavily(
     count: int,
     filter_list: list[str] | None = None,
     search_depth: str = 'basic',
-    # **kwargs,
+    extra: dict | None = None,
 ) -> list[SearchResult]:
     """Search using Tavily's Search API and return the results as a list of SearchResult objects.
 
@@ -33,7 +33,7 @@ def search_tavily(
         'Content-Type': 'application/json',
         'Authorization': f'Bearer {api_key}',
     }
-    data = {'query': query, 'max_results': count, 'search_depth': search_depth}
+    data = {'query': query, 'max_results': count, 'search_depth': search_depth, **(extra or {})}
     response = requests.post(url, headers=headers, json=data)
     response.raise_for_status()
 

@@ -16,6 +16,7 @@ def search_perplexity_search(
     filter_list: Optional[list[str]] = None,
     api_url: str = 'https://api.perplexity.ai/search',
     user=None,
+    extra: dict | None = None,
 ) -> list[SearchResult]:
     """Search using Perplexity API and return the results as a list of SearchResult objects.
 
@@ -39,6 +40,7 @@ def search_perplexity_search(
         payload = {
             'query': query,
             'max_results': count,
+            **(extra or {}),
         }
 
         headers = {
