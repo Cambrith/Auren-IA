@@ -584,19 +584,21 @@ export const resetVectorDB = async (token: string) => {
 	return res;
 };
 
-export type WebSearchProfile = {
+export type WebSearchRoute = {
 	id: string;
 	name: string;
 	description: string;
-	strategy: 'auto' | 'fallback' | 'merge';
-	ready: boolean;
 	engines: { engine: string; ready: boolean }[];
 };
 
-export type WebSearchProfiles = { default: string; profiles: WebSearchProfile[] };
+export type WebSearchAuto = {
+	engines: { engine: string; ready: boolean }[];
+	routes: WebSearchRoute[];
+};
 
-export const getWebSearchProfiles = async (token: string): Promise<WebSearchProfiles | null> => {
-	return await fetch(`${RETRIEVAL_API_BASE_URL}/web/profiles`, {
+/** Quais motores estão prontos e como a pesquisa automática decide (somente leitura). */
+export const getWebSearchAuto = async (token: string): Promise<WebSearchAuto | null> => {
+	return await fetch(`${RETRIEVAL_API_BASE_URL}/web/auto`, {
 		method: 'GET',
 		headers: {
 			'Content-Type': 'application/json',
@@ -611,34 +613,4 @@ export const getWebSearchProfiles = async (token: string): Promise<WebSearchProf
 			console.error(err);
 			return null;
 		});
-};
-
-export const updateWebSearchProfiles = async (
-	token: string,
-	body: { profiles?: unknown[]; default?: string }
-): Promise<WebSearchProfiles> => {
-	let error = null;
-	const res = await fetch(`${RETRIEVAL_API_BASE_URL}/web/profiles`, {
-		method: 'POST',
-		headers: {
-			'Content-Type': 'application/json',
-			Authorization: `Bearer ${token}`
-		},
-		body: JSON.stringify(body)
-	})
-		.then(async (res) => {
-			if (!res.ok) throw await res.json();
-			return res.json();
-		})
-		.catch((err) => {
-			console.error(err);
-			error = err.detail;
-			return null;
-		});
-
-	if (error) {
-		throw error;
-	}
-
-	return res;
 };

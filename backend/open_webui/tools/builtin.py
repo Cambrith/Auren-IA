@@ -292,48 +292,36 @@ async def calculate_timestamp(
 async def search_web(
     query: str,
     count: Optional[int] = None,
-    profile: Optional[str] = None,
+    topic: Optional[str] = None,
     __request__: Request = None,
     __user__: dict = None,
-    __metadata__: dict = None,
 ) -> str:
     """
     Search the public web for information. Best for current events, external references,
     or topics not covered in internal documents.
 
     :param query: The search query to look up
-    :param count: Number of results to return (default: admin-configured value)
-    :param profile: Optional search profile. Use "noticias" for recent events, "profunda" for broad research across several engines, "rapida" for simple lookups, "geral" otherwise. Omit it to let the system choose.
+    :param count: Number of results to return (default: chosen automatically)
+    :param topic: Optional hint about the kind of question: "noticias" for recent events, "profunda" for broad research or comparisons, "geral" otherwise. Omit it to let the system decide.
     :return: JSON with search results containing title, link, and snippet for each result
     """
     if __request__ is None:
         return JSONCodec.dumps({'error': 'Request context not available'})
 
     try:
-        from open_webui.routers.retrieval import RETRIEVAL_CONFIG_KEYS, _search_one_query, _use_search_profiles
+        from open_webui.routers.retrieval import RETRIEVAL_CONFIG_KEYS, _search_one_query, _use_auto_search
 
         user = UserModel(**__user__) if __user__ else None
         config = await Config.get_many(*RETRIEVAL_CONFIG_KEYS.values())
 
-        # A escolha do usuário na interface vale mais; "auto" deixa o modelo (ou o sistema) decidir.
-        ui_choice = ((__metadata__ or {}).get('features') or {}).get('web_search_profile')
-        model_choice = (profile or '').strip().lower() or None
-        if ui_choice and ui_choice != 'auto':
-            chosen = ui_choice
-        elif ui_choice == 'auto':
-            chosen = model_choice or 'auto'
-        else:
-            chosen = model_choice
+        results = await _search_one_query(__request__, query, user, config, (topic or '').strip().lower() or None)
 
-        configured = config.get('web.search.result_count')
-        max_count = 5 if configured is None else configured
-
-        results = await _search_one_query(__request__, query, user, config, chosen)
-
-        if _use_search_profiles(config, chosen):
-            # O perfil define quantos resultados traz; só limita se o modelo pediu menos.
+        if _use_auto_search(config):
+            # A rota automática define quantos resultados traz; só limita se o modelo pediu menos.
             limit = max(1, min(count, 20)) if count is not None else len(results or [])
         else:
+            configured = config.get('web.search.result_count')
+            max_count = 5 if configured is None else configured
             limit = max(1, min(count, max_count)) if count is not None else max_count
         results = results[:limit] if results else []
 

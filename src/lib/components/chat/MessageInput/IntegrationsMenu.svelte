@@ -28,8 +28,6 @@
 
 	import { toast } from 'svelte-sonner';
 
-	import WebSearchProfilePicker from './WebSearchProfilePicker.svelte';
-
 	import Knobs from '$lib/components/icons/Knobs.svelte';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import Switch from '$lib/components/common/Switch.svelte';
@@ -467,10 +465,6 @@
 					</div>
 				</button>
 			</Tooltip>
-
-			{#if webSearchEnabled}
-				<WebSearchProfilePicker />
-			{/if}
 		{/if}
 
 		{#if showImageGenerationButton}

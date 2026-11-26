@@ -3124,9 +3124,6 @@ DEFAULT_CONFIG = {
     'web.search.serphouse_api_key': SERPHOUSE_API_KEY,
     'web.search.serphouse_domain': SERPHOUSE_DOMAIN,
     'web.search.ddgs_backend': DDGS_BACKEND,
-    # Perfis de pesquisa da Minerva (lista vazia = perfis padrão; '' = sem perfil padrão, usa o motor único)
-    'web.search.profiles': [],
-    'web.search.default_profile': '',
     'web.search.jina_api_key': JINA_API_KEY,
     'web.search.jina_api_base_url': JINA_API_BASE_URL,
     'web.search.searchapi_api_key': SEARCHAPI_API_KEY,
