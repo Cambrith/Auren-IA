@@ -1,5 +1,7 @@
 <script lang="ts">
-	import { createEventDispatcher } from 'svelte';
+	import { createEventDispatcher, getContext } from 'svelte';
+
+	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 	import AppEmbed from './AppEmbed.svelte';
 	import type { Embed } from '$lib/apis/apps';
 	import { createAppInteraction } from '$lib/apis/apps';
@@ -63,7 +65,7 @@
 	{#if reply?.content}<Markdown content={reply.content} allowEmbeds={false} />{/if}
 	{#each reply.embeds ?? [] as embed}<AppEmbed {embed} />{/each}
 	{#if reply?.type === 'error' && !reply?.content}<p role="alert">
-			The app could not complete this operation.
+			{$i18n.t('The app could not complete this operation.')}
 		</p>{/if}
 	{#if error}<p role="alert" class="text-red-600">{error}</p>{/if}
 	{#if reply?.type === 'download'}<button

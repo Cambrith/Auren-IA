@@ -1,5 +1,7 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { onDestroy, getContext } from 'svelte';
+
+	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 	import {
 		diffFilePath,
 		highlightDiffFile,
@@ -47,7 +49,7 @@
 					class:changed={segment.changed}
 					style:--diff-token-light={segment.light}
 					style:--diff-token-dark={segment.dark}>{segment.text}</span
-				>{/each}{#if line.noNewline}<span class="opacity-40" title="No newline at end of file">
+				>{/each}{#if line.noNewline}<span class="opacity-40" title={$i18n.t('No newline at end of file')}>
 					↵</span
 				>{/if}{:else}{' '}{/if}</code
 	>
