@@ -3061,7 +3061,7 @@
 													bind:this={modelSelector}
 													multipleEnabled={multipleModels}
 													bind:selectedModels
-													{onSelect}
+													{onModelSelect}
 													showSetDefault={!history?.currentId}
 													placement="auto"
 													align="end"
