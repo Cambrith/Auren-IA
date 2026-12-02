@@ -220,6 +220,8 @@ export const showTabs = writable<
 export const showEmbeds = writable(false);
 /** A voice call is open in the main chat's voice tab. */
 export const voiceCall = writable(false);
+/** Full-screen Jarvis live voice overlay (independent of Tabs). */
+export const showCallOverlay = writable(false);
 export const showFileNav = writable<{
 	machineId: string;
 	directory: string;

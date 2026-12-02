@@ -39,6 +39,7 @@
 		settings,
 		config,
 		voiceCall,
+		showCallOverlay,
 		tools,
 		skills,
 		machines,
@@ -1214,7 +1215,7 @@
 			return;
 		}
 
-		if (lunvri && $temporaryChatEnabled) {
+		if (lunvri && $temporary) {
 			try {
 				const dataUrl = await new Promise<string>((resolve, reject) => {
 					const reader = new FileReader();

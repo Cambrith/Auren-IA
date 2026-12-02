@@ -777,119 +777,6 @@
 									openModel(model);
 								}}
 							>
-								<span class="min-w-0 truncate">{$i18n.t('Actions')}</span>
-								<ChevronDown className="size-3" strokeWidth="2.5" />
-							</button>
-						</Tooltip>
-
-						<div slot="content">
-							<DropdownMenu className="min-w-[10.625rem] shadow-sm">
-								<button
-									class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-gray-900 dark:hover:text-gray-100"
-									type="button"
-									on:click={() => {
-										enableAllHandler();
-									}}
-								>
-									<CheckCircle className="size-3.5" />
-									<div class="flex items-center">{$i18n.t('Enable All')}</div>
-								</button>
-
-								<button
-									class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-gray-900 dark:hover:text-gray-100"
-									type="button"
-									on:click={() => {
-										disableAllHandler();
-									}}
-								>
-									<Minus className="size-3.5" />
-									<div class="flex items-center">{$i18n.t('Disable All')}</div>
-								</button>
-
-								<hr class="mx-1 my-0.5 border-gray-100 dark:border-gray-800" />
-
-								<button
-									class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-gray-900 dark:hover:text-gray-100"
-									type="button"
-									on:click={() => {
-										showAllHandler();
-									}}
-								>
-									<Eye className="size-3.5" />
-									<div class="flex items-center">{$i18n.t('Show All')}</div>
-								</button>
-
-								<button
-									class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-gray-900 dark:hover:text-gray-100"
-									type="button"
-									on:click={() => {
-										hideAllHandler();
-									}}
-								>
-									<EyeSlash className="size-3.5" />
-									<div class="flex items-center">{$i18n.t('Hide All')}</div>
-								</button>
-							</DropdownMenu>
-						</div>
-					</Dropdown>
-				</div>
-			</div>
-
-			{#if models !== null}
-				{#if (models ?? []).length !== 0}
-					<!-- Previous labels retained for i18n extraction: {$i18n.t('Sort by')} -->
-					<div class="@container" id="model-list">
-						<div
-							class="grid grid-cols-[minmax(0,1fr)_9rem_8rem_9.5rem] items-center gap-x-4 px-2 @max-[48rem]:grid-cols-[minmax(0,1fr)_7rem_9.5rem] @max-[48rem]:gap-x-3 @max-[36rem]:grid-cols-[minmax(0,1fr)_9.5rem] @max-[36rem]:gap-x-2 min-h-6 text-xs text-gray-500 dark:text-gray-400"
-						>
-							<button
-								class="flex min-w-0 flex-1 items-center gap-1 py-0.5 text-left"
-								type="button"
-								on:click={() => setSortKey('name')}
-							>
-								{$i18n.t('Name')}
-								{#if sortKey === 'name'}
-									{#if sortDirection === 'asc'}
-										<ChevronUp className="size-2" />
-									{:else}
-										<ChevronDown className="size-2" />
-									{/if}
-								{/if}
-							</button>
-
-							<div class="@max-[48rem]:hidden">{$i18n.t('Owner')}</div>
-
-							<button
-								class="@max-[36rem]:hidden flex min-w-0 items-center gap-1 py-0.5 text-left"
-								type="button"
-								on:click={() => setSortKey('updated_at')}
-							>
-								{$i18n.t('Updated at')}
-								{#if sortKey === 'updated_at'}
-									{#if sortDirection === 'asc'}
-										<ChevronUp className="size-2" />
-									{:else}
-										<ChevronDown className="size-2" />
-									{/if}
-								{/if}
-							</button>
-							<span class="sr-only">{$i18n.t('Actions')}</span>
-						</div>
-
-						<div class="grid gap-y-0.5">
-							{#each models as model (model.id)}
-								{@const localizedModelName = resolveLocalizedModelName(model, $i18n.language)}
-								<div
-									class="grid grid-cols-[minmax(0,1fr)_9rem_8rem_9.5rem] items-center gap-x-4 px-2 @max-[48rem]:grid-cols-[minmax(0,1fr)_7rem_9.5rem] @max-[48rem]:gap-x-3 @max-[36rem]:grid-cols-[minmax(0,1fr)_9.5rem] @max-[36rem]:gap-x-2 min-h-12 rounded-lg py-1.5 hover:bg-black/[0.03] dark:hover:bg-white/[0.03] group text-left {model.write_access
-										? 'cursor-pointer'
-										: ''} {model?.meta?.hidden ? 'opacity-50 dark:opacity-50' : ''}"
-									id="model-item-{model.id}"
-									role="presentation"
-									on:click={(e) => {
-										if (shouldIgnoreRowClick(e.target)) return;
-										openModel(model);
-									}}
-								>
 									<div class="flex min-w-0 items-center gap-2">
 										<div class="shrink-0 self-center">
 											<div
@@ -1127,7 +1014,6 @@
 										{/if}
 									</div>
 								</div>
-							</div>
 						{/each}
 					</div>
 				</div>

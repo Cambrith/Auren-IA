@@ -44,6 +44,7 @@
 		chatTabRequest,
 		openEmbeddedChatIds,
 		voiceCall as _voiceCall,
+		showCallOverlay,
 		temporaryChat as _temporaryChat,
 		mobile,
 		chatTitle as _chatTitle,
@@ -2389,7 +2390,7 @@
 				...$settings,
 				terminalServers: ($settings.terminalServers ?? []).map((s) => ({
 					...s,
-					enabled: $selectedTerminalId !== null && s.url === $selectedTerminalId
+					enabled: $selectedMachineId !== null && s.url === $selectedMachineId
 				}))
 			});
 		}

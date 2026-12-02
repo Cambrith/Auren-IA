@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { jarvisActive, pushAudio, pushSilence, setJarvisState } from '$lib/stores/jarvisVoice';
 	import type { JarvisState } from '$lib/stores/jarvisVoice';
-	import { config, models, settings, showCallOverlay, voiceCall, TTSWorker } from '$lib/stores';
+	import { config, settings, showCallOverlay, voiceCall, TTSWorker } from '$lib/stores';
 	import { onMount, tick, getContext, onDestroy, createEventDispatcher } from 'svelte';
 
 	const dispatch = createEventDispatcher();
