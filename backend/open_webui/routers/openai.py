@@ -38,11 +38,14 @@ from open_webui.models.access_grants import AccessGrants
 from open_webui.models.config import Config
 from open_webui.models.groups import Groups
 from open_webui.models.models import Models
+from open_webui.utils.tether import RelayClient, get_tether_connections
 from open_webui.models.users import UserModel
 from open_webui.utils.access_control import check_model_access, has_connection_access, has_permission
 from open_webui.utils.anthropic import ANTHROPIC_VERSION, get_anthropic_models, is_anthropic_url
+from open_webui.utils.audit import set_audit_model
 from open_webui.utils.auth import get_admin_user, get_verified_user
-from open_webui.utils.headers import get_headers_and_cookies, include_user_info_headers
+from open_webui.utils.aws import sign_aws_request
+from open_webui.utils.headers import bearer_auth_header, get_headers_and_cookies, include_user_info_headers
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import convert_logit_bias_input_to_json, get_provider_function, merge_tool_call_batches
 from open_webui.utils.model_ids import display_model_name, provider_label, strip_provider_model_prefix
@@ -91,7 +94,9 @@ async def send_get_request(
     config=None,
 ):
     try:
-        async with aiohttp.ClientSession(timeout=_MODEL_LIST_TIMEOUT, trust_env=True) as session:
+        async with aiohttp.ClientSession(
+            timeout=_MODEL_LIST_TIMEOUT, trust_env=True, middlewares=(sign_aws_request,)
+        ) as session:
             if request and config:
                 headers, cookies = await get_headers_and_cookies(request, url, key, config, user=user)
             else:
@@ -255,8 +260,55 @@ async def get_openai_connection(idx: int) -> tuple[str, str, dict]:
     return url, key, api_config
 
 
+@cached(ttl=MODELS_CACHE_TTL, key_builder=lambda _func, user: f'openai_tether_models_{user.id}')
+async def get_tether_models(user) -> dict[str, dict]:
+    """Models of the OpenAI-compatible connections the user added in Tether, listed through it."""
+
+    async def fetch(presence, item) -> list[dict]:
+        base_url = f'tether://{presence["connection_id"]}'
+        async with RelayClient(user.id, item['service'], timeout=10) as client:
+            async with client.get(f'{base_url}/models') as response:
+                if response.status >= 400:
+                    raise RuntimeError(f'HTTP {response.status}')
+                ids = [model['id'] for model in (await response.json()).get('data', []) if model.get('id')]
+        return [
+            {
+                'id': model_id,
+                'name': model_id,
+                'object': 'model',
+                'created': int(time.time()),
+                'owned_by': 'openai',
+                'connection_type': 'local',
+                'tags': [{'name': f'{presence["name"]} · {item["name"]}'}],
+                'owner_id': user.id,
+                'base_url': base_url,
+                'service': item['service'],
+            }
+            for model_id in ids
+        ]
+
+    sources = await get_tether_connections(user.id, 'openai')
+    results = await asyncio.gather(*(fetch(*source) for source in sources), return_exceptions=True)
+    models = {}
+    for (presence, item), result in zip(sources, results):
+        if isinstance(result, BaseException):
+            log.info('Could not list models from %s on %s: %s', item['name'], presence['name'], result)
+            continue
+        for model in result:
+            models.setdefault(model['id'], model)
+    return models
+
+
+async def get_tether_model(request: Request, user, model_id) -> dict | None:
+    """The user's own model with this id, unless a shared model already has it."""
+    if not user or not isinstance(model_id, str) or request.app.state.MODELS.get(model_id) is not None:
+        return None
+    return (await get_tether_models(user)).get(model_id)
+
+
 async def clear_models_cache(request: Request):
     await get_all_models.cache.clear()
+    await get_tether_models.cache.clear()
     redis = getattr(request.app.state, 'redis', None)
     if redis is not None:
         await redis.delete(BASE_MODELS_CACHE_KEY)
@@ -800,6 +852,7 @@ async def get_models(request: Request, url_idx: int | None = None, user=Depends(
         async with aiohttp.ClientSession(
             trust_env=True,
             timeout=_MODEL_LIST_TIMEOUT,
+            middlewares=(sign_aws_request,),
         ) as session:
             try:
                 headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
@@ -994,6 +1047,7 @@ async def verify_connection(
     async with aiohttp.ClientSession(
         trust_env=True,
         timeout=_MODEL_LIST_TIMEOUT,
+        middlewares=(sign_aws_request,),
     ) as session:
         try:
             headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
@@ -1196,11 +1250,10 @@ def convert_to_responses_payload(payload: dict) -> dict:
     Convert Chat Completions payload to Responses API format.
 
     Chat Completions: { messages: [{role, content}], ... }
-    Responses API: { input: [{type: "message", role, content: [...]}], instructions: "system" }
+    Responses API: { input: [{type: "message", role, content: [...]}] }
     """
     messages = payload.pop('messages', [])
 
-    system_content = ''
     input_items = []
 
     for msg in messages:
@@ -1213,12 +1266,13 @@ def convert_to_responses_payload(payload: dict) -> dict:
             input_items.extend(_normalize_stored_item(item) for item in merge_tool_call_batches(stored_output))
             continue
 
+        # Newer OpenAI models never prompt-cache top-level instructions.
         if role == 'system':
-            if isinstance(content, str):
-                system_content = content
-            elif isinstance(content, list):
-                system_content = '\n'.join(p.get('text', '') for p in content if p.get('type') == 'text')
-            continue
+            role = 'developer'
+
+        # Reasoning items go back in front of the message or tool calls they led to.
+        if role == 'assistant':
+            input_items.extend(_normalize_stored_item(item) for item in msg.get('reasoning_items') or [])
 
         # Handle assistant messages with tool_calls (from convert_output_to_messages)
         if role == 'assistant' and msg.get('tool_calls'):
@@ -1300,9 +1354,6 @@ def convert_to_responses_payload(payload: dict) -> dict:
     previous_response_id = responses_payload.pop('previous_response_id', None)
     if previous_response_id:
         responses_payload['previous_response_id'] = previous_response_id
-
-    if system_content:
-        responses_payload['instructions'] = system_content
 
     if 'max_tokens' in responses_payload:
         responses_payload['max_output_tokens'] = responses_payload.pop('max_tokens')
@@ -1494,10 +1545,13 @@ async def generate_chat_completion(
 
     requested_preset_id = form_data.get('model')
     model_id = requested_preset_id
+    set_audit_model(model_id)
     # keep the model the client asked for when reached from /api/chat/completions
     if not hasattr(request.state, 'model_id'):
         request.state.model_id = model_id
     model_info = await Models.get_model_by_id(model_id)
+    # The user's own connection, reached through their Tether. Only they can resolve it.
+    tether_model = None if model_info else await get_tether_model(request, user, model_id)
 
     # Check model info and override the payload
     if model_info:
@@ -1518,32 +1572,43 @@ async def generate_chat_completion(
                 payload = await apply_system_prompt_to_body(system, payload, metadata, user)
 
         await check_model_access(user, model_info, bypass_filter)
-    else:
+    elif tether_model is None:
         await check_model_access(user, None, bypass_filter)
 
-    candidate_model_ids = _collect_candidate_model_ids(model_id, requested_preset_id, model_info)
+    # `relay` is closed with the response; the shared pool session never is.
+    session = relay = None
+    if tether_model is not None:
+        # Tether adds the key; the URL and key never reach this server.
+        candidate_model_ids = [model_id]
+        models = {model_id: tether_model}
+        session = relay = RelayClient(user.id, tether_model['service'])
+    else:
+        candidate_model_ids = _collect_candidate_model_ids(model_id, requested_preset_id, model_info)
 
-    # Check if models are already in app state cache to avoid expensive get_all_models() call
-    models = request.app.state.OPENAI_MODELS
-    if not models or not any(cid in models for cid in candidate_model_ids):
-        await get_all_models(request, user=user)
+        # Check if models are already in app state cache to avoid expensive get_all_models() call
         models = request.app.state.OPENAI_MODELS
+        if not models or not any(cid in models for cid in candidate_model_ids):
+            await get_all_models(request, user=user)
+            models = request.app.state.OPENAI_MODELS
 
-    candidate_model_ids = [cid for cid in candidate_model_ids if cid in models]
-    if not candidate_model_ids:
-        raise HTTPException(
-            status_code=404,
-            detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
-        )
+        candidate_model_ids = [cid for cid in candidate_model_ids if cid in models]
+        if not candidate_model_ids:
+            raise HTTPException(
+                status_code=404,
+                detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
+            )
+        session = await get_session()
 
     base_payload = copy.deepcopy(payload)
-    session = await get_session()
 
     for attempt_idx, candidate_id in enumerate(candidate_model_ids):
         is_last_attempt = attempt_idx == len(candidate_model_ids) - 1
-        model = models[candidate_id]
-        idx = model['urlIdx']
-        url, key, api_config = await get_openai_connection(idx)
+        if tether_model is not None:
+            model, url, key, api_config = tether_model, tether_model['base_url'], '', {}
+        else:
+            model = models[candidate_id]
+            idx = model['urlIdx']
+            url, key, api_config = await get_openai_connection(idx)
 
         attempt_payload = copy.deepcopy(base_payload)
         attempt_payload['model'] = candidate_id
@@ -1734,7 +1799,7 @@ async def generate_chat_completion(
 
                 streaming = True
                 return StreamingResponse(
-                    stream_wrapper(r),
+                    stream_wrapper(r, relay),
                     status_code=r.status,
                     headers=_clean_proxy_headers(r.headers),
                 )
@@ -1785,7 +1850,7 @@ async def generate_chat_completion(
                 )
         finally:
             if not streaming:
-                await cleanup_response(r)
+                await cleanup_response(r, relay)
 
         if should_fallback:
             continue
@@ -1935,7 +2000,7 @@ async def responses(
 
     idx = 0
     model_id = form_data.model
-    request.state.model_id = model_id
+    set_audit_model(model_id)
 
     # Enforce per-model access control
     await check_model_access(user, await Models.get_model_by_id(model_id), BYPASS_MODEL_ACCESS_CONTROL)
@@ -2059,7 +2124,7 @@ async def proxy(path: str, request: Request, user=Depends(get_verified_user)):
 
     idx = 0
     model_id = payload.get('model') if isinstance(payload, dict) else None
-    request.state.model_id = model_id
+    set_audit_model(model_id)
     if model_id:
         models = request.app.state.OPENAI_MODELS
         if not models or model_id not in models:

@@ -4,7 +4,6 @@
 	import { createEventDispatcher, onDestroy, onMount } from 'svelte';
 	import { tick, getContext } from 'svelte';
 
-	import { models } from '$lib/stores';
 	import { WEBUI_API_BASE_URL, WEBUI_BASE_URL } from '$lib/constants';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import {
@@ -13,6 +12,9 @@
 	} from '$lib/utils/localizedContent';
 	import AurenProviderBadge from '$lib/components/common/AurenProviderBadge.svelte';
 	import { getModelDisplayMeta, isMinervaModeId } from '$lib/utils/modelSelectorOrg';
+	import { getChatContext } from '$lib/components/chat/context';
+
+	const { models } = getChatContext();
 
 	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 
@@ -23,7 +25,7 @@
 	export let filteredItems = [];
 
 	$: fuse = new Fuse(
-		$models
+		($models ?? [])
 			.filter((model) => !model?.info?.meta?.hidden)
 			.map((model) => {
 				const _item = {
@@ -44,7 +46,7 @@
 		? fuse.search(query).map((e) => {
 				return e.item;
 			})
-		: $models.filter((model) => !model?.info?.meta?.hidden);
+		: ($models ?? []).filter((model) => !model?.info?.meta?.hidden);
 
 	$: if (query) {
 		selectedIdx = 0;
@@ -66,7 +68,7 @@
 	};
 </script>
 
-<div class="px-2 py-1 text-[0.6875rem] text-gray-500 dark:text-gray-400">
+<div class="px-2 py-1 text-[0.6875rem] text-base-500 dark:text-base-400">
 	{$i18n.t('Models')}
 </div>
 
@@ -74,9 +76,9 @@
 	{#each filteredItems as model, modelIdx}
 		<Tooltip content={model.id} placement="top-start">
 			<button
-				class="flex h-[1.6875rem] w-full items-center rounded-xl px-2 text-left text-[0.8125rem] hover:bg-gray-50/40 dark:hover:bg-gray-800/40 {modelIdx ===
+				class="flex h-[1.6875rem] w-full items-center rounded-xl px-2 text-left text-[0.8125rem] hover:bg-base-50/40 dark:hover:bg-base-800/40 {modelIdx ===
 				selectedIdx
-					? 'bg-gray-50/40 dark:bg-gray-800/40 selected-command-option-button'
+					? 'bg-base-50/40 dark:bg-base-800/40 selected-command-option-button'
 					: ''}"
 				type="button"
 				on:click={() => {
@@ -88,7 +90,7 @@
 				on:focus={() => {}}
 				data-selected={modelIdx === selectedIdx}
 			>
-				<div class="flex min-w-0 items-center gap-2 text-black dark:text-gray-100">
+				<div class="flex min-w-0 items-center gap-2 text-base-1000 dark:text-base-100">
 					{#if !isMinervaModeId(model.id)}
 						{@const badgeMeta = getModelDisplayMeta({
 							value: model.id,
