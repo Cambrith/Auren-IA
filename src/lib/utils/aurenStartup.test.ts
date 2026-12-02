@@ -78,4 +78,24 @@ describe('Auren startup sequence', () => {
 		const dispose = installAurenResumeGuard(() => true); dispose();
 		win.dispatchEvent(new Event('auren-resume')); expect(classes.has('auren-resuming')).toBe(false);
 	});
+	it('reveals even if document.fonts.ready never settles', async () => {
+		doc.fonts = { ready: new Promise(() => {}) };
+		const pending = revealAuren();
+		await vi.advanceTimersByTimeAsync(2000);
+		await pending;
+		expect(splash.remove).toHaveBeenCalledTimes(1);
+		expect(classes.has('auren-starting')).toBe(false);
+	});
+	it('reveals even if geometry changes every animation frame', async () => {
+		let width = 300;
+		doc.querySelector = () => {
+			width += 1;
+			return { getBoundingClientRect: () => ({ x: 0, y: 0, width, height: 54 }) };
+		};
+		const pending = revealAuren();
+		await vi.runAllTimersAsync();
+		await pending;
+		expect(splash.remove).toHaveBeenCalledTimes(1);
+		expect(classes.has('auren-starting')).toBe(false);
+	});
 });

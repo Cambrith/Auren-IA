@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Instala o Modo Voz desta cópia da Minerva no usuário (nada de root).
+
+  python3 scripts/minerva_voice_install.py            # unit + minerva-trigger + lançador
+  python3 scripts/minerva_voice_install.py --kde      # + atalho Meta+Shift+M no KDE Plasma
+  python3 scripts/minerva_voice_install.py --uninstall
+  ... --app-env AUREN_PORT=8091 --app-env AUREN_STATE_DIR=~/.local/share/minerva-voz-teste
+      (cópia de teste: o gatilho vira um script que abre o app com essas variáveis)
+
+O que faz:
+  ~/.config/systemd/user/minerva-voz-pipeline.service   (sem [Install]: só sobe sob demanda)
+  ~/.local/bin/minerva-trigger                          (link para scripts/minerva_trigger.py)
+  ~/.local/share/applications/minerva-voz.desktop       (lançador "Minerva Voz")
+O trecho do Hyprland fica em deploy/shortcuts/hyprland.lua (colar à mão).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HOME = Path.home()
+UNIT = HOME / '.config/systemd/user/minerva-voz-pipeline.service'
+TRIGGER = HOME / '.local/bin/minerva-trigger'
+DESKTOP = HOME / '.local/share/applications/minerva-voz.desktop'
+DEFAULT_PYTHON = HOME / 'Projetos/Minerva-Assistente/.venv/bin/python'
+SHORTCUT = 'Meta+Shift+M'
+
+
+def install(python: Path, kde: bool, app_env: list[str] | None = None) -> None:
+    UNIT.parent.mkdir(parents=True, exist_ok=True)
+    unit = (ROOT / 'deploy/systemd/minerva-voz-pipeline.service').read_text()
+    UNIT.write_text(unit.replace('@ROOT@', str(ROOT)).replace('@PYTHON@', str(python)))
+    subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
+    print(f'unit: {UNIT}')
+
+    TRIGGER.parent.mkdir(parents=True, exist_ok=True)
+    if TRIGGER.is_symlink() or TRIGGER.exists():
+        TRIGGER.unlink()
+    (ROOT / 'scripts/minerva_trigger.py').chmod(0o755)
+    if app_env:
+        import shlex
+
+        exports = ''.join(f'export {shlex.quote(kv)}\n' for kv in app_env)
+        TRIGGER.write_text(
+            f'#!/bin/sh\n# Gerado por minerva_voice_install.py\n{exports}'
+            f'exec {shlex.quote(str(ROOT / "scripts/minerva_trigger.py"))} "$@"\n'
+        )
+        TRIGGER.chmod(0o755)
+    else:
+        TRIGGER.symlink_to(ROOT / 'scripts/minerva_trigger.py')
+    print(f'gatilho: {TRIGGER}')
+
+    desktop = (ROOT / 'deploy/desktop/minerva-voz.desktop').read_text()
+    desktop = desktop.replace('@TRIGGER@', str(TRIGGER)).replace('@ROOT@', str(ROOT))
+    if kde:
+        desktop += f'X-KDE-Shortcuts={SHORTCUT}\n'
+    DESKTOP.parent.mkdir(parents=True, exist_ok=True)
+    DESKTOP.write_text(desktop)
+    print(f'lançador: {DESKTOP}')
+
+    if kde:
+        kwrite = shutil.which('kwriteconfig6')
+        if kwrite:
+            subprocess.run(
+                [kwrite, '--file', 'kglobalshortcutsrc', '--group', 'services', '--group',
+                 'minerva-voz.desktop', '--key', '_launch', SHORTCUT],
+                check=False,
+            )
+        subprocess.run(['kbuildsycoca6'], check=False, capture_output=True)
+        print(f'atalho KDE: {SHORTCUT} (se não responder: Configurações > Atalhos > Minerva Voz)')
+
+
+def uninstall() -> None:
+    subprocess.run(['systemctl', '--user', 'stop', UNIT.name], check=False, capture_output=True)
+    for path in (UNIT, TRIGGER, DESKTOP):
+        if path.is_symlink() or path.exists():
+            path.unlink()
+            print(f'removido: {path}')
+    kwrite = shutil.which('kwriteconfig6')
+    if kwrite:
+        subprocess.run(
+            [kwrite, '--file', 'kglobalshortcutsrc', '--group', 'services', '--group',
+             'minerva-voz.desktop', '--key', '_launch', '--delete'],
+            check=False,
+        )
+    subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--kde', action='store_true', help=f'registra o atalho {SHORTCUT} no KDE Plasma')
+    parser.add_argument('--python', default=os.environ.get('MINERVA_VOICE_PYTHON', str(DEFAULT_PYTHON)))
+    parser.add_argument('--app-env', action='append', metavar='CHAVE=VALOR',
+                        help='variável para o app aberto pelo gatilho (repetível)')
+    parser.add_argument('--uninstall', action='store_true')
+    args = parser.parse_args()
+    if args.uninstall:
+        uninstall()
+    else:
+        for kv in args.app_env or []:
+            if '=' not in kv:
+                parser.error(f'--app-env espera CHAVE=VALOR: {kv}')
+        app_env = [k + '=' + os.path.expanduser(v) for k, v in (kv.split('=', 1) for kv in args.app_env or [])]
+        install(Path(args.python), args.kde, app_env)
+
+
+if __name__ == '__main__':
+    main()

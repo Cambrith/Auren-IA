@@ -57,6 +57,33 @@
 
 	let loaded = false;
 
+	// Modo Voz (/voice) ocupa a tela toda, sem barra lateral.
+	const isVoicePath = (path: string) => path === '/voice' || path.startsWith('/voice/');
+	$: isVoiceRoute = isVoicePath($page.url.pathname);
+	// Rota para onde o Modo Voz volta ao sair (o último Chat/Dev aberto).
+	$: if (!isVoiceRoute && $page.url.pathname) {
+		sessionStorage.setItem('minerva.lastPath', `${$page.url.pathname}${$page.url.search}`);
+	}
+
+	// Chamado pela janela nativa (atalho global `minerva-trigger`): troca de modo sem recarregar.
+	onMount(() => {
+		const w = window as any;
+		w.__minervaMode = (mode: string, toggle: boolean) => {
+			const path = location.pathname;
+			if (mode === 'voice') {
+				if (isVoicePath(path)) {
+					if (toggle) window.dispatchEvent(new CustomEvent('minerva-voice-toggle'));
+				} else void goto('/voice');
+			} else if (mode === 'dev') {
+				if (!path.startsWith('/dev')) void goto('/dev');
+			} else if (path.startsWith('/dev') || isVoicePath(path)) void goto('/');
+			return true;
+		};
+		return () => {
+			delete w.__minervaMode;
+		};
+	});
+
 	let version;
 	let handledSettingsUrl = '';
 
@@ -315,6 +342,8 @@
 		} catch (e) {
 			console.error('Failed to load user settings:', e);
 			toast.error($i18n.t('Failed to load Interface settings'));
+			const { revealAuren } = await import('$lib/utils/aurenStartup');
+			void revealAuren();
 			return;
 		}
 
@@ -490,7 +519,7 @@
 
 		loaded = true;
 		await tick();
-		if ($config?.auren?.local && !($page.url.pathname === '/' || $page.url.pathname.startsWith('/c/') || $page.url.pathname.startsWith('/folders/'))) {
+		if (!($page.url.pathname === '/' || $page.url.pathname.startsWith('/c/') || $page.url.pathname.startsWith('/folders/'))) {
 			const { revealAuren } = await import('$lib/utils/aurenStartup');
 			void revealAuren();
 		}
@@ -540,7 +569,9 @@
 			{#if !['user', 'admin'].includes($user?.role)}
 				<AccountPending />
 			{:else}
-				<Sidebar />
+				{#if !isVoiceRoute}
+					<Sidebar />
+				{/if}
 
 				{#if loaded}
 					<main class="contents">

@@ -42,6 +42,11 @@
 	<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" class={className}>
 		<path stroke-linecap="round" stroke-linejoin="round" d="M3 5.5A1.5 1.5 0 0 1 4.5 4h3.3a1.5 1.5 0 0 1 1.15.54l.85 1.02a1.5 1.5 0 0 0 1.15.54h4.55A1.5 1.5 0 0 1 17 7.6v6.9A1.5 1.5 0 0 1 15.5 16h-11A1.5 1.5 0 0 1 3 14.5v-9Z" />
 	</svg>
+{:else if key === 'folder-off'}
+	<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" class={className}>
+		<path stroke-linecap="round" stroke-linejoin="round" opacity="0.75" d="M3 5.5A1.5 1.5 0 0 1 4.5 4h3.3a1.5 1.5 0 0 1 1.15.54l.85 1.02a1.5 1.5 0 0 0 1.15.54h4.55A1.5 1.5 0 0 1 17 7.6v6.9A1.5 1.5 0 0 1 15.5 16h-11A1.5 1.5 0 0 1 3 14.5v-9Z" />
+		<path stroke-linecap="round" d="M3.5 16.5 16.5 3.5" />
+	</svg>
 {:else if key === 'branch'}
 	<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" class={className}>
 		<circle cx="6" cy="5" r="1.75" />

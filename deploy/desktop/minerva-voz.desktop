@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Minerva Voz
+Name[pt_BR]=Minerva Voz
+GenericName=Assistente de voz
+Comment=Abre a Minerva direto no Modo Voz (ou alterna a escuta)
+Exec=@TRIGGER@ voice
+Icon=@ROOT@/static/favicon.png
+Terminal=false
+Categories=ArtificialIntelligence;X-Cb-IA;
+StartupNotify=false
+X-KDE-StartupNotify=false

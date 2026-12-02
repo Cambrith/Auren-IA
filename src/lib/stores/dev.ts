@@ -34,6 +34,8 @@ export interface DevLiveSession {
 export const devHistoryItems = writable<DevHistorySummary[]>([]);
 export const devActiveHistoryId = writable<string | null>(null);
 export const devNewSessionTrigger = writable<number>(0);
+export const devActiveCwd = writable<string>('');
+export const devPendingNewCwd = writable<string | null>(null);
 export const devLiveSessions = writable<Record<string, DevLiveSession>>({});
 
 export async function reloadDevHistory(token: string): Promise<void> {

@@ -144,41 +144,47 @@ def format_model_name(model_id: str) -> str:
     pretty = " ".join(_format_model_token(t) for t in tokens)
     return pretty
 
-# Modos inteligentes da Minerva Dev auditados por benchmarks oficiais (AA Index v5, SWE-bench,
-# DeepSWE, LiveCodeBench, Terminal-Bench) e estresse ao vivo de estabilidade, latência e tool calling.
+# Modos da Minerva Dev reordenados em 2026-11-25 com base em (1) teste ao vivo pelo fcc-server
+# (3 chamadas com tool calling por modelo), (2) logs reais do fcc (25/10-25/11) e (3) benchmarks
+# públicos (Artificial Analysis, llm-stats, BenchLM, benchmark.ai). Groq fica fora do Dev: 55 de 60
+# chamadas reais falharam (400/413/404). Fallbacks alternam provedores para não caírem juntos.
+DEFAULT_MINERVA_MODE = "sabia"
+
 MINERVA_DEV_MODES: dict[str, dict[str, Any]] = {
-    "harmonia": {
-        "label": "Harmonia",
-        "description": "Equilíbrio entre código agêntico (SWE 70,9%), estabilidade 100% e resposta rápida",
-        "model": "nvidia_nim/poolside/laguna-xs-2.1",
+    "sabia": {
+        "label": "Sábia",
+        "description": "Máxima profundidade: Kimi K3.1 Pro (melhor modelo aberto, ~30 s por resposta) com fallbacks de outros provedores",
+        "model": "nvidia_nim/moonshotai/kimi-k3.1-pro",
         "fallbacks": [
-            "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+            "gemini/models/gemini-4-hydrogen",
+            "nvidia_nim/minimaxai/minimax-m3.1-flash",
+            "nvidia_nim/mistralai/mistral-large-4-1t-a52b",
             "cerebras/qwen-3.8-27b",
-            "groq/qwen/qwen3.8-27b",
             "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b",
         ],
     },
-    "sabia": {
-        "label": "Sábia",
-        "description": "Máxima profundidade agêntica (550B MoE, 1M ctx, SWE 71,9%) com alta estabilidade",
-        "model": "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+    "harmonia": {
+        "label": "Harmonia",
+        "description": "Equilíbrio: MiniMax M3.1 Flash (5-15 s, boa nota agêntica) com Cerebras e Laguna rápidos de reserva",
+        "model": "nvidia_nim/minimaxai/minimax-m3.1-flash",
         "fallbacks": [
-            "nvidia_nim/minimaxai/minimax-m3.1-flash",
-            "nvidia_nim/poolside/laguna-xs-2.1",
-            "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b",
-            "open_router/particle-ai/particle-1:free",
             "cerebras/qwen-3.8-27b",
+            "nvidia_nim/poolside/laguna-xs-2.1",
+            "nvidia_nim/mistralai/mistral-large-4-1t-a52b",
+            "cloudflare/@cf/qwen/qwen3.8-27b",
+            "nvidia_nim/moonshotai/kimi-k3.1-pro",
         ],
     },
     "impeto": {
         "label": "Ímpeto",
-        "description": "Velocidade extrema (<1s) e alta disponibilidade de cota permanente no terminal",
+        "description": "Velocidade (~2 s): Cerebras e Laguna, com Cloudflare e Gemini Lite de reserva (sem Groq)",
         "model": "cerebras/qwen-3.8-27b",
         "fallbacks": [
-            "groq/qwen/qwen3.8-27b",
-            "cerebras/gpt-oss-120b",
-            "groq/openai/gpt-oss-120b",
+            "nvidia_nim/poolside/laguna-xs-2.1",
             "cloudflare/@cf/qwen/qwen3.8-27b",
+            "cerebras/gpt-oss-120b",
+            "gemini/models/gemini-3.5-flash-lite",
+            "cohere/command-a-plus-05-2026",
         ],
     },
 }
@@ -188,7 +194,7 @@ FREE_PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     "nvidia_nim": {
         "label": "NVIDIA NIM (Gratuito)",
         "env_key": "NVIDIA_NIM_API_KEY",
-        "default_model": "nvidia_nim/poolside/laguna-xs-2.1",
+        "default_model": "nvidia_nim/moonshotai/kimi-k3.1-pro",
     },
     "gemini": {
         "label": "Google Gemini (Gratuito)",
@@ -276,6 +282,72 @@ def is_free_model(model_id: str, provider: str = "") -> bool:
     return False
 
 
+_VISION_MODEL_MARKERS: tuple[str, ...] = (
+    "-vl",
+    "vision",
+    "pixtral",
+    "llama-4",
+    "llama-3.2-11b-vision",
+    "llama-3.2-90b-vision",
+    "gemma-3",
+    "gpt-4o",
+    "gpt-5",
+    "claude-",
+    "qwen3.5",
+    "qwen3.8",
+    "qwen-3.8",
+    "nemotron-3.5-super-vl",
+    "aya-vision",
+    "command-a-vision",
+    "kimi-k2.5",
+    "glm-4.6v",
+    "minimax-m3",
+)
+
+_FULL_OMNI_MARKERS: tuple[str, ...] = (
+    "gemma-4",
+    "clef-omni",
+)
+
+
+def detect_model_modalities(model_id: str) -> dict[str, bool]:
+    """Detecta modalidades de entrada suportadas nativamente pelo modelo (text, image, audio, video)."""
+    low = (model_id or "").strip().lower()
+    if not low:
+        return {"text": True, "image": False, "audio": False, "video": False}
+
+    # Utilitários especializados de áudio/imagem não entram como chat multimodal geral aqui
+    if any(ex in low for ex in ("-tts", "transcribe", "embed", "lyria")):
+        return {"text": True, "image": False, "audio": False, "video": False}
+
+    # Modelos Gemini nativos (2.5, 3.x, 4.x, flash, pro, omni)
+    is_gemini_family = (
+        low.startswith("gemini/")
+        or "gemini-2.5" in low
+        or "gemini-3" in low
+        or "gemini-4" in low
+        or "gemini-flash" in low
+        or "gemini-pro" in low
+        or "gemini-omni" in low
+    )
+    if is_gemini_family:
+        return {"text": True, "image": True, "audio": True, "video": True}
+
+    # Gemma 4, Clef Omni e Qwen Omni
+    if any(m in low for m in _FULL_OMNI_MARKERS) or ("qwen" in low and "omni" in low):
+        return {"text": True, "image": True, "audio": True, "video": True}
+
+    # Nemotron 3 Nano Omni suporta imagem + áudio
+    if "nemotron-3-nano-omni" in low:
+        return {"text": True, "image": True, "audio": True, "video": False}
+
+    # Modelos com visão (imagem)
+    if any(m in low for m in _VISION_MODEL_MARKERS):
+        return {"text": True, "image": True, "audio": False, "video": False}
+
+    return {"text": True, "image": False, "audio": False, "video": False}
+
+
 def detect_minerva_mode(model: str) -> str | None:
     """Retorna o ID do modo da Minerva correspondente ao modelo ativo, ou None se manual."""
     for mode_id, cfg in MINERVA_DEV_MODES.items():
@@ -342,6 +414,8 @@ def build_claude_env(
             "DISABLE_FEEDBACK_COMMAND": "1",
             "DISABLE_ERROR_REPORTING": "1",
             "LANG": env.get("LANG") or "pt_BR.UTF-8",
+            # O computer use mostra "Minerva" (nome, cor e cursor) no lugar de "Claude".
+            "COMPUTER_USE_LINUX_AGENT_NAME": "Minerva",
         }
     )
     return env

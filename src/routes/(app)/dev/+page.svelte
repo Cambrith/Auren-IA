@@ -8,44 +8,52 @@
 		getDevHistoryItem,
 		getDevProjectInfo,
 		getDevStatus,
-		listDevDirs,
 		listDevFiles,
 		listDevSessions,
+		pickDevDirectory,
 		readDevFile,
 		saveDevHistoryItem,
 		setDevMode,
 		stopDevRun,
 		streamDevChat,
 		synthesizeDevTitle,
-		type DevDirEntry,
+		uploadDevMedia,
 		type DevFileContentResponse,
 		type DevFileEntry,
 		type DevGitFile,
+		type DevMediaAttachment,
 		type DevModeInfo,
 		type DevModelInfo,
 		type DevProjectInfoResponse,
 		type DevProviderInfo,
-		type DevSessionEntry
+		type DevSessionEntry,
+		type DevToolImage
 	} from '$lib/apis/dev';
-	import Markdown from '$lib/components/chat/Messages/Markdown.svelte';
+	import DevCodeBlock from '$lib/components/dev/DevCodeBlock.svelte';
 	import DevComposer from '$lib/components/dev/DevComposer.svelte';
 	import DevInspector from '$lib/components/dev/DevInspector.svelte';
+	import DevMarkdown from '$lib/components/dev/DevMarkdown.svelte';
 	import DevSystemCard from '$lib/components/dev/DevSystemCard.svelte';
 	import DevToolIcon from '$lib/components/dev/DevToolIcon.svelte';
 	import DevToolTimeline from '$lib/components/dev/DevToolTimeline.svelte';
 	import {
 		SLASH_COMMANDS,
+		type DevAssistantBlock,
 		type DevMessage,
+		type DevPastedSnippet,
 		type DevTodoItem,
 		type EffortLevel,
-		type PermissionMode
+		type PermissionMode,
+		type ToolCallItem
 	} from '$lib/components/dev/types';
 	import { get } from 'svelte/store';
 	import { showSidebar } from '$lib/stores';
 	import {
+		devActiveCwd,
 		devActiveHistoryId,
 		devLiveSessions,
 		devNewSessionTrigger,
+		devPendingNewCwd,
 		persistDevLiveSession,
 		refreshDynamicDevTitle,
 		reloadDevHistory,
@@ -59,15 +67,21 @@
 	let claudeInstalled = false;
 	let activeModel = '';
 	let activeModelName = '';
-	let activeMode: string | null = 'harmonia';
+	let activeMode: string | null = 'sabia';
 	let providers: DevProviderInfo[] = [];
 	let modes: DevModeInfo[] = [];
 	let models: DevModelInfo[] = [];
 
 	// Estado da sessão e workspace
 	let cwd = '';
+	let recentDirs: string[] = [];
+	let pickingDir = false;
 	let extraDirs: string[] = [];
 	let attachedFiles: string[] = [];
+	let attachedMedia: DevMediaAttachment[] = [];
+	let pastedSnippets: DevPastedSnippet[] = [];
+	let uploadingMedia = false;
+	let lightboxImage: DevToolImage | null = null;
 	let currentConvId: string | null = null;
 	let lastLoadedConvId: string | null = null;
 	let lastNewTrigger = 0;
@@ -108,18 +122,20 @@
 	let fileSearchDebounce: ReturnType<typeof setTimeout> | null = null;
 
 	// Modais
-	let showDirModal = false;
-	let dirModalMode: 'cwd' | 'extra' = 'cwd';
-	let dirBrowserCurrent = '';
-	let dirBrowserParent = '';
-	let dirBrowserEntries: DevDirEntry[] = [];
-
 	let showSessionsModal = false;
 	let recentSessions: DevSessionEntry[] = [];
 
 	let feedContainer: HTMLElement | null = null;
+	let feedContentEl: HTMLDivElement | null = null;
+	let observedFeedContentEl: HTMLDivElement | null = null;
+	let feedResizeObserver: ResizeObserver | null = null;
 	let composerRef: DevComposer | null = null;
 	let userScrolledUp = false;
+	let hasUnreadBelow = false;
+	let lastScrollTop = 0;
+	let isProgrammaticScroll = false;
+	let programmaticResetTimer: ReturnType<typeof setTimeout> | null = null;
+	let userWheelUpAt = 0;
 
 	// Sessões em execução em paralelo
 	$: activeLiveSession = currentConvId ? ($devLiveSessions[currentConvId] ?? null) : null;
@@ -150,7 +166,8 @@
 	}
 
 	// Reativos derivados
-	$: folderName = cwd ? cwd.split('/').filter(Boolean).pop() || cwd : 'PC inteiro';
+	$: devActiveCwd.set(cwd || '');
+	$: folderName = cwd ? cwd.split('/').filter(Boolean).pop() || cwd : 'Sem pasta';
 	$: allTools = messages.flatMap((m) => m.tools || []);
 	$: activeModeObj = modes.find((m) => m.id === activeMode) ?? null;
 	$: estTokens = Math.round(
@@ -194,30 +211,106 @@
 		}, 2400);
 	}
 
-	function handleFeedScroll() {
+	function markProgrammaticScroll(durationMs = 90) {
+		isProgrammaticScroll = true;
+		if (programmaticResetTimer) clearTimeout(programmaticResetTimer);
+		programmaticResetTimer = setTimeout(() => {
+			isProgrammaticScroll = false;
+		}, durationMs);
+	}
+
+	function schedulePinToBottom(smooth = false) {
 		if (!feedContainer) return;
-		const dist =
-			feedContainer.scrollHeight - feedContainer.scrollTop - feedContainer.clientHeight;
-		if (dist > 90) {
-			userScrolledUp = true;
-		} else if (dist <= 45) {
-			userScrolledUp = false;
+		markProgrammaticScroll(smooth ? 420 : 100);
+		if (smooth) {
+			feedContainer.scrollTo({ top: feedContainer.scrollHeight, behavior: 'smooth' });
+		} else {
+			requestAnimationFrame(() => {
+				if (!feedContainer || userScrolledUp) return;
+				markProgrammaticScroll(100);
+				feedContainer.scrollTop = feedContainer.scrollHeight;
+				lastScrollTop = feedContainer.scrollTop;
+			});
 		}
 	}
 
-	async function scrollToBottom(force = false) {
+	function handleFeedWheel(e: WheelEvent) {
+		if (e.deltaY < -2) {
+			userWheelUpAt = Date.now();
+		} else if (e.deltaY > 2) {
+			userWheelUpAt = 0;
+		}
+	}
+
+	function handleFeedScroll() {
+		if (!feedContainer) return;
+		const curTop = feedContainer.scrollTop;
+		const maxScroll = feedContainer.scrollHeight - feedContainer.clientHeight;
+		if (maxScroll <= 24) {
+			userScrolledUp = false;
+			hasUnreadBelow = false;
+			lastScrollTop = curTop;
+			return;
+		}
+		const dist = maxScroll - curTop;
+		if (dist <= 32) {
+			userScrolledUp = false;
+			hasUnreadBelow = false;
+		} else if (
+			!isProgrammaticScroll &&
+			dist > 80 &&
+			(curTop < lastScrollTop - 2 || Date.now() - userWheelUpAt < 400)
+		) {
+			userScrolledUp = true;
+		}
+		lastScrollTop = curTop;
+	}
+
+	async function scrollToBottom(force = false, smooth = false) {
 		if (force) {
 			userScrolledUp = false;
+			hasUnreadBelow = false;
+			userWheelUpAt = 0;
 		} else if (userScrolledUp) {
 			return;
 		}
 		await tick();
 		if (feedContainer && (force || !userScrolledUp)) {
-			feedContainer.scrollTop = feedContainer.scrollHeight;
+			schedulePinToBottom(smooth);
+		}
+	}
+
+	function notifyFeedUpdated(targetConvId: string | null) {
+		if (!targetConvId || currentConvId !== targetConvId) return;
+		if (userScrolledUp) {
+			hasUnreadBelow = true;
+		} else {
+			void scrollToBottom(false);
+		}
+	}
+
+	$: if (typeof ResizeObserver !== 'undefined' && feedContentEl !== observedFeedContentEl) {
+		if (feedResizeObserver) {
+			feedResizeObserver.disconnect();
+		}
+		observedFeedContentEl = feedContentEl;
+		if (feedContentEl) {
+			feedResizeObserver = new ResizeObserver(() => {
+				if (!feedContainer) return;
+				const maxScroll = feedContainer.scrollHeight - feedContainer.clientHeight;
+				if (maxScroll <= 24) {
+					userScrolledUp = false;
+					hasUnreadBelow = false;
+				} else if (!userScrolledUp) {
+					schedulePinToBottom(false);
+				}
+			});
+			feedResizeObserver.observe(feedContentEl);
 		}
 	}
 
 	const CWD_STORAGE_KEY = 'minerva.dev.cwd';
+	const RECENT_DIRS_STORAGE_KEY = 'minerva.dev.recentDirs';
 
 	async function refreshGit() {
 		if (!cwd) {
@@ -311,7 +404,7 @@
 			claudeInstalled = st.claude_installed;
 			activeModel = st.active_model;
 			activeModelName = st.active_model_name;
-			activeMode = st.active_mode || 'harmonia';
+			activeMode = st.active_mode ?? (st.active_model ? null : 'sabia');
 			providers = st.providers;
 			modes = st.modes;
 			models = st.models;
@@ -320,6 +413,17 @@
 				const savedCwd = localStorage.getItem(CWD_STORAGE_KEY);
 				if (savedCwd !== null) {
 					cwd = savedCwd;
+				}
+				try {
+					const rawRecent = localStorage.getItem(RECENT_DIRS_STORAGE_KEY);
+					if (rawRecent) {
+						const parsed = JSON.parse(rawRecent);
+						if (Array.isArray(parsed)) {
+							recentDirs = parsed.filter((d): d is string => typeof d === 'string' && d.trim().length > 0).slice(0, 6);
+						}
+					}
+				} catch {
+					recentDirs = [];
 				}
 			}
 			await Promise.all([refreshGit(), refreshProjectContext()]);
@@ -351,8 +455,8 @@
 
 	function handleGlobalKeydown(e: KeyboardEvent) {
 		if (e.key === 'Escape') {
-			if (showDirModal) {
-				showDirModal = false;
+			if (lightboxImage) {
+				lightboxImage = null;
 				return;
 			}
 			if (showSessionsModal) {
@@ -398,6 +502,8 @@
 		if (elapsedInterval) clearInterval(elapsedInterval);
 		if (moodResetTimer) clearTimeout(moodResetTimer);
 		if (fileSearchDebounce) clearTimeout(fileSearchDebounce);
+		if (programmaticResetTimer) clearTimeout(programmaticResetTimer);
+		if (feedResizeObserver) feedResizeObserver.disconnect();
 	});
 
 	$: if (
@@ -414,6 +520,24 @@
 	}
 
 	function openBlankSessionView() {
+		const pendingCwd = get(devPendingNewCwd);
+		if (pendingCwd !== null) {
+			devPendingNewCwd.set(null);
+			const normalized = (pendingCwd || '').trim();
+			if (normalized !== cwd) {
+				cwd = normalized;
+				if (typeof localStorage !== 'undefined') {
+					localStorage.setItem(CWD_STORAGE_KEY, cwd);
+				}
+				if (normalized) {
+					pushRecentDir(normalized);
+				}
+				selectedDiffFile = '';
+				selectedDiffText = '';
+				previewFile = null;
+				void Promise.all([refreshGit(), refreshProjectContext()]);
+			}
+		}
 		currentConvId = null;
 		lastLoadedConvId = null;
 		sessionId = null;
@@ -422,8 +546,12 @@
 		activeRunId = null;
 		abortController = null;
 		attachedFiles = [];
+		attachedMedia = [];
+		pastedSnippets = [];
 		queuedPrompt = null;
 		userScrolledUp = false;
+		hasUnreadBelow = false;
+		lastScrollTop = 0;
 		mascotMood = 'idle';
 	}
 
@@ -501,12 +629,28 @@
 		await persistDevLiveSession(localStorage.token || '', currentConvId, true);
 	}
 
+	function syncActiveSessionModel(modelId: string, modelName: string) {
+		if (!currentConvId) return;
+		const existing = get(devLiveSessions)[currentConvId];
+		if (!existing) return;
+		updateDevLiveSession(currentConvId, (s) => ({
+			...s,
+			model: modelId,
+			modelName,
+			updatedAt: Date.now() / 1000
+		}));
+		if (!existing.isStreaming) {
+			void persistDevLiveSession(localStorage.token || '', currentConvId, false);
+		}
+	}
+
 	async function selectMode(modeId: string) {
 		try {
 			const res = await setDevMode(localStorage.token || '', { mode: modeId });
 			activeMode = res.mode;
 			activeModel = res.model;
 			activeModelName = res.model_name;
+			syncActiveSessionModel(res.model, res.model_name);
 			toast.success(res.message);
 		} catch (err: any) {
 			toast.error(err?.message || 'Falha ao trocar perfil.');
@@ -519,35 +663,127 @@
 			activeMode = res.mode;
 			activeModel = res.model;
 			activeModelName = res.model_name;
+			syncActiveSessionModel(res.model, res.model_name);
 			toast.success(res.message);
 		} catch (err: any) {
 			toast.error(err?.message || 'Falha ao trocar modelo.');
 		}
 	}
 
-	async function openDirPicker(target?: string, mode: 'cwd' | 'extra' = 'cwd') {
-		dirModalMode = mode;
+	function detectFileMediaKind(file: File): 'image' | 'video' | 'audio' | null {
+		const mime = (file.type || '').toLowerCase();
+		const name = (file.name || '').toLowerCase();
+		if (mime.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/.test(name)) return 'image';
+		if (mime.startsWith('video/') || /\.(mp4|webm|mov|mkv|avi|m4v)$/.test(name)) return 'video';
+		if (mime.startsWith('audio/') || /\.(mp3|wav|ogg|flac|m4a|aac|opus)$/.test(name)) return 'audio';
+		return null;
+	}
+
+	async function handleUploadMedia(files: File[]) {
+		if (!files || files.length === 0) return;
+		const token = localStorage.token || '';
+		uploadingMedia = true;
 		try {
-			const res = await listDevDirs(localStorage.token || '', target || cwd);
-			dirBrowserCurrent = res.current;
-			dirBrowserParent = res.parent;
-			dirBrowserEntries = res.directories;
-			showDirModal = true;
-		} catch {
-			toast.error('Não foi possível listar as pastas.');
+			for (const file of files) {
+				const kind = detectFileMediaKind(file);
+				if (!kind) {
+					toast.warning(`Formato não suportado para "${file.name}". Use imagem, vídeo ou áudio.`);
+					continue;
+				}
+				const uploaded = await uploadDevMedia(token, file);
+				attachedMedia = [...attachedMedia, uploaded];
+			}
+		} catch (err: any) {
+			toast.error(err?.message || 'Falha ao enviar mídia.');
+		} finally {
+			uploadingMedia = false;
 		}
 	}
 
-	async function confirmDirectory(path: string) {
-		showDirModal = false;
-		if (dirModalMode === 'extra') {
-			if (path !== cwd && !extraDirs.includes(path)) {
-				extraDirs = [...extraDirs, path];
-				toast.success(`Pasta extra adicionada: ${path.split('/').pop() || path}`);
+	type TodoItem = {
+		content: string;
+		status: 'pending' | 'in_progress' | 'completed';
+		activeForm?: string;
+	};
+
+	function extractMessageTodos(msg: DevMessage): TodoItem[] {
+		const tools = msg.tools || [];
+		for (let i = tools.length - 1; i >= 0; i--) {
+			const t = tools[i];
+			if (t.name === 'TodoWrite' && Array.isArray(t.input?.todos)) {
+				return (t.input.todos as any[])
+					.filter((item) => item && typeof item.content === 'string')
+					.map((item) => ({
+						content: String(item.content),
+						status:
+							item.status === 'completed' || item.status === 'in_progress'
+								? item.status
+								: 'pending',
+						activeForm: typeof item.activeForm === 'string' ? item.activeForm : undefined
+					}));
+			}
+		}
+		return [];
+	}
+
+	function formatElapsed(sec: number): string {
+		const total = Math.max(0, Math.floor(sec));
+		if (total < 60) {
+			return `${sec < 10 ? sec.toFixed(1) : total} s`;
+		}
+		const mins = Math.floor(total / 60);
+		const rem = total % 60;
+		return `${mins} min ${rem} s`;
+	}
+
+	function resolveGroupTools(msg: DevMessage, toolIds: string[]): ToolCallItem[] {
+		const byId = new Map((msg.tools || []).map((t) => [t.id, t]));
+		return toolIds.map((id) => byId.get(id)).filter((t): t is ToolCallItem => Boolean(t));
+	}
+
+	function pushRecentDir(path: string) {
+		const trimmed = (path || '').trim();
+		if (!trimmed) return;
+		const next = [trimmed, ...recentDirs.filter((d) => d !== trimmed)].slice(0, 6);
+		recentDirs = next;
+		if (typeof localStorage !== 'undefined') {
+			localStorage.setItem(RECENT_DIRS_STORAGE_KEY, JSON.stringify(next));
+		}
+	}
+
+	async function pickNativeDirectory(mode: 'cwd' | 'extra' = 'cwd') {
+		if (pickingDir) return;
+		pickingDir = true;
+		try {
+			const res = await pickDevDirectory(localStorage.token || '', {
+				start_dir: cwd || undefined,
+				title:
+					mode === 'extra'
+						? 'Selecionar pasta adicional para Minerva Dev'
+						: 'Selecionar pasta do projeto para Minerva Dev'
+			});
+			if (!res.cancelled && res.path) {
+				await applyDirectoryChoice(res.path, mode);
+			}
+		} catch (err: any) {
+			toast.error(err?.message || 'Não foi possível abrir o seletor de pastas do dispositivo.');
+		} finally {
+			pickingDir = false;
+		}
+	}
+
+	async function applyDirectoryChoice(path: string, mode: 'cwd' | 'extra' = 'cwd') {
+		const cleanPath = (path || '').trim();
+		if (!cleanPath) return;
+		if (mode === 'extra') {
+			if (cleanPath !== cwd && !extraDirs.includes(cleanPath)) {
+				extraDirs = [...extraDirs, cleanPath];
+				toast.success(`Pasta extra adicionada: ${cleanPath.split('/').pop() || cleanPath}`);
 			}
 			return;
 		}
-		cwd = path;
+		cwd = cleanPath;
+		pushRecentDir(cleanPath);
 		if (typeof localStorage !== 'undefined') {
 			localStorage.setItem(CWD_STORAGE_KEY, cwd);
 		}
@@ -556,12 +792,11 @@
 		selectedDiffText = '';
 		previewFile = null;
 		attachedFiles = [];
-		toast.success(`Projeto ativo: ${path}`);
+		toast.success(`Projeto ativo: ${cleanPath}`);
 		await Promise.all([refreshGit(), refreshProjectContext()]);
 	}
 
 	async function clearCwd() {
-		showDirModal = false;
 		cwd = '';
 		if (typeof localStorage !== 'undefined') {
 			localStorage.setItem(CWD_STORAGE_KEY, '');
@@ -571,7 +806,7 @@
 		selectedDiffText = '';
 		previewFile = null;
 		attachedFiles = [];
-		toast.success('Modo PC inteiro (sem pasta fixa) ativado.');
+		toast.success('Pasta removida (Sem pasta).');
 		await Promise.all([refreshGit(), refreshProjectContext()]);
 	}
 
@@ -670,14 +905,14 @@
 			) {
 				await clearCwd();
 			} else if (!hasArg || low === 'escolher') {
-				await openDirPicker(cwd || undefined, 'cwd');
+				await pickNativeDirectory('cwd');
 			} else {
-				await confirmDirectory(arg);
+				await applyDirectoryChoice(arg, 'cwd');
 			}
 			return;
 		}
 		if (name === '/add-dir') {
-			await openDirPicker(cwd || undefined, 'extra');
+			await pickNativeDirectory('extra');
 			return;
 		}
 		if (name === '/status') {
@@ -689,13 +924,13 @@
 			pushSystemCard({
 				kind: 'status',
 				title: 'Diagnóstico da Minerva Dev',
-				subtitle: cwd || 'PC inteiro (sem pasta fixa)',
+				subtitle: cwd || 'Sem pasta',
 				meta: {
 					'Motor FCC': fccOnline ? 'Online (127.0.0.1:8082)' : 'Offline',
 					'Modelo ativo': activeModelName || '—',
 					'Perfil': activeModeObj?.label || 'Manual',
 					'Permissão': permLabels[permissionMode],
-					'Escopo': cwd || 'Controle total do PC ($HOME e /)',
+					'Escopo': cwd || 'Sem pasta',
 					'Provedores': `${providers.length} ativos`,
 					'Git Branch': gitIsRepo ? `${gitBranch} (${gitFiles.length} alt.)` : 'Sem Git'
 				}
@@ -708,7 +943,7 @@
 				pushSystemCard({
 					kind: 'memory',
 					title: cwd ? 'Memória do Projeto' : 'Memória do Sistema',
-					subtitle: cwd || 'PC inteiro (sem pasta fixa)',
+					subtitle: cwd || 'Sem pasta',
 					body: 'Nenhum arquivo `MINERVA.md`, `CLAUDE.md`, `AGENTS.md` ou perfil do sistema encontrado.'
 				});
 			} else {
@@ -718,7 +953,7 @@
 				pushSystemCard({
 					kind: 'memory',
 					title: `${cwd ? 'Memória do Projeto' : 'Memória do Sistema'} (${mfiles.length} ${mfiles.length === 1 ? 'arquivo' : 'arquivos'})`,
-					subtitle: cwd || 'PC inteiro (sem pasta fixa)',
+					subtitle: cwd || 'Sem pasta',
 					body: md
 				});
 			}
@@ -740,7 +975,7 @@
 				await selectMode(normalized);
 			} else {
 				const order = ['harmonia', 'sabia', 'impeto'];
-				const next = order[(order.indexOf(activeMode || 'harmonia') + 1) % order.length];
+				const next = order[(order.indexOf(activeMode || 'sabia') + 1) % order.length];
 				await selectMode(next);
 			}
 			return;
@@ -908,10 +1143,23 @@
 
 		const rawText = (overrideText ?? promptText).trim();
 		const filesSnapshot = isForegroundCall ? [...attachedFiles] : [];
-		if (!rawText && filesSnapshot.length === 0) return;
+		const mediaSnapshot = isForegroundCall ? [...attachedMedia] : [];
+		const snippetsSnapshot = isForegroundCall ? [...pastedSnippets] : [];
+		if (
+			!rawText &&
+			filesSnapshot.length === 0 &&
+			mediaSnapshot.length === 0 &&
+			snippetsSnapshot.length === 0
+		) {
+			return;
+		}
 
 		if (!overrideText && isForegroundCall) promptText = '';
-		if (isForegroundCall) attachedFiles = [];
+		if (isForegroundCall) {
+			attachedFiles = [];
+			attachedMedia = [];
+			pastedSnippets = [];
+		}
 
 		let targetConvId = targetConvIdOverride || currentConvId;
 		if (!targetConvId) {
@@ -921,16 +1169,30 @@
 			devActiveHistoryId.set(targetConvId);
 		}
 
+		const snippetBlocks = snippetsSnapshot
+			.map((s) => `\`\`\`${s.language && s.language !== 'text' ? s.language : ''}\n${s.content.trimEnd()}\n\`\`\``)
+			.join('\n\n');
+		const baseBody = [snippetBlocks, rawText].filter(Boolean).join('\n\n');
+
 		const promptForModel =
 			filesSnapshot.length > 0
-				? `Arquivos em foco: ${filesSnapshot.map((f) => `@${f}`).join(', ')}\n\n${rawText || 'Analise os arquivos citados acima.'}`
-				: rawText;
+				? `Arquivos em foco: ${filesSnapshot.map((f) => `@${f}`).join(', ')}\n\n${baseBody || 'Analise os arquivos citados acima.'}`
+				: baseBody;
+
+		const defaultUserText =
+			snippetsSnapshot.length > 0
+				? ''
+				: mediaSnapshot.length > 0
+					? 'Analise as mídias anexadas.'
+					: 'Analise os arquivos anexados.';
 
 		const userMsg: DevMessage = {
 			id: crypto.randomUUID(),
 			role: 'user',
-			content: rawText || 'Analise os arquivos anexados.',
+			content: rawText || defaultUserText,
 			attachments: filesSnapshot,
+			media: mediaSnapshot,
+			pastedSnippets: snippetsSnapshot,
 			tools: [],
 			phase: '',
 			streaming: false,
@@ -938,13 +1200,15 @@
 		};
 
 		const assistantId = crypto.randomUUID();
-		const sessionModelName = existingSession?.modelName || activeModelName;
+		const sessionModel = activeModel || existingSession?.model || '';
+		const sessionModelName = activeModelName || existingSession?.modelName || '';
 		const assistantMsg: DevMessage = {
 			id: assistantId,
 			role: 'assistant',
 			content: '',
 			thinking: '',
 			thinkingExpanded: false,
+			blocks: [],
 			tools: [],
 			phase: 'Minerva está analisando…',
 			streaming: true,
@@ -975,7 +1239,7 @@
 			sessionId: existingSession ? existingSession.sessionId : sessionId,
 			permissionMode: existingSession ? existingSession.permissionMode : permissionMode,
 			effort: existingSession ? existingSession.effort : effort,
-			model: existingSession ? existingSession.model : activeModel || '',
+			model: sessionModel,
 			modelName: sessionModelName,
 			messages: nextMessages,
 			isStreaming: true,
@@ -1028,7 +1292,8 @@
 					permission_mode: sessionSnapshot.permissionMode,
 					model: sessionSnapshot.model || null,
 					effort: sessionSnapshot.effort || null,
-					extra_dirs: sessionSnapshot.extraDirs
+					extra_dirs: sessionSnapshot.extraDirs,
+					media: mediaSnapshot
 				},
 				{
 					onRun: ({ run_id }) => {
@@ -1052,16 +1317,25 @@
 							thinking: (m.thinking || '') + (text || ''),
 							phase: 'Raciocinando…'
 						}));
+						notifyFeedUpdated(targetConvId);
 					},
 					onText: ({ text: delta }) => {
-						updateAssistant((m) => ({
-							...m,
-							content: m.content + delta,
-							phase: 'Respondendo…'
-						}));
-						if (currentConvId === targetConvId) {
-							void scrollToBottom(false);
-						}
+						updateAssistant((m) => {
+							const blocks: DevAssistantBlock[] = [...(m.blocks || [])];
+							const last = blocks[blocks.length - 1];
+							if (last && last.type === 'text') {
+								blocks[blocks.length - 1] = { type: 'text', text: last.text + delta };
+							} else {
+								blocks.push({ type: 'text', text: delta });
+							}
+							return {
+								...m,
+								content: m.content + delta,
+								blocks,
+								phase: 'Respondendo…'
+							};
+						});
+						notifyFeedUpdated(targetConvId);
 					},
 					onToolUse: ({ name, label, icon, summary, input }) => {
 						updateAssistant((m) => {
@@ -1069,31 +1343,39 @@
 							if (nextContent && !nextContent.endsWith('\n\n')) {
 								nextContent += nextContent.endsWith('\n') ? '\n' : '\n\n';
 							}
+							const newToolId = crypto.randomUUID();
+							const newTool: ToolCallItem = {
+								id: newToolId,
+								name,
+								label,
+								icon,
+								summary,
+								input,
+								done: false,
+								expanded: name === 'TodoWrite',
+								startedAt: Date.now()
+							};
+							const blocks: DevAssistantBlock[] = [...(m.blocks || [])];
+							const last = blocks[blocks.length - 1];
+							if (last && last.type === 'tool_group') {
+								blocks[blocks.length - 1] = {
+									type: 'tool_group',
+									toolIds: [...last.toolIds, newToolId]
+								};
+							} else {
+								blocks.push({ type: 'tool_group', toolIds: [newToolId] });
+							}
 							return {
 								...m,
 								content: nextContent,
+								blocks,
 								phase: `${label}${summary ? ` · ${summary.slice(0, 42)}` : '…'}`,
-								tools: [
-									...m.tools,
-									{
-										id: crypto.randomUUID(),
-										name,
-										label,
-										icon,
-										summary,
-										input,
-										done: false,
-										expanded: name === 'TodoWrite',
-										startedAt: Date.now()
-									}
-								]
+								tools: [...m.tools, newTool]
 							};
 						});
-						if (currentConvId === targetConvId) {
-							void scrollToBottom(false);
-						}
+						notifyFeedUpdated(targetConvId);
 					},
-					onToolResult: ({ text: resText, is_error }) => {
+					onToolResult: ({ text: resText, is_error, images }) => {
 						updateAssistant((m) => {
 							const tools = [...m.tools];
 							if (tools.length > 0) {
@@ -1101,6 +1383,9 @@
 								last.done = true;
 								last.isError = is_error;
 								last.result = resText;
+								if (images && images.length > 0) {
+									last.images = images;
+								}
 								last.finishedAt = Date.now();
 								if (is_error) last.expanded = true;
 								tools[tools.length - 1] = last;
@@ -1108,9 +1393,7 @@
 							return { ...m, tools, phase: 'Avaliando resultado…' };
 						});
 						void persistDevLiveSession(token, targetConvId!, false);
-						if (currentConvId === targetConvId) {
-							void scrollToBottom(false);
-						}
+						notifyFeedUpdated(targetConvId);
 					},
 					onResult: ({ session_id, text: finalText, is_error, duration_ms }) => {
 						if (session_id) {
@@ -1120,24 +1403,40 @@
 							}));
 						}
 						if (is_error) hadError = true;
-						updateAssistant((m) => ({
-							...m,
-							content: (m.content || finalText || '').trim(),
-							durationMs: duration_ms ?? Date.now() - startedAt,
-							isError: is_error,
-							streaming: false,
-							phase: ''
-						}));
+						updateAssistant((m) => {
+							const mergedContent = (m.content || finalText || '').trim();
+							const blocks: DevAssistantBlock[] = [...(m.blocks || [])];
+							if (mergedContent && !blocks.some((b) => b.type === 'text' && b.text.trim())) {
+								blocks.push({ type: 'text', text: mergedContent });
+							}
+							return {
+								...m,
+								content: mergedContent,
+								blocks,
+								durationMs: duration_ms ?? Date.now() - startedAt,
+								isError: is_error,
+								streaming: false,
+								phase: ''
+							};
+						});
 					},
 					onError: ({ message }) => {
 						hadError = true;
-						updateAssistant((m) => ({
-							...m,
-							content: m.content || `**Erro:** ${message}`,
-							isError: true,
-							streaming: false,
-							phase: ''
-						}));
+						updateAssistant((m) => {
+							const nextContent = m.content || `**Erro:** ${message}`;
+							const blocks: DevAssistantBlock[] = [...(m.blocks || [])];
+							if (!m.content) {
+								blocks.push({ type: 'text', text: nextContent });
+							}
+							return {
+								...m,
+								content: nextContent,
+								blocks,
+								isError: true,
+								streaming: false,
+								phase: ''
+							};
+						});
 					},
 					onDone: () => {
 						updateAssistant((m) => ({
@@ -1156,17 +1455,25 @@
 		} catch (err: any) {
 			wasAborted = err?.name === 'AbortError';
 			if (!wasAborted) hadError = true;
-			updateAssistant((m) => ({
-				...m,
-				content:
+			updateAssistant((m) => {
+				const fallbackText =
 					m.content ||
 					(wasAborted
 						? 'Execução interrompida pelo usuário.'
-						: `**Erro:** ${err?.message || 'Falha na requisição.'}`),
-				isError: !wasAborted,
-				streaming: false,
-				phase: ''
-			}));
+						: `**Erro:** ${err?.message || 'Falha na requisição.'}`);
+				const blocks: DevAssistantBlock[] = [...(m.blocks || [])];
+				if (!m.content) {
+					blocks.push({ type: 'text', text: fallbackText });
+				}
+				return {
+					...m,
+					content: fallbackText,
+					blocks,
+					isError: !wasAborted,
+					streaming: false,
+					phase: ''
+				};
+			});
 		} finally {
 			const finished = updateDevLiveSession(targetConvId!, (s) => ({
 				...s,
@@ -1232,12 +1539,12 @@
 				<button
 					type="button"
 					class="inline-flex items-center gap-1.5 rounded-lg px-2 py-0.5 text-xs text-gray-500 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-800/80 hover:text-gray-900 dark:hover:text-slate-100 transition max-w-[220px]"
-					title={cwd || 'Sem pasta fixa — controle total do PC'}
-					on:click={() => openDirPicker(cwd || undefined, 'cwd')}
+					title={cwd || 'Sem pasta'}
+					on:click={() => pickNativeDirectory('cwd')}
 				>
 					<DevToolIcon
-						name={cwd ? 'folder' : 'terminal'}
-						className="size-3.5 {cwd ? 'text-sky-400/90' : 'text-emerald-400/90'} shrink-0"
+						name={cwd ? 'folder' : 'folder-off'}
+						className="size-3.5 {cwd ? 'text-sky-400/90' : 'text-gray-400 dark:text-slate-400'} shrink-0"
 					/>
 					<span class="truncate">{folderName}</span>
 				</button>
@@ -1337,9 +1644,9 @@
 										<span class="text-gray-300 dark:text-slate-700" aria-hidden="true">·</span>
 										<span class="font-medium text-gray-700 dark:text-slate-300">{activeModelName}</span>
 									{/if}
-									{#if !cwd && permissionMode === 'bypassPermissions'}
+									{#if !cwd}
 										<span class="text-gray-300 dark:text-slate-700" aria-hidden="true">·</span>
-										<span class="text-emerald-600 dark:text-emerald-400">Controle total do PC</span>
+										<span class="text-gray-500 dark:text-slate-400">Sem pasta</span>
 									{:else if projectInfo?.stack && projectInfo.stack.length > 0}
 										<span class="text-gray-300 dark:text-slate-700" aria-hidden="true">·</span>
 										<span>{projectInfo.stack.slice(0, 3).join(', ')}</span>
@@ -1382,7 +1689,12 @@
 							{effort}
 							{estTokens}
 							{attachedFiles}
+							{attachedMedia}
+							{pastedSnippets}
+							{uploadingMedia}
 							{extraDirs}
+							{recentDirs}
+							{pickingDir}
 							{queuedPrompt}
 							{projectFiles}
 							{cwd}
@@ -1399,14 +1711,20 @@
 							on:setPermission={(e) => (permissionMode = e.detail)}
 							on:cyclePermission={cyclePermissionMode}
 							on:setEffort={(e) => (effort = e.detail)}
-							on:openDirPicker={() => openDirPicker(cwd || undefined, 'cwd')}
+							on:pickNativeDir={() => pickNativeDirectory('cwd')}
+							on:selectCwd={(e) => applyDirectoryChoice(e.detail, 'cwd')}
 							on:clearCwd={clearCwd}
-							on:addExtraDir={() => openDirPicker(cwd || undefined, 'extra')}
+							on:addExtraDir={() => pickNativeDirectory('extra')}
 							on:removeExtraDir={(e) => (extraDirs = extraDirs.filter((d) => d !== e.detail))}
 							on:addAttachment={(e) => {
 								if (!attachedFiles.includes(e.detail)) attachedFiles = [...attachedFiles, e.detail];
 							}}
 							on:removeAttachment={(e) => (attachedFiles = attachedFiles.filter((f) => f !== e.detail))}
+							on:uploadMedia={(e) => handleUploadMedia(e.detail)}
+							on:removeMedia={(e) => (attachedMedia = attachedMedia.filter((m) => m.id !== e.detail))}
+							on:addPastedSnippet={(e) => (pastedSnippets = [...pastedSnippets, e.detail])}
+							on:removePastedSnippet={(e) =>
+								(pastedSnippets = pastedSnippets.filter((s) => s.id !== e.detail))}
 							on:slashCommand={(e) => handleSlashCommand(e.detail.name, e.detail.raw)}
 							on:queryFiles={(e) => handleFileSearch(e.detail)}
 							on:compact={() => handleSlashCommand('/compactar', '/compactar')}
@@ -1465,9 +1783,10 @@
 				<div
 					bind:this={feedContainer}
 					on:scroll={handleFeedScroll}
+					on:wheel={handleFeedWheel}
 					class="relative flex-1 overflow-y-auto px-4 py-6"
 				>
-					<div class="mx-auto max-w-3xl space-y-6">
+					<div bind:this={feedContentEl} class="mx-auto max-w-3xl space-y-6">
 						{#each messages as msg (msg.id)}
 							{#if msg.role === 'system_card' && msg.card}
 								<DevSystemCard
@@ -1485,8 +1804,9 @@
 									on:copy={(e) => copyText(e.detail)}
 								/>
 							{:else if msg.role === 'user'}
+								{@const hasMarkdownCode = msg.content.includes('```')}
 								<div class="group flex flex-col items-end gap-1">
-									<div class="max-w-[88%] rounded-2xl border border-sky-500/20 bg-sky-500/[0.08] dark:bg-sky-500/12 px-4 py-2.5 text-[13.5px] leading-relaxed text-gray-900 dark:text-gray-100">
+									<div class="max-w-[88%] rounded-2xl border border-gray-200/85 dark:border-white/[0.08] bg-gray-100/90 dark:bg-[#141c2b] px-4 py-2.5 text-[13.5px] leading-relaxed text-gray-900 dark:text-slate-100 shadow-xs">
 										{#if msg.attachments && msg.attachments.length > 0}
 											<div class="mb-1.5 flex flex-wrap gap-1">
 												{#each msg.attachments as af}
@@ -1500,7 +1820,60 @@
 												{/each}
 											</div>
 										{/if}
-										<div class="whitespace-pre-wrap">{msg.content}</div>
+										{#if msg.media && msg.media.length > 0}
+											<div class="mb-2 flex flex-wrap gap-2">
+												{#each msg.media as med (med.id)}
+													{#if med.kind === 'image'}
+														<button
+															type="button"
+															class="overflow-hidden rounded-xl border border-white/15 bg-black/20 hover:border-sky-400 transition"
+															on:click={() => (lightboxImage = { url: med.url, label: med.name })}
+														>
+															<img src={med.url} alt={med.name} class="max-h-44 max-w-[240px] object-cover block" />
+														</button>
+													{:else if med.kind === 'video'}
+														<div class="overflow-hidden rounded-xl border border-white/15 bg-black/30 p-1">
+															<video controls preload="metadata" src={med.url} class="max-h-56 max-w-xs rounded-lg">
+																<track kind="captions" />
+															</video>
+															<div class="px-1.5 py-0.5 text-[10.5px] text-gray-400 truncate max-w-xs">{med.name}</div>
+														</div>
+													{:else}
+														<div class="flex flex-col gap-1 rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-2">
+															<span class="text-[11px] font-medium text-emerald-600 dark:text-emerald-300 truncate max-w-[240px]">♪ {med.name}</span>
+															<audio controls preload="metadata" src={med.url} class="h-8 max-w-[260px]"></audio>
+														</div>
+													{/if}
+												{/each}
+											</div>
+										{/if}
+										{#if msg.pastedSnippets && msg.pastedSnippets.length > 0}
+											<div class="space-y-2 {msg.content ? 'mb-2.5' : ''}">
+												{#each msg.pastedSnippets as snip (snip.id)}
+													<DevCodeBlock
+														code={snip.content}
+														lang={snip.language}
+														label={snip.label}
+														compact={true}
+														initiallyCollapsed={snip.lineCount > 12}
+														on:copy={(e) => copyText(e.detail, 'Código copiado!')}
+													/>
+												{/each}
+											</div>
+										{/if}
+										{#if msg.content}
+											{#if hasMarkdownCode}
+												<DevMarkdown
+													id={`dev-user-${msg.id}`}
+													content={msg.content}
+													streaming={false}
+													on:copy={(e) => copyText(e.detail, 'Código copiado!')}
+													on:openImage={(e) => (lightboxImage = e.detail)}
+												/>
+											{:else}
+												<div class="whitespace-pre-wrap">{msg.content}</div>
+											{/if}
+										{/if}
 									</div>
 									<div class="flex items-center gap-2 px-1 text-[10.5px] text-gray-400 opacity-0 group-hover:opacity-100 transition">
 										<button
@@ -1558,46 +1931,101 @@
 										</div>
 									{/if}
 
-									<!-- Timeline agrupada de Ferramentas -->
-									{#if msg.tools.length > 0}
-										<DevToolTimeline
-											tools={msg.tools}
-											streaming={msg.streaming}
-											on:toggleTool={(e) => toggleToolExpand(msg.id, e.detail)}
-											on:previewFile={(e) => handlePreviewFile(e.detail)}
-											on:copy={(e) => copyText(e.detail, 'Comando copiado!')}
-										/>
+									<!-- Blocos cronológicos intercalados (texto → grupo de ferramentas → texto) estilo Claude Code Desktop -->
+									{#if msg.blocks && msg.blocks.length > 0}
+										{#each msg.blocks as block, bIdx (`${msg.id}-blk-${bIdx}`)}
+											{#if block.type === 'tool_group'}
+												{@const groupTools = resolveGroupTools(msg, block.toolIds)}
+												{#if groupTools.length > 0}
+													<DevToolTimeline
+														tools={groupTools}
+														streaming={msg.streaming}
+														on:toggleTool={(e) => toggleToolExpand(msg.id, e.detail)}
+														on:previewFile={(e) => handlePreviewFile(e.detail)}
+														on:copy={(e) => copyText(e.detail, 'Comando copiado!')}
+														on:openImage={(e) => (lightboxImage = e.detail)}
+													/>
+												{/if}
+											{:else if block.text.trim() || msg.streaming}
+												<DevMarkdown
+													id={`dev-${msg.id}-${bIdx}`}
+													content={block.text}
+													streaming={msg.streaming}
+													on:copy={(e) => copyText(e.detail, 'Código copiado!')}
+													on:openImage={(e) => (lightboxImage = e.detail)}
+												/>
+											{/if}
+										{/each}
+									{:else}
+										<!-- Fallback para conversas antigas salvas sem blocks -->
+										{#if msg.tools.length > 0}
+											<DevToolTimeline
+												tools={msg.tools}
+												streaming={msg.streaming}
+												on:toggleTool={(e) => toggleToolExpand(msg.id, e.detail)}
+												on:previewFile={(e) => handlePreviewFile(e.detail)}
+												on:copy={(e) => copyText(e.detail, 'Comando copiado!')}
+												on:openImage={(e) => (lightboxImage = e.detail)}
+											/>
+										{/if}
+
+										{#if msg.content}
+											<DevMarkdown
+												id={`dev-${msg.id}`}
+												content={msg.content}
+												streaming={msg.streaming}
+												on:copy={(e) => copyText(e.detail, 'Código copiado!')}
+												on:openImage={(e) => (lightboxImage = e.detail)}
+											/>
+										{/if}
 									{/if}
 
-									<!-- Conteúdo Markdown -->
-									{#if msg.content}
-										<div class="prose dark:prose-invert max-w-none text-[14px] leading-relaxed">
-											<Markdown id={`dev-${msg.id}`} content={msg.content} />
+									{#if extractMessageTodos(msg).length > 0}
+										{@const msgTodos = extractMessageTodos(msg)}
+										{@const doneCount = msgTodos.filter((t) => t.status === 'completed').length}
+										<div class="my-2 rounded-xl border border-gray-200/80 dark:border-slate-700/70 bg-gray-50/70 dark:bg-slate-900/60 px-3.5 py-2.5 text-xs">
+											<div class="flex items-center justify-between gap-2 pb-2 mb-1.5 border-b border-gray-200/60 dark:border-slate-800/80">
+												<span class="font-medium text-gray-700 dark:text-slate-200">Tarefas</span>
+												<span class="font-mono text-[11px] text-gray-400 dark:text-slate-400 tabular-nums">
+													{doneCount}/{msgTodos.length}
+												</span>
+											</div>
+											<div class="space-y-1.5">
+												{#each msgTodos as todo}
+													<div class="flex items-start gap-2 leading-relaxed">
+														{#if todo.status === 'completed'}
+															<svg viewBox="0 0 16 16" class="mt-0.5 size-3.5 shrink-0 text-emerald-500" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+																<path d="M3.5 8.5L6.5 11.5L12.5 4.5" />
+															</svg>
+															<span class="text-gray-400 dark:text-slate-500 line-through">{todo.content}</span>
+														{:else if todo.status === 'in_progress'}
+															<span class="mt-0.5 size-3.5 shrink-0 rounded-full border-2 border-sky-400/30 border-t-sky-400 animate-spin" aria-hidden="true"></span>
+															<span class="text-gray-800 dark:text-slate-100 font-medium">{todo.activeForm || todo.content}</span>
+														{:else}
+															<span class="mt-0.5 size-3.5 shrink-0 rounded-full border border-dashed border-gray-400/70 dark:border-slate-500/70" aria-hidden="true"></span>
+															<span class="text-gray-600 dark:text-slate-300">{todo.content}</span>
+														{/if}
+													</div>
+												{/each}
+											</div>
 										</div>
 									{/if}
 
-									<!-- Linha de Status ao Vivo (session-turn-status-row) com pulso orbital limpo -->
+									<!-- Linha de Status ao Vivo estilo Claude Desktop (4 pontos + fase + tempo decorrido) -->
 									{#if msg.streaming}
-										<div class="flex items-center justify-between gap-3 py-1 text-xs text-gray-500 dark:text-slate-400">
-											<div class="flex items-center gap-2.5 min-w-0">
-												<span class="inline-flex items-center gap-1 shrink-0" aria-hidden="true">
-													<span class="size-1.5 rounded-full bg-sky-400 animate-pulse"></span>
-													<span class="size-1.5 rounded-full bg-sky-400/70 animate-pulse" style="animation-delay: 150ms"></span>
-													<span class="size-1.5 rounded-full bg-sky-400/40 animate-pulse" style="animation-delay: 300ms"></span>
-												</span>
-												<span class="truncate text-sky-600 dark:text-sky-300/90">
-													{msg.phase || 'Minerva está pensando…'}
-												</span>
-											</div>
-											<div class="flex items-center gap-2 shrink-0 font-mono text-[11px] opacity-75 tabular-nums">
-												{#if msg.tools.length > 0}
-													<span>{msg.tools.length} {msg.tools.length === 1 ? 'etapa' : 'etapas'}</span>
-												{/if}
-												{#if msg.content.length > 0}
-													<span class="hidden sm:inline">~{msg.content.length.toLocaleString('pt-BR')} chars</span>
-												{/if}
-												<span class="text-sky-400">{turnElapsedSec.toFixed(1)}s</span>
-											</div>
+										<div class="flex items-center gap-2.5 py-1.5 text-xs text-gray-500 dark:text-slate-400">
+											<span class="grid grid-cols-2 gap-0.5 shrink-0" aria-hidden="true">
+												<span class="size-1 rounded-full bg-sky-400 animate-pulse"></span>
+												<span class="size-1 rounded-full bg-sky-400/75 animate-pulse" style="animation-delay: 120ms"></span>
+												<span class="size-1 rounded-full bg-sky-400/50 animate-pulse" style="animation-delay: 240ms"></span>
+												<span class="size-1 rounded-full bg-sky-400/85 animate-pulse" style="animation-delay: 360ms"></span>
+											</span>
+											<span class="truncate text-gray-600 dark:text-slate-300">
+												{msg.phase || 'Minerva está pensando…'}
+											</span>
+											<span class="font-mono text-[11px] text-gray-400 dark:text-slate-400 tabular-nums shrink-0">
+												{formatElapsed(turnElapsedSec)}
+											</span>
 										</div>
 									{:else if msg.content || msg.tools.length > 0}
 										<!-- Recibo discreto do turno concluído (epitaxy-receipt-at-rest) -->
@@ -1645,20 +2073,27 @@
 							{/if}
 						{/each}
 					</div>
-
-					{#if userScrolledUp}
-						<div class="pointer-events-none sticky bottom-2 mt-4 flex justify-center z-20">
-							<button
-								type="button"
-								class="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-sky-500/30 bg-white/95 dark:bg-[#0f1726]/95 px-3 py-1.5 text-xs font-medium text-sky-600 dark:text-sky-300 shadow-lg backdrop-blur-md hover:bg-sky-50 dark:hover:bg-slate-800 transition"
-								on:click={() => scrollToBottom(true)}
-							>
-								<span>↓</span>
-								<span>{isStreaming ? 'Acompanhar execução' : 'Ir para o final'}</span>
-							</button>
-						</div>
-					{/if}
 				</div>
+
+				{#if userScrolledUp}
+					<div class="pointer-events-none relative z-20 h-0 flex justify-center">
+						<button
+							type="button"
+							aria-label={hasUnreadBelow && isStreaming ? 'Acompanhar novas atualizações' : 'Ir para o final'}
+							title={hasUnreadBelow && isStreaming ? 'Novas atualizações abaixo' : 'Ir para o final'}
+							class="pointer-events-auto -translate-y-12 inline-flex items-center gap-1.5 rounded-full border border-gray-200/80 dark:border-white/[0.14] bg-white/92 dark:bg-[#141b2b]/92 {hasUnreadBelow && isStreaming ? 'px-3 h-9' : 'size-9 justify-center'} text-gray-700 dark:text-slate-100 shadow-lg shadow-black/20 backdrop-blur-md hover:bg-white dark:hover:bg-[#1b2438] hover:border-sky-400/50 hover:scale-105 active:scale-95 transition-all duration-150"
+							on:click={() => scrollToBottom(true, true)}
+						>
+							{#if hasUnreadBelow && isStreaming}
+								<span class="size-1.5 rounded-full bg-sky-400 animate-pulse shrink-0"></span>
+								<span class="text-[11.5px] font-medium whitespace-nowrap">Novas atualizações</span>
+							{/if}
+							<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" class="size-4 shrink-0">
+								<path stroke-linecap="round" stroke-linejoin="round" d="M10 4.5v10.5m0 0-4-4m4 4 4-4" />
+							</svg>
+						</button>
+					</div>
+				{/if}
 
 				<!-- Composer ancorado inferior (rail-composer-dock, sem linha horizontal divisória) -->
 				<div class="shrink-0 bg-white/90 dark:bg-[#080d17]/95 backdrop-blur-sm px-4 py-3">
@@ -1678,7 +2113,12 @@
 							{effort}
 							{estTokens}
 							{attachedFiles}
+							{attachedMedia}
+							{pastedSnippets}
+							{uploadingMedia}
 							{extraDirs}
+							{recentDirs}
+							{pickingDir}
 							{queuedPrompt}
 							{projectFiles}
 							{cwd}
@@ -1695,14 +2135,20 @@
 							on:setPermission={(e) => (permissionMode = e.detail)}
 							on:cyclePermission={cyclePermissionMode}
 							on:setEffort={(e) => (effort = e.detail)}
-							on:openDirPicker={() => openDirPicker(cwd || undefined, 'cwd')}
+							on:pickNativeDir={() => pickNativeDirectory('cwd')}
+							on:selectCwd={(e) => applyDirectoryChoice(e.detail, 'cwd')}
 							on:clearCwd={clearCwd}
-							on:addExtraDir={() => openDirPicker(cwd || undefined, 'extra')}
+							on:addExtraDir={() => pickNativeDirectory('extra')}
 							on:removeExtraDir={(e) => (extraDirs = extraDirs.filter((d) => d !== e.detail))}
 							on:addAttachment={(e) => {
 								if (!attachedFiles.includes(e.detail)) attachedFiles = [...attachedFiles, e.detail];
 							}}
 							on:removeAttachment={(e) => (attachedFiles = attachedFiles.filter((f) => f !== e.detail))}
+							on:uploadMedia={(e) => handleUploadMedia(e.detail)}
+							on:removeMedia={(e) => (attachedMedia = attachedMedia.filter((m) => m.id !== e.detail))}
+							on:addPastedSnippet={(e) => (pastedSnippets = [...pastedSnippets, e.detail])}
+							on:removePastedSnippet={(e) =>
+								(pastedSnippets = pastedSnippets.filter((s) => s.id !== e.detail))}
 							on:slashCommand={(e) => handleSlashCommand(e.detail.name, e.detail.raw)}
 							on:queryFiles={(e) => handleFileSearch(e.detail)}
 							on:compact={() => handleSlashCommand('/compactar', '/compactar')}
@@ -1783,7 +2229,7 @@
 						}
 						composerRef?.focusInput();
 					}}
-					on:addExtraDir={() => openDirPicker(cwd, 'extra')}
+					on:addExtraDir={() => pickNativeDirectory('extra')}
 					on:removeExtraDir={(e) => (extraDirs = extraDirs.filter((d) => d !== e.detail))}
 					on:compact={() => handleSlashCommand('/compactar', '/compactar')}
 					on:copy={(e) => copyText(e.detail.text, e.detail.label)}
@@ -1844,7 +2290,7 @@
 							showInspector = false;
 							composerRef?.focusInput();
 						}}
-						on:addExtraDir={() => openDirPicker(cwd, 'extra')}
+						on:addExtraDir={() => pickNativeDirectory('extra')}
 						on:removeExtraDir={(e) => (extraDirs = extraDirs.filter((d) => d !== e.detail))}
 						on:compact={() => handleSlashCommand('/compactar', '/compactar')}
 						on:copy={(e) => copyText(e.detail.text, e.detail.label)}
@@ -1854,83 +2300,6 @@
 		{/if}
 	</div>
 </div>
-
-<!-- Modal Seletor de Pasta (Workspace ou --add-dir) -->
-{#if showDirModal}
-	<div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-[2px] p-4">
-		<div class="w-full max-w-lg rounded-2xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4 shadow-2xl">
-			<div class="flex items-center justify-between">
-				<h2 class="text-sm font-semibold">
-					{dirModalMode === 'extra'
-						? 'Adicionar diretório extra (--add-dir)'
-						: 'Selecionar pasta do projeto'}
-				</h2>
-				<button
-					type="button"
-					class="rounded-md px-1.5 py-0.5 text-xs text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-gray-700 dark:hover:text-gray-200"
-					on:click={() => (showDirModal = false)}
-				>
-					Fechar
-				</button>
-			</div>
-			<div class="mt-2.5 rounded-xl border border-gray-200/70 dark:border-gray-800 bg-gray-50 dark:bg-gray-950 px-3 py-2 font-mono text-xs truncate text-gray-700 dark:text-gray-200">
-				{dirBrowserCurrent}
-			</div>
-			<div class="mt-3 max-h-64 overflow-y-auto space-y-0.5">
-				{#if dirBrowserParent}
-					<button
-						type="button"
-						class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 transition"
-						on:click={() => openDirPicker(dirBrowserParent, dirModalMode)}
-					>
-						<span class="font-mono text-sky-500">↑</span>
-						<span>.. (pasta anterior)</span>
-					</button>
-				{/if}
-				{#each dirBrowserEntries as entry}
-					<button
-						type="button"
-						class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 transition"
-						on:click={() => openDirPicker(entry.path, dirModalMode)}
-					>
-						<DevToolIcon name="folder" className="size-3.5 text-sky-500 shrink-0" />
-						<span class="truncate">{entry.name}</span>
-					</button>
-				{/each}
-			</div>
-			<div class="mt-4 flex flex-wrap items-center justify-between gap-2">
-				{#if dirModalMode === 'cwd'}
-					<button
-						type="button"
-						class="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition"
-						on:click={clearCwd}
-					>
-						<DevToolIcon name="terminal" className="size-3.5" />
-						<span>Sem pasta (PC inteiro)</span>
-					</button>
-				{:else}
-					<span></span>
-				{/if}
-				<div class="flex items-center gap-2">
-					<button
-						type="button"
-						class="rounded-xl border border-gray-200 dark:border-gray-700 px-3 py-1.5 text-xs hover:bg-gray-50 dark:hover:bg-gray-800 transition"
-						on:click={() => (showDirModal = false)}
-					>
-						Cancelar
-					</button>
-					<button
-						type="button"
-						class="rounded-xl bg-sky-500 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-sky-600 transition"
-						on:click={() => confirmDirectory(dirBrowserCurrent)}
-					>
-						{dirModalMode === 'extra' ? 'Adicionar pasta extra' : 'Usar esta pasta'}
-					</button>
-				</div>
-			</div>
-		</div>
-	</div>
-{/if}
 
 <!-- Modal Sessões Recentes do CLI -->
 {#if showSessionsModal}
@@ -1968,6 +2337,40 @@
 					{/each}
 				{/if}
 			</div>
+		</div>
+	</div>
+{/if}
+
+<!-- Modal Lightbox de Imagem (capturas durante execução e imagens anexadas) -->
+{#if lightboxImage}
+	<div
+		role="dialog"
+		aria-modal="true"
+		aria-label={lightboxImage.label || 'Visualização de imagem'}
+		class="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/85 backdrop-blur-sm p-4"
+	>
+		<button
+			type="button"
+			class="fixed inset-0 cursor-default"
+			aria-label="Fechar visualização"
+			on:click={() => (lightboxImage = null)}
+		></button>
+		<div class="relative z-10 flex max-h-[90vh] max-w-[92vw] flex-col items-center gap-2">
+			<div class="flex w-full items-center justify-between gap-4 px-1 text-xs text-gray-300">
+				<span class="truncate font-mono">{lightboxImage.label || 'Imagem'}</span>
+				<button
+					type="button"
+					class="rounded-lg bg-white/10 px-2.5 py-1 text-xs text-white hover:bg-white/20 transition"
+					on:click={() => (lightboxImage = null)}
+				>
+					Fechar (Esc)
+				</button>
+			</div>
+			<img
+				src={lightboxImage.url}
+				alt={lightboxImage.label || 'Imagem ampliada'}
+				class="max-h-[82vh] max-w-[90vw] rounded-xl border border-white/15 object-contain shadow-2xl"
+			/>
 		</div>
 	</div>
 {/if}

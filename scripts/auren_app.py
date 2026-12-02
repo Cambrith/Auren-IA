@@ -24,11 +24,13 @@ from PySide6.QtWidgets import QApplication, QFileDialog
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from auren_window import AUREN_BACKGROUND, AurenWindow
+from minerva_app_ipc import MinervaAppIpc, forward_to_running_instance
+from minerva_ipc import mode_path, parse_mode_arg
 
 ROOT = Path(__file__).resolve().parents[1]
 PORT = int(os.environ.get('AUREN_PORT', '8080'))
 URL = f'http://127.0.0.1:{PORT}'
-STATE = Path.home() / '.local/share/auren'
+STATE = Path(os.environ.get('AUREN_STATE_DIR') or Path.home() / '.local/share/auren')
 SYSTEMD_UNIT = 'auren-backend.service'
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -510,9 +512,14 @@ def main():
     flags = os.environ.get('QTWEBENGINE_CHROMIUM_FLAGS', '')
     if '--lang' not in flags:
         os.environ['QTWEBENGINE_CHROMIUM_FLAGS'] = f'{flags} --lang=pt-BR'.strip()
+    # Instância única: se a Minerva já estiver aberta, só entrega o pedido a ela.
+    start_mode, qt_args = parse_mode_arg(sys.argv[1:])
+    if forward_to_running_instance(start_mode):
+        return
+
     already_up = healthy(timeout=0.25)
 
-    app = QApplication(sys.argv)
+    app = QApplication([sys.argv[0], *qt_args])
     _install_qt_translations(app)
     app.setApplicationName('Minerva')
     app.setDesktopFileName('auren')
@@ -541,9 +548,22 @@ def main():
     boot_timer = QTimer(win)
     header_poll_timer = QTimer(win)
 
-    def navigate_to_app():
+    def load_path(path: str):
         expecting_app_load[0] = True
-        win.setUrl(QUrl(URL))
+        win.setUrl(QUrl(URL + path))
+
+    ipc = MinervaAppIpc(
+        win,
+        URL,
+        navigate=load_path,
+        app_loaded=lambda: win.web.url().toString().startswith(URL) and not expecting_app_load[0],
+    )
+    ipc.pending_path = mode_path(start_mode) if start_mode else None
+    ipc.listen()
+    app.aboutToQuit.connect(ipc.close)
+
+    def navigate_to_app():
+        load_path(ipc.take_initial_path())
 
     def check_ready():
         if state['ready']:

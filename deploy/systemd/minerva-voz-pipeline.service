@@ -1,0 +1,23 @@
+# Minerva Voz — pipeline sob demanda (microfone, VAD, STT, TTS).
+# Sem [Install] de propósito: nunca sobe no boot. O backend da Minerva o inicia
+# quando a rota /voice abre e o para ~2 s depois que ela fecha.
+# Instalado por scripts/minerva_voice_install.py (@ROOT@ e @PYTHON@ são preenchidos lá).
+
+[Unit]
+Description=Minerva Voz - pipeline sob demanda (microfone, VAD, STT e TTS)
+After=pipewire-pulse.service minerva-voz.service
+
+[Service]
+Type=simple
+WorkingDirectory=@ROOT@
+Environment="PYTHONPATH=@ROOT@"
+Environment=PYTHONUNBUFFERED=1
+Environment=HF_HUB_OFFLINE=1
+ExecStart=@PYTHON@ -m minerva_voice
+Restart=no
+KillMode=mixed
+TimeoutStopSec=4
+# Kokoro local ocupa ~1,4 GB enquanto o modo está aberto; tudo é liberado ao parar.
+MemoryHigh=1800M
+MemoryMax=2300M
+CPUWeight=200

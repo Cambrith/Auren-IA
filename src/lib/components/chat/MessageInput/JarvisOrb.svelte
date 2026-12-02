@@ -1,6 +1,16 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { jarvisVoice, voiceBins, VOICE_BINS } from '$lib/stores/jarvisVoice';
+	import type { Readable } from 'svelte/store';
+	import { jarvisVoice, voiceBins as jarvisBins, VOICE_BINS } from '$lib/stores/jarvisVoice';
+
+	// Padrões = chamada de voz do Chat. O Modo Voz (/voice) passa a própria store,
+	// menos partículas e um teto de quadros (UHD 620).
+	export let voice: Readable<{ state: string; level: number; bass: number; high: number; real: boolean }> =
+		jarvisVoice;
+	export let bins: Float32Array = jarvisBins;
+	export let particles = 6000;
+	/** Teto de quadros por segundo por estado (0 = sem teto). */
+	export let maxFps: Record<string, number> = {};
 
 	// Esfera de partículas da Minerva, desenhada em canvas 2D (sem dependências).
 	// Inspirada no HUD "Emma": a forma muda conforme o estado e segue o volume da voz:
@@ -27,10 +37,12 @@
 		listening: { hue: 214, sat: 90, light: 66, spin: 0.16, wave: 0.04, swirl: 0, radius: 1, energy: 0.85 },
 		thinking: { hue: 252, sat: 88, light: 70, spin: 0.55, wave: 0.03, swirl: 1, radius: 0.9, energy: 1 },
 		speaking: { hue: 192, sat: 92, light: 68, spin: 0.24, wave: 0.03, swirl: 0, radius: 1.02, energy: 1.1 },
-		muted: { hue: 218, sat: 18, light: 55, spin: 0.05, wave: 0.01, swirl: 0, radius: 0.96, energy: 0.35 }
+		muted: { hue: 218, sat: 18, light: 55, spin: 0.05, wave: 0.01, swirl: 0, radius: 0.96, energy: 0.35 },
+		idle: { hue: 218, sat: 30, light: 58, spin: 0.06, wave: 0.015, swirl: 0, radius: 0.96, energy: 0.45 },
+		tool_call: { hue: 38, sat: 90, light: 62, spin: 0.4, wave: 0.03, swirl: 0.6, radius: 0.94, energy: 1 }
 	};
 
-	const N = 6000;
+	const N = particles;
 	const STARS = 120;
 	const MAX_RIPPLES = 6;
 
@@ -86,7 +98,7 @@
 		let high = 0;
 		let prevWant = 0;
 		let lastRipple = 0;
-		const bins = new Float32Array(VOICE_BINS);
+		const smooth = new Float32Array(VOICE_BINS);
 		const ripples: { born: number; strength: number }[] = [];
 		let angle = 0;
 		let last = performance.now();
@@ -100,11 +112,13 @@
 		const frame = (now: number) => {
 			if (stopped) return;
 			raf = requestAnimationFrame(frame);
+			const cap = maxFps[$voice.state] ?? 0;
+			if (cap > 0 && now - last < 1000 / cap - 2) return;
 			const dt = Math.min(0.05, (now - last) / 1000);
 			last = now;
 			const time = now / 1000;
 
-			const v = $jarvisVoice;
+			const v = $voice;
 			const state = v.state;
 			const target = LOOKS[state] ?? LOOKS.listening;
 			const k = 1 - Math.exp(-dt * 3.2);
@@ -122,23 +136,23 @@
 				wantHigh = 0.3 * wantLevel * (0.5 + 0.5 * Math.sin(time * 17));
 				for (let i = 0; i < VOICE_BINS; i++) {
 					const shape = Math.exp(-Math.pow((i - 9 - 4 * Math.sin(time * 1.7)) / 10, 2));
-					voiceBins[i] = wantLevel * shape * (0.55 + 0.45 * Math.sin(time * 9 + i * 1.3));
+					bins[i] = wantLevel * shape * (0.55 + 0.45 * Math.sin(time * 9 + i * 1.3));
 				}
 			} else if (state === 'thinking') {
 				wantLevel = 0.18 + 0.08 * Math.sin(time * 4);
 				wantBass = wantLevel;
 				wantHigh = 0.1;
-				voiceBins.fill(0);
-			} else if (state === 'muted') {
+				bins.fill(0);
+			} else if (state === 'muted' || state === 'idle') {
 				wantLevel = wantBass = wantHigh = 0;
 			}
 			level = follow(level, wantLevel, dt);
 			bass = follow(bass, wantBass, dt);
 			high = follow(high, wantHigh, dt);
-			for (let i = 0; i < VOICE_BINS; i++) bins[i] = follow(bins[i], voiceBins[i], dt);
+			for (let i = 0; i < VOICE_BINS; i++) smooth[i] = follow(smooth[i], bins[i], dt);
 
 			// Pico de voz → onda que se espalha (no máximo uma a cada 0,12 s).
-			if (wantLevel - prevWant > 0.1 && time - lastRipple > 0.12 && state !== 'muted') {
+			if (wantLevel - prevWant > 0.1 && time - lastRipple > 0.12 && state !== 'muted' && state !== 'idle') {
 				ripples.push({ born: time, strength: Math.min(1, wantLevel + 0.25) });
 				if (ripples.length > MAX_RIPPLES) ripples.shift();
 				lastRipple = time;
@@ -222,7 +236,7 @@
 			for (let i = 0; i < total; i++) {
 				const idx = i < VOICE_BINS ? i : total - 1 - i; // espelhado: graves embaixo, agudos em cima
 				const a = (i / total) * Math.PI * 2 + Math.PI / 2 + angle * 0.12;
-				const m = Math.min(1, bins[idx]);
+				const m = Math.min(1, smooth[idx]);
 				const len = 2 + m * barMax;
 				const c = Math.cos(a);
 				const s = Math.sin(a);

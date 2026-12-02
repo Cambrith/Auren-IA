@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
+import logging
+import mimetypes
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import StreamingResponse
+import httpx
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from open_webui.utils.auth import get_verified_user
@@ -34,11 +41,13 @@ from minerva_dev.claude_harness import (  # noqa: E402
 from minerva_dev.fcc_bridge import (  # noqa: E402
     DEFAULT_FCC_TOKEN,
     DEFAULT_FCC_URL,
+    DEFAULT_MINERVA_MODE,
     MINERVA_DEV_MODES,
     apply_fcc_config,
     apply_minerva_mode,
     build_claude_env,
     detect_minerva_mode,
+    detect_model_modalities,
     ensure_fcc_running,
     fetch_fcc_models,
     fetch_fcc_status,
@@ -49,6 +58,7 @@ from minerva_dev.fcc_bridge import (  # noqa: E402
 )
 from minerva_dev.theme import format_tool_summary, translate_tool_name  # noqa: E402
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 _ACTIVE_RUNS: dict[str, asyncio.subprocess.Process] = {}
@@ -59,8 +69,22 @@ class DevModePayload(BaseModel):
     model: str | None = None
 
 
+class DevPickDirPayload(BaseModel):
+    start_dir: str | None = None
+    initial_dir: str | None = None
+    title: str | None = None
+
+
+class DevMediaAttachment(BaseModel):
+    id: str
+    name: str
+    kind: str  # image | video | audio
+    mime_type: str = ""
+    url: str = ""
+
+
 class DevChatPayload(BaseModel):
-    prompt: str = Field(min_length=1, max_length=200_000)
+    prompt: str = Field(default="", max_length=200_000)
     cwd: str | None = None
     session_id: str | None = None
     permission_mode: str = "bypassPermissions"
@@ -68,6 +92,7 @@ class DevChatPayload(BaseModel):
     effort: str | None = None
     extra_dirs: list[str] = Field(default_factory=list)
     run_id: str | None = None
+    media: list[DevMediaAttachment] = Field(default_factory=list)
 
 
 class DevSideQuestionPayload(BaseModel):
@@ -120,14 +145,14 @@ async def dev_status(
     st = fetch_fcc_status(DEFAULT_FCC_URL)
     active_model = st.active_model
     active_mode = detect_minerva_mode(active_model)
-    if ensure_default and st.online and active_mode != "harmonia":
-        ok, primary, _msg = apply_minerva_mode("harmonia", base_url=DEFAULT_FCC_URL)
+    if ensure_default and st.online and not active_model:
+        ok, primary, _msg = apply_minerva_mode(DEFAULT_MINERVA_MODE, base_url=DEFAULT_FCC_URL)
         if ok and primary:
             active_model = primary
-            active_mode = "harmonia"
+            active_mode = DEFAULT_MINERVA_MODE
     raw_models = fetch_fcc_models(DEFAULT_FCC_URL)
 
-    formatted_models: list[dict[str, str]] = []
+    formatted_models: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in raw_models:
         mid = str(item.get("id") or "")
@@ -143,6 +168,7 @@ async def dev_status(
                 "name": format_model_name(mid),
                 "provider_id": prov_id,
                 "provider_name": format_provider_name(prov_id),
+                "modalities": detect_model_modalities(mid),
             }
         )
 
@@ -154,6 +180,7 @@ async def dev_status(
             "model": cfg["model"],
             "model_name": format_model_name(cfg["model"]),
             "fallbacks": cfg["fallbacks"],
+            "modalities": detect_model_modalities(cfg["model"]),
         }
         for mid, cfg in MINERVA_DEV_MODES.items()
     ]
@@ -164,6 +191,7 @@ async def dev_status(
         "claude_installed": st.claude_installed,
         "active_model": active_model,
         "active_model_name": format_model_name(active_model),
+        "active_model_modalities": detect_model_modalities(active_model),
         "active_mode": active_mode,
         "providers": [
             {"id": p, "name": format_provider_name(p)}
@@ -189,11 +217,15 @@ async def dev_set_mode(
             "mode": payload.mode,
             "model": primary,
             "model_name": format_model_name(primary),
+            "modalities": detect_model_modalities(primary),
             "message": msg,
         }
 
     if payload.model:
-        ok, msg = apply_fcc_config({"MODEL": payload.model}, base_url=DEFAULT_FCC_URL)
+        ok, msg = apply_fcc_config(
+            {"MODEL": payload.model, "MODEL_FALLBACKS": ""},
+            base_url=DEFAULT_FCC_URL,
+        )
         if not ok:
             raise HTTPException(status_code=400, detail=msg)
         return {
@@ -201,6 +233,7 @@ async def dev_set_mode(
             "mode": detect_minerva_mode(payload.model),
             "model": payload.model,
             "model_name": format_model_name(payload.model),
+            "modalities": detect_model_modalities(payload.model),
             "message": f"Modelo alterado para {format_model_name(payload.model)}.",
         }
 
@@ -230,6 +263,131 @@ async def dev_list_dirs(
         "parent": parent,
         "directories": dirs[:80],
     }
+
+
+@router.post("/pick-dir")
+async def dev_pick_dir(
+    payload: DevPickDirPayload, user=Depends(get_verified_user)
+) -> dict[str, Any]:
+    """Abre o seletor nativo de pastas do KDE Plasma via xdg-desktop-portal."""
+    initial_dir = _default_cwd()
+    raw_dir = (payload.start_dir or payload.initial_dir or "").strip()
+    if raw_dir:
+        cand = Path(raw_dir).expanduser()
+        if cand.is_dir():
+            initial_dir = str(cand)
+
+    title = (payload.title or "Selecionar pasta").strip() or "Selecionar pasta"
+    chosen = ""
+    portal_script = (
+        "import os, sys, uuid\n"
+        "from urllib.parse import unquote, urlparse\n"
+        "from gi.repository import GLib, Gio\n"
+        "title = sys.argv[1]\n"
+        "initial_dir = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+        "bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)\n"
+        "sender = bus.get_unique_name()[1:].replace('.', '_')\n"
+        "token = f'minerva_{os.getpid()}_{uuid.uuid4().hex[:8]}'\n"
+        "req_path = f'/org/freedesktop/portal/desktop/request/{sender}/{token}'\n"
+        "loop = GLib.MainLoop()\n"
+        "chosen = []\n"
+        "done = [False]\n"
+        "def _finish():\n"
+        "    if not done[0]:\n"
+        "        done[0] = True\n"
+        "        if loop.is_running():\n"
+        "            loop.quit()\n"
+        "    return False\n"
+        "def on_response(conn, sender_name, obj_path, iface, sig, params, user_data):\n"
+        "    code, results = params.unpack()\n"
+        "    if code == 0:\n"
+        "        for u in results.get('uris') or []:\n"
+        "            if isinstance(u, str) and u.startswith('file://'):\n"
+        "                chosen.append(unquote(urlparse(u).path))\n"
+        "    _finish()\n"
+        "sub_id = bus.signal_subscribe(\n"
+        "    'org.freedesktop.portal.Desktop',\n"
+        "    'org.freedesktop.portal.Request',\n"
+        "    'Response',\n"
+        "    req_path,\n"
+        "    None,\n"
+        "    Gio.DBusSignalFlags.NONE,\n"
+        "    on_response,\n"
+        "    None,\n"
+        ")\n"
+        "opts = {\n"
+        "    'handle_token': GLib.Variant('s', token),\n"
+        "    'directory': GLib.Variant('b', True),\n"
+        "    'modal': GLib.Variant('b', True),\n"
+        "}\n"
+        "if initial_dir and os.path.isdir(initial_dir):\n"
+        "    opts['current_folder'] = GLib.Variant('ay', os.fsencode(initial_dir) + b'\\x00')\n"
+        "timeout_id = GLib.timeout_add_seconds(180, _finish)\n"
+        "try:\n"
+        "    bus.call_sync(\n"
+        "        'org.freedesktop.portal.Desktop',\n"
+        "        '/org/freedesktop/portal/desktop',\n"
+        "        'org.freedesktop.portal.FileChooser',\n"
+        "        'OpenFile',\n"
+        "        GLib.Variant('(ssa{sv})', ('', title, opts)),\n"
+        "        GLib.VariantType('(o)'),\n"
+        "        Gio.DBusCallFlags.NONE,\n"
+        "        15000,\n"
+        "        None,\n"
+        "    )\n"
+        "    if not done[0]:\n"
+        "        loop.run()\n"
+        "finally:\n"
+        "    GLib.source_remove(timeout_id)\n"
+        "    bus.signal_unsubscribe(sub_id)\n"
+        "if chosen:\n"
+        "    print(chosen[0])\n"
+    )
+    sys_python = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else (shutil.which("python3") or sys.executable)
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys_python,
+            "-c",
+            portal_script,
+            title,
+            initial_dir,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=185.0)
+        if proc.returncode == 0:
+            chosen = stdout.decode("utf-8", errors="replace").strip()
+        else:
+            err_txt = stderr.decode("utf-8", errors="replace").strip()
+            logger.warning("Portal FileChooser DBus falhou (rc=%s): %s", proc.returncode, err_txt)
+            raise RuntimeError(f"Portal FileChooser rc={proc.returncode}")
+    except asyncio.TimeoutError:
+        return {"path": "", "cancelled": True}
+    except Exception as exc:
+        logger.warning("Fallback para zenity ao abrir seletor KDE: %s", exc)
+        zenity_bin = shutil.which("zenity")
+        if zenity_bin:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    zenity_bin,
+                    "--file-selection",
+                    "--directory",
+                    f"--title={title}",
+                    f"--filename={initial_dir.rstrip('/')}/",
+                    env={**os.environ, "GTK_USE_PORTAL": "1"},
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=180.0)
+                if proc.returncode == 0:
+                    chosen = stdout.decode("utf-8", errors="replace").strip()
+            except Exception:
+                chosen = ""
+
+    return {"path": chosen, "cancelled": not bool(chosen)}
 
 
 @router.get("/sessions")
@@ -783,6 +941,607 @@ async def dev_side_question(
     }
 
 
+_MAX_MEDIA_UPLOAD_BYTES = 50 * 1024 * 1024
+_MAX_LOCAL_IMAGE_BYTES = 15 * 1024 * 1024
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"})
+_VIDEO_EXTS = frozenset({".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"})
+_AUDIO_EXTS = frozenset({".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus"})
+
+_EXT_DEFAULT_MIME: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".svg": "image/svg+xml",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".m4v": "video/x-m4v",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".opus": "audio/opus",
+}
+
+
+def _dev_media_dir(user_id: str) -> Path:
+    safe_uid = re.sub(r"[^a-zA-Z0-9_-]", "_", str(user_id or "default"))
+    d = Path.home() / ".local" / "share" / "auren" / "dev_media" / safe_uid
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _classify_media(filename: str, content_type: str | None) -> tuple[str, str] | None:
+    ext = Path(filename or "").suffix.lower()
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if ext in _IMAGE_EXTS:
+        return "image", (ct if ct.startswith("image/") else _EXT_DEFAULT_MIME.get(ext, "image/png"))
+    if ext in _VIDEO_EXTS:
+        return "video", (ct if ct.startswith("video/") else _EXT_DEFAULT_MIME.get(ext, "video/mp4"))
+    if ext in _AUDIO_EXTS:
+        return "audio", (ct if ct.startswith("audio/") else _EXT_DEFAULT_MIME.get(ext, "audio/mpeg"))
+    if ct.startswith("image/"):
+        return "image", ct
+    if ct.startswith("video/"):
+        return "video", ct
+    if ct.startswith("audio/"):
+        return "audio", ct
+    return None
+
+
+def _read_fcc_env_key(env_key: str) -> str:
+    """Lê uma chave de API configurada no ambiente ou em ~/.fcc/.env."""
+    val = (os.getenv(env_key) or "").strip()
+    if not val:
+        env_path = Path.home() / ".fcc" / ".env"
+        if env_path.is_file():
+            try:
+                for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#") or "=" not in stripped:
+                        continue
+                    k, raw_v = stripped.split("=", 1)
+                    if k.strip() == env_key:
+                        val = raw_v.strip().strip("'\"")
+                        break
+            except OSError:
+                val = ""
+    if not val:
+        return ""
+    if val.startswith("["):
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, list) and parsed:
+                val = str(parsed[0]).strip()
+        except ValueError:
+            pass
+    if "," in val:
+        val = val.split(",", 1)[0].strip()
+    return val
+
+
+def _probe_media_info(path: Path) -> dict[str, Any]:
+    """Extrai duração, resolução, codecs e tags via ffprobe."""
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin or not path.is_file():
+        return {}
+    try:
+        res = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return {}
+        raw = json.loads(res.stdout)
+    except Exception:
+        return {}
+
+    fmt = raw.get("format") or {}
+    streams = raw.get("streams") or []
+    info: dict[str, Any] = {}
+    try:
+        dur = float(fmt.get("duration") or 0)
+        if dur > 0:
+            info["duration_sec"] = round(dur, 2)
+    except (TypeError, ValueError):
+        pass
+    if fmt.get("bit_rate"):
+        info["bit_rate"] = fmt["bit_rate"]
+    tags = fmt.get("tags") or {}
+    clean_tags = {
+        k: str(v)[:160]
+        for k, v in tags.items()
+        if str(k).lower() in {"title", "artist", "album", "genre", "date", "track"} and v
+    }
+    if clean_tags:
+        info["tags"] = clean_tags
+    for st in streams:
+        if not isinstance(st, dict):
+            continue
+        ctype = st.get("codec_type")
+        if ctype == "video" and "video_codec" not in info:
+            info["video_codec"] = st.get("codec_name")
+            if st.get("width") and st.get("height"):
+                info["width"] = int(st["width"])
+                info["height"] = int(st["height"])
+        elif ctype == "audio" and "audio_codec" not in info:
+            info["audio_codec"] = st.get("codec_name")
+            if st.get("sample_rate"):
+                info["sample_rate"] = st.get("sample_rate")
+    return info
+
+
+def _encode_image_for_llm(
+    img_path: Path, max_dim: int = 1600, max_bytes: int = 2_000_000
+) -> tuple[str, str]:
+    """Redimensiona/comprime imagem para payload base64 Anthropic se necessário."""
+    raw = img_path.read_bytes()
+    ext = img_path.suffix.lower()
+    mime = _EXT_DEFAULT_MIME.get(ext, "image/png")
+    if ext in {".png", ".jpg", ".jpeg", ".webp", ".gif"} and len(raw) <= max_bytes:
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw)) as im:
+                if max(im.size) <= max_dim:
+                    return mime, base64.b64encode(raw).decode("ascii")
+        except Exception:
+            return mime, base64.b64encode(raw).decode("ascii")
+
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as im:
+            im.thumbnail((max_dim, max_dim))
+            out = io.BytesIO()
+            if im.mode in ("RGBA", "LA", "P"):
+                im.convert("RGB").save(out, format="JPEG", quality=86, optimize=True)
+            else:
+                im.save(out, format="JPEG", quality=86, optimize=True)
+            return "image/jpeg", base64.b64encode(out.getvalue()).decode("ascii")
+    except Exception:
+        return mime, base64.b64encode(raw).decode("ascii")
+
+
+def _extract_video_keyframes(path: Path, max_frames: int = 6) -> list[tuple[str, str]]:
+    """Extrai keyframes JPEG espaçados ao longo do vídeo usando ffmpeg."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin or not path.is_file():
+        return []
+    probe = _probe_media_info(path)
+    duration = float(probe.get("duration_sec") or 0.0)
+    if duration > 1.0:
+        timestamps = [
+            max(0.1, min(duration - 0.1, duration * (i + 0.5) / max_frames))
+            for i in range(max_frames)
+        ]
+    else:
+        timestamps = [0.0]
+
+    frames: list[tuple[str, str]] = []
+    for ts in timestamps:
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-ss",
+                    f"{ts:.2f}",
+                    "-i",
+                    str(path),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale='min(960,iw)':-2",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "-q:v",
+                    "4",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                timeout=8.0,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                frames.append(("image/jpeg", base64.b64encode(proc.stdout).decode("ascii")))
+        except Exception:
+            continue
+    return frames
+
+
+def _extract_audio_mp3(path: Path, max_seconds: int = 180) -> bytes | None:
+    """Converte áudio ou faixa sonora de vídeo para MP3 96kbps limitado para envio em API."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin or not path.is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-i",
+                str(path),
+                "-vn",
+                "-t",
+                str(max_seconds),
+                "-acodec",
+                "libmp3lame",
+                "-b:a",
+                "96k",
+                "-ac",
+                "1",
+                "-f",
+                "mp3",
+                "pipe:1",
+            ],
+            capture_output=True,
+            timeout=15.0,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+    except Exception:
+        return None
+    return None
+
+
+async def _analyze_native_media_upstream(
+    model_id: str,
+    media_path: Path,
+    kind: str,
+    mime_type: str,
+    user_prompt: str,
+) -> str | None:
+    """Obtém percepção nativa de áudio/música/vídeo chamando diretamente a API upstream do modelo."""
+    low = (model_id or "").strip().lower()
+    if not media_path.is_file():
+        return None
+
+    instruction = (
+        "Descreva e analise fielmente em Português do Brasil este arquivo de áudio/música "
+        "(fala ou letra transcrita quando houver, gênero, instrumentos, ritmo, melodia, clima e detalhes sonoros relevantes) "
+        if kind == "audio"
+        else "Descreva e analise fielmente em Português do Brasil este vídeo "
+        "(ações, movimentos ao longo do tempo, diálogos/áudio/música e contexto visual) "
+    ) + f"considerando a solicitação do usuário: {user_prompt[:600] or '(análise geral)'}"
+
+    # 1. Modelos Gemini nativos (Google Generative Language API)
+    if low.startswith("gemini/") or "gemini-" in low:
+        api_key = _read_fcc_env_key("GEMINI_API_KEY")
+        if not api_key:
+            return "(Nota: GEMINI_API_KEY ausente para análise nativa de áudio/vídeo.)"
+        model_name = model_id.split("/", 1)[-1]
+        if model_name.startswith("models/"):
+            model_name = model_name[len("models/") :]
+
+        effective_mime = mime_type
+        raw_bytes: bytes | None = None
+        if media_path.stat().st_size <= 18_000_000:
+            raw_bytes = media_path.read_bytes()
+        elif kind == "audio":
+            raw_bytes = await asyncio.to_thread(_extract_audio_mp3, media_path, 240)
+            effective_mime = "audio/mp3"
+        elif kind == "video":
+            # Tenta ao menos analisar o áudio do vídeo nativamente + keyframes já extraídos
+            raw_bytes = await asyncio.to_thread(_extract_audio_mp3, media_path, 240)
+            effective_mime = "audio/mp3"
+
+        if not raw_bytes or len(raw_bytes) > 18_000_000:
+            return "(Nota: arquivo excede 18 MB para envio inline à API Gemini; usando metadados e frames locais.)"
+
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        try:
+            async with httpx.AsyncClient(timeout=35.0) as client:
+                resp = await client.post(
+                    url,
+                    headers={"x-goog-api-key": api_key},
+                    json={
+                        "contents": [
+                            {
+                                "role": "user",
+                                "parts": [
+                                    {"inline_data": {"mime_type": effective_mime, "data": b64}},
+                                    {"text": instruction},
+                                ],
+                            }
+                        ]
+                    },
+                )
+            if resp.status_code != 200:
+                return f"(Nota: análise nativa Gemini retornou HTTP {resp.status_code}: {resp.text[:180]})"
+            data = resp.json()
+            cands = data.get("candidates") or []
+            if cands:
+                parts = (cands[0].get("content") or {}).get("parts") or []
+                texts = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("text")]
+                if texts:
+                    return "\n".join(texts).strip()
+        except Exception as exc:
+            return f"(Nota: falha ao consultar API nativa Gemini para mídia: {exc})"
+        return None
+
+    # 2. Modelos NVIDIA NIM ou OpenRouter com suporte a áudio (input_audio)
+    provider = low.split("/", 1)[0] if "/" in low else ""
+    if provider in {"nvidia_nim", "open_router"}:
+        api_key = _read_fcc_env_key(
+            "NVIDIA_NIM_API_KEY" if provider == "nvidia_nim" else "OPENROUTER_API_KEY"
+        )
+        if not api_key:
+            return None
+        endpoint = (
+            "https://integrate.api.nvidia.com/v1/chat/completions"
+            if provider == "nvidia_nim"
+            else "https://openrouter.ai/api/v1/chat/completions"
+        )
+        upstream_model = model_id.split("/", 1)[1]
+        if kind == "audio" and media_path.suffix.lower() == ".mp3" and media_path.stat().st_size <= 12_000_000:
+            audio_bytes = media_path.read_bytes()
+        else:
+            audio_bytes = await asyncio.to_thread(_extract_audio_mp3, media_path, 180)
+        if not audio_bytes or len(audio_bytes) > 12_000_000:
+            return None
+        b64 = base64.b64encode(audio_bytes).decode("ascii")
+        try:
+            async with httpx.AsyncClient(timeout=35.0) as client:
+                resp = await client.post(
+                    endpoint,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={
+                        "model": upstream_model,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": instruction},
+                                    {"type": "input_audio", "input_audio": {"data": b64, "format": "mp3"}},
+                                ],
+                            }
+                        ],
+                        "max_tokens": 1024,
+                    },
+                )
+            if resp.status_code != 200:
+                return f"(Nota: análise nativa de áudio retornou HTTP {resp.status_code}: {resp.text[:160]})"
+            choices = resp.json().get("choices") or []
+            if choices:
+                msg_content = (choices[0].get("message") or {}).get("content")
+                if isinstance(msg_content, str) and msg_content.strip():
+                    return msg_content.strip()
+        except Exception as exc:
+            return f"(Nota: falha na análise sonora upstream: {exc})"
+    return None
+
+
+def _save_tool_image(
+    user_id: str, media_type: str, b64_data: str, label: str
+) -> dict[str, str] | None:
+    """Persiste uma imagem retornada em tool_result para exibição inline e no Lightbox."""
+    try:
+        raw = base64.b64decode(b64_data)
+    except Exception:
+        return None
+    if not raw or len(raw) > _MAX_LOCAL_IMAGE_BYTES:
+        return None
+    ext = mimetypes.guess_extension(media_type or "image/png") or ".png"
+    if ext == ".jpe":
+        ext = ".jpg"
+    media_id = f"tool_{uuid.uuid4().hex[:14]}"
+    mdir = _dev_media_dir(user_id)
+    dest_path = mdir / f"{media_id}{ext}"
+    dest_path.write_bytes(raw)
+    meta_path = mdir / f"{media_id}.meta.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "id": media_id,
+                "name": f"{label}{ext}",
+                "kind": "image",
+                "mime_type": media_type or "image/png",
+                "size": len(raw),
+                "file_path": str(dest_path),
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return {"url": f"/api/v1/dev/media/{media_id}", "label": label}
+
+
+_LOCAL_IMG_PATH_RE = re.compile(
+    r"(?:^|[\s\"'`(=>])((?:~|/)?[^\s\"'`<>|*?\n]+?\.(?:png|jpe?g|webp|gif|bmp|svg))(?=[\s\"'`),:;\]\n]|$)",
+    re.IGNORECASE,
+)
+_DATA_URI_IMG_RE = re.compile(
+    r"data:(image/(?:png|jpeg|jpg|webp|gif|svg\+xml));base64,([A-Za-z0-9+/=]{16,})",
+    re.IGNORECASE,
+)
+
+
+def _extract_local_image_refs(
+    user_id: str,
+    raw_text: str,
+    tool_input: dict[str, Any],
+    exec_cwd: str,
+    tool_name: str = "captura",
+    max_images: int = 4,
+) -> list[dict[str, str]]:
+    """Extrai imagens criadas/lidas/citadas em ferramentas (caminhos ou data URIs)."""
+    found: list[dict[str, str]] = []
+    seen_paths: set[str] = set()
+
+    def _try_add_path(cand: str) -> None:
+        if len(found) >= max_images:
+            return
+        cleaned = (cand or "").strip().strip("\"'`")
+        if not cleaned or cleaned.startswith(("http://", "https://", "data:")):
+            return
+        try:
+            fp = Path(cleaned).expanduser()
+            resolved = fp.resolve() if fp.is_absolute() else (Path(exec_cwd) / fp).resolve()
+        except Exception:
+            return
+        key = str(resolved)
+        if key in seen_paths:
+            return
+        if (
+            resolved.suffix.lower() in _IMAGE_EXTS
+            and resolved.is_file()
+            and resolved.stat().st_size <= _MAX_LOCAL_IMAGE_BYTES
+        ):
+            seen_paths.add(key)
+            found.append(
+                {
+                    "url": f"/api/v1/dev/local-image?path={quote(key)}",
+                    "label": resolved.name,
+                }
+            )
+
+    if isinstance(tool_input, dict):
+        for k in ("file_path", "path", "output", "screenshot_file_path", "target", "filename"):
+            val = tool_input.get(k)
+            if isinstance(val, str) and val.strip():
+                _try_add_path(val)
+        cmd = tool_input.get("command")
+        if isinstance(cmd, str) and cmd.strip():
+            for match in _LOCAL_IMG_PATH_RE.findall(cmd):
+                _try_add_path(match)
+
+    if raw_text:
+        for match in _LOCAL_IMG_PATH_RE.findall(raw_text[:8000]):
+            _try_add_path(match)
+            if len(found) >= max_images:
+                break
+
+        for idx_uri, (mime, b64) in enumerate(_DATA_URI_IMG_RE.findall(raw_text[:120_000])):
+            if len(found) >= max_images:
+                break
+            saved = _save_tool_image(user_id, mime, b64, f"{tool_name}_{idx_uri + 1}")
+            if saved:
+                found.append(saved)
+
+    return found
+
+
+@router.post("/media/upload")
+async def dev_upload_media(
+    file: UploadFile = File(...),
+    user=Depends(get_verified_user),
+) -> dict[str, Any]:
+    """Faz upload de imagem, vídeo ou áudio/música para uso multimodal na Minerva Dev."""
+    orig_name = Path(file.filename or "arquivo").name
+    classified = _classify_media(orig_name, file.content_type)
+    if not classified:
+        raise HTTPException(
+            status_code=400,
+            detail="Formato não suportado. Envie imagem (PNG/JPG/WEBP/GIF), vídeo (MP4/WEBM/MOV/MKV) ou áudio/música (MP3/WAV/OGG/FLAC/M4A).",
+        )
+    kind, mime_type = classified
+
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > _MAX_MEDIA_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="Arquivo excede o limite de 50 MB para envio na Minerva Dev.",
+            )
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    if not data:
+        raise HTTPException(status_code=400, detail="Arquivo vazio.")
+
+    uid = getattr(user, "id", "default")
+    mdir = _dev_media_dir(uid)
+    media_id = uuid.uuid4().hex[:16]
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", orig_name) or f"media_{media_id}"
+    dest_path = mdir / f"{media_id}_{safe_name}"
+    dest_path.write_bytes(data)
+
+    meta = {
+        "id": media_id,
+        "name": orig_name,
+        "kind": kind,
+        "mime_type": mime_type,
+        "size": total,
+        "file_path": str(dest_path),
+    }
+    (mdir / f"{media_id}.meta.json").write_text(
+        json.dumps(meta, ensure_ascii=False), encoding="utf-8"
+    )
+    return {
+        "id": media_id,
+        "name": orig_name,
+        "kind": kind,
+        "mime_type": mime_type,
+        "size": total,
+        "path": str(dest_path),
+        "url": f"/api/v1/dev/media/{media_id}",
+    }
+
+
+@router.get("/media/{media_id}")
+async def dev_get_media(media_id: str, user=Depends(get_verified_user)):
+    """Serve uma mídia enviada pelo usuário ou capturada por uma ferramenta da Minerva Dev."""
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", media_id)
+    if not safe_id:
+        raise HTTPException(status_code=400, detail="ID de mídia inválido.")
+    uid = getattr(user, "id", "default")
+    meta_path = _dev_media_dir(uid) / f"{safe_id}.meta.json"
+    if not meta_path.is_file():
+        raise HTTPException(status_code=404, detail="Mídia não encontrada.")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    target = Path(meta["file_path"])
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Arquivo de mídia ausente no disco.")
+    return FileResponse(target, media_type=meta.get("mime_type") or None)
+
+
+@router.get("/local-image")
+async def dev_get_local_image(
+    path: str = Query(...),
+    cwd: str | None = Query(default=None),
+    user=Depends(get_verified_user),
+):
+    """Serve uma imagem local lida por ferramentas (ex.: Read) para miniatura inline e Lightbox."""
+    raw_p = Path(path).expanduser()
+    if raw_p.is_absolute():
+        target = raw_p.resolve()
+    else:
+        base = Path(cwd.strip()).expanduser().resolve() if cwd and cwd.strip() else Path.home()
+        target = (base / raw_p).resolve()
+
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Imagem não encontrada.")
+    ext = target.suffix.lower()
+    if ext not in _IMAGE_EXTS:
+        raise HTTPException(status_code=400, detail="Arquivo não é uma imagem suportada.")
+    if target.stat().st_size > _MAX_LOCAL_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Imagem excede o limite de 15 MB.")
+    return FileResponse(target, media_type=_EXT_DEFAULT_MIME.get(ext, "image/png"))
+
+
 @router.post("/stop")
 async def dev_stop(payload: DevStopPayload, user=Depends(get_verified_user)) -> dict[str, Any]:
     """Interrompe uma execução ativa da Minerva Dev."""
@@ -805,6 +1564,150 @@ async def dev_chat_stream(payload: DevChatPayload, user=Depends(get_verified_use
     if not os.path.isdir(exec_cwd):
         raise HTTPException(status_code=400, detail=f"Diretório inválido: {exec_cwd}")
 
+    if not payload.prompt.strip() and not payload.media:
+        raise HTTPException(status_code=400, detail="Informe uma mensagem ou anexe uma mídia.")
+
+    uid = getattr(user, "id", "default")
+    st = fetch_fcc_status(DEFAULT_FCC_URL)
+    effective_model = (payload.model or st.active_model or "").strip()
+    modalities = detect_model_modalities(effective_model)
+
+    stream_json_envelope: str | None = None
+    prompt_text_override = payload.prompt
+    if payload.media:
+        content_blocks: list[dict[str, Any]] = []
+        media_notes: list[str] = []
+        mdir = _dev_media_dir(uid)
+
+        for item in payload.media:
+            safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", item.id)
+            meta_path = mdir / f"{safe_id}.meta.json"
+            if not meta_path.is_file():
+                raise HTTPException(status_code=404, detail=f"Mídia anexada não encontrada: {item.name}")
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            file_path = Path(meta["file_path"])
+            if not file_path.is_file():
+                raise HTTPException(status_code=404, detail=f"Arquivo ausente no disco: {item.name}")
+
+            if item.kind == "image":
+                if modalities.get("image"):
+                    mime, b64 = await asyncio.to_thread(_encode_image_for_llm, file_path)
+                    content_blocks.append(
+                        {
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": mime, "data": b64},
+                        }
+                    )
+                    media_notes.append(f"- Imagem anexada `{item.name}` (caminho local: `{file_path}`)")
+                else:
+                    dim_info = ""
+                    try:
+                        from PIL import Image
+
+                        with Image.open(file_path) as im:
+                            dim_info = f", {im.width}x{im.height}px"
+                    except Exception:
+                        pass
+                    media_notes.append(
+                        f"- Imagem anexada pelo usuário `{item.name}` (caminho local: `{file_path}`{dim_info}). "
+                        "O arquivo está salvo nesse caminho para inspeção ou leitura por ferramentas."
+                    )
+
+            elif item.kind == "video":
+                probe = await asyncio.to_thread(_probe_media_info, file_path)
+                if modalities.get("video"):
+                    frames = await asyncio.to_thread(_extract_video_keyframes, file_path, 6)
+                    for fmime, fb64 in frames:
+                        content_blocks.append(
+                            {
+                                "type": "image",
+                                "source": {"type": "base64", "media_type": fmime, "data": fb64},
+                            }
+                        )
+                    native_analysis = await _analyze_native_media_upstream(
+                        effective_model,
+                        file_path,
+                        "video",
+                        meta.get("mime_type") or "video/mp4",
+                        payload.prompt,
+                    )
+                    note_lines = [
+                        f"- Vídeo anexado `{item.name}` (caminho local: `{file_path}`)",
+                        f"  Metadados ffprobe: {json.dumps(probe, ensure_ascii=False)}" if probe else "",
+                        f"  Quadros extraídos via ffmpeg entregues acima: {len(frames)} frames.",
+                    ]
+                    if native_analysis:
+                        note_lines.append(f"  Percepção nativa de áudio/movimento do vídeo:\n  {native_analysis}")
+                    media_notes.append("\n".join(ln for ln in note_lines if ln))
+                elif modalities.get("image"):
+                    frames = await asyncio.to_thread(_extract_video_keyframes, file_path, 4)
+                    for fmime, fb64 in frames:
+                        content_blocks.append(
+                            {
+                                "type": "image",
+                                "source": {"type": "base64", "media_type": fmime, "data": fb64},
+                            }
+                        )
+                    note_lines = [
+                        f"- Vídeo anexado `{item.name}` (caminho local: `{file_path}`)",
+                        f"  Metadados ffprobe: {json.dumps(probe, ensure_ascii=False)}" if probe else "",
+                        f"  Quadros extraídos via ffmpeg entregues acima: {len(frames)} frames.",
+                    ]
+                    media_notes.append("\n".join(ln for ln in note_lines if ln))
+                else:
+                    note_lines = [
+                        f"- Vídeo anexado pelo usuário `{item.name}` (caminho local: `{file_path}`)",
+                        f"  Metadados ffprobe: {json.dumps(probe, ensure_ascii=False)}" if probe else "",
+                        "  O arquivo está salvo nesse caminho para análise ou extração com ferramentas.",
+                    ]
+                    media_notes.append("\n".join(ln for ln in note_lines if ln))
+
+            elif item.kind == "audio":
+                probe = await asyncio.to_thread(_probe_media_info, file_path)
+                if modalities.get("audio"):
+                    native_analysis = await _analyze_native_media_upstream(
+                        effective_model,
+                        file_path,
+                        "audio",
+                        meta.get("mime_type") or "audio/mpeg",
+                        payload.prompt,
+                    )
+                    note_lines = [
+                        f"- Áudio/música anexado `{item.name}` (caminho local: `{file_path}`)",
+                        f"  Metadados ffprobe: {json.dumps(probe, ensure_ascii=False)}" if probe else "",
+                        (
+                            f"  Percepção sonora/musical nativa:\n  {native_analysis}"
+                            if native_analysis
+                            else "  (Use metadados ou o caminho local caso precise inspecionar detalhes técnicos.)"
+                        ),
+                    ]
+                    media_notes.append("\n".join(ln for ln in note_lines if ln))
+                else:
+                    note_lines = [
+                        f"- Áudio/música anexado pelo usuário `{item.name}` (caminho local: `{file_path}`)",
+                        f"  Metadados ffprobe: {json.dumps(probe, ensure_ascii=False)}" if probe else "",
+                        "  O arquivo está salvo nesse caminho para análise ou processamento com ferramentas.",
+                    ]
+                    media_notes.append("\n".join(ln for ln in note_lines if ln))
+
+        user_text = payload.prompt.strip() or "Analise as mídias anexadas acima."
+        if media_notes:
+            combined_text = "[Mídias anexadas pelo usuário]\n" + "\n".join(media_notes) + f"\n\n{user_text}"
+        else:
+            combined_text = user_text
+
+        if content_blocks:
+            content_blocks.append({"type": "text", "text": combined_text})
+            stream_json_envelope = json.dumps(
+                {
+                    "type": "user",
+                    "message": {"role": "user", "content": content_blocks},
+                },
+                ensure_ascii=False,
+            )
+        else:
+            prompt_text_override = combined_text
+
     effective_perm = payload.permission_mode or "bypassPermissions"
     valid_extra_dirs = [d for d in (payload.extra_dirs or []) if d and os.path.isdir(d)]
     if effective_perm == "bypassPermissions":
@@ -813,14 +1716,16 @@ async def dev_chat_stream(payload: DevChatPayload, user=Depends(get_verified_use
                 valid_extra_dirs.append(sys_dir)
 
     run_id = payload.run_id or uuid.uuid4().hex[:12]
+    use_stream_input = stream_json_envelope is not None
     cmd = build_claude_command(
-        payload.prompt,
+        "" if use_stream_input else prompt_text_override,
         session_id=payload.session_id,
         permission_mode=effective_perm,
         model=payload.model,
         extra_dirs=valid_extra_dirs or None,
         effort=payload.effort,
         folderless=folderless,
+        use_stream_json_input=use_stream_input,
     )
     env = build_claude_env(proxy_url=DEFAULT_FCC_URL, auth_token=DEFAULT_FCC_TOKEN)
 
@@ -832,12 +1737,17 @@ async def dev_chat_stream(payload: DevChatPayload, user=Depends(get_verified_use
             *cmd,
             cwd=exec_cwd,
             env=env,
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.PIPE if use_stream_input else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            limit=1024 * 1024,
+            limit=2 * 1024 * 1024,
         )
         _ACTIVE_RUNS[run_id] = proc
+        if use_stream_input and proc.stdin is not None and stream_json_envelope is not None:
+            proc.stdin.write(stream_json_envelope.encode("utf-8") + b"\n")
+            await proc.stdin.drain()
+            proc.stdin.write_eof()
+
         stderr_lines: list[str] = []
 
         async def _drain_stderr():
@@ -850,6 +1760,9 @@ async def dev_chat_stream(payload: DevChatPayload, user=Depends(get_verified_use
 
         stderr_task = asyncio.create_task(_drain_stderr())
         yield _sse("run", {"run_id": run_id, "cwd": "" if folderless else exec_cwd, "folderless": folderless})
+
+        last_tool_name = ""
+        last_tool_input: dict[str, Any] = {}
 
         try:
             assert proc.stdout is not None
@@ -866,6 +1779,8 @@ async def dev_chat_stream(payload: DevChatPayload, user=Depends(get_verified_use
                     elif ev.kind == "text_delta":
                         yield _sse("text", {"text": ev.text})
                     elif ev.kind == "tool_use":
+                        last_tool_name = ev.tool_name
+                        last_tool_input = ev.tool_input if isinstance(ev.tool_input, dict) else {}
                         label, icon = translate_tool_name(ev.tool_name)
                         summary = format_tool_summary(ev.tool_name, ev.tool_input)
                         yield _sse(
@@ -879,12 +1794,42 @@ async def dev_chat_stream(payload: DevChatPayload, user=Depends(get_verified_use
                             },
                         )
                     elif ev.kind == "tool_result":
-                        snippet = ev.text.strip()
+                        raw_res_text = ev.text or ""
+                        snippet = raw_res_text.strip()
                         if len(snippet) > 1200:
                             snippet = snippet[:1200] + "…"
+                        result_images: list[dict[str, str]] = []
+                        seen_urls: set[str] = set()
+                        for idx_img, img in enumerate(ev.images or []):
+                            saved_img = await asyncio.to_thread(
+                                _save_tool_image,
+                                uid,
+                                img.get("media_type") or "image/png",
+                                img.get("data") or "",
+                                f"{last_tool_name or 'captura'}_{idx_img + 1}",
+                            )
+                            if saved_img and saved_img["url"] not in seen_urls:
+                                seen_urls.add(saved_img["url"])
+                                result_images.append(saved_img)
+
+                        if not ev.is_error and len(result_images) < 4:
+                            extracted = await asyncio.to_thread(
+                                _extract_local_image_refs,
+                                uid,
+                                raw_res_text,
+                                last_tool_input,
+                                exec_cwd,
+                                last_tool_name or "captura",
+                                4 - len(result_images),
+                            )
+                            for ex_img in extracted:
+                                if ex_img["url"] not in seen_urls:
+                                    seen_urls.add(ex_img["url"])
+                                    result_images.append(ex_img)
+
                         yield _sse(
                             "tool_result",
-                            {"text": snippet, "is_error": ev.is_error},
+                            {"text": snippet, "is_error": ev.is_error, "images": result_images},
                         )
                     elif ev.kind == "result":
                         yield _sse(

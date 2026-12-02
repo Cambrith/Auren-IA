@@ -120,7 +120,10 @@
 		let dispose = () => {};
 		let mounted = true;
 		import('$lib/utils/aurenStartup').then(({ installAurenResumeGuard }) => {
-			if (mounted) dispose = installAurenResumeGuard(() => $config?.auren?.local === true);
+			if (mounted)
+				dispose = installAurenResumeGuard(
+					() => $config?.auren?.local === true || document.documentElement.classList.contains('auren-desktop')
+				);
 		});
 		return () => { mounted = false; dispose(); };
 	});
@@ -1481,9 +1484,26 @@
 			loaded = true;
 		} else {
 			loaded = true;
-			// Local chat reveals itself after model, sidebar and conversation restore.
-			if (!$config?.auren?.local || ($config?.features?.auth !== false && !['user', 'admin'].includes($user?.role)))
+			const pathname = $page.url.pathname;
+			const isNonAppRoute =
+				pathname.startsWith('/auth') ||
+				pathname.startsWith('/error') ||
+				pathname.startsWith('/s/') ||
+				pathname.startsWith('/watch');
+			const canRenderAppShell =
+				Boolean(backendConfig) &&
+				!isNonAppRoute &&
+				($config?.features?.auth === false || ['user', 'admin'].includes($user?.role));
+			if (!canRenderAppShell) {
 				void dismissSplash();
+			} else {
+				// Fail-safe so the splash can never remain stuck on any error or offline edge case.
+				setTimeout(() => {
+					if (document.documentElement.classList.contains('auren-starting')) {
+						void dismissSplash();
+					}
+				}, 3500);
+			}
 		}
 
 		// Auto-show SyncStatsModal when opened with ?sync=true (from community)

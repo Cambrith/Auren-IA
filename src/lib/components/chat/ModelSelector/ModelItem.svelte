@@ -141,20 +141,6 @@
 			</div>
 
 			<div class="flex shrink-0 items-center gap-1">
-				{#each meta.badges.slice(0, 2) as badge}
-					<span
-						class="hidden sm:inline-flex shrink-0 items-center rounded-md px-2 py-0.5 text-[0.625rem] font-medium leading-none {badge === 'Equilíbrio e velocidade' ||
-						badge === 'Equilíbrio e inteligência'
-							? 'bg-sky-500/12 text-sky-600 dark:bg-sky-400/15 dark:text-sky-300'
-							: badge === 'Inteligência máxima' || badge === 'Raciocínio' || badge === 'Visão'
-								? 'bg-violet-500/12 text-violet-600 dark:bg-violet-400/15 dark:text-violet-300'
-								: badge === 'Velocidade e disponibilidade' || badge === 'Código'
-									? 'bg-emerald-500/12 text-emerald-600 dark:bg-emerald-400/15 dark:text-emerald-300'
-									: 'bg-gray-500/10 text-gray-600 dark:bg-gray-400/15 dark:text-gray-300'}"
-					>
-						{badge}
-					</span>
-				{/each}
 				{#if isMinervaMode}
 					<span class="inline-flex w-4 shrink-0 items-center justify-end text-sky-500 dark:text-sky-400">
 						{#if isSelected}
