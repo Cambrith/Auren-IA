@@ -6605,7 +6605,6 @@
 							bind:tabActions
 							bind:tabBarActions
 							{liveParticipants}
-							bind:this={navbarElement}
 							readOnly={isShared}
 							bind:selectedModels
 							generating={generating || !!taskIds?.length}
