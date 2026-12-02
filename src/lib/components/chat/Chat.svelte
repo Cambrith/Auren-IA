@@ -396,8 +396,8 @@
 	let contextUsage = null;
 
 	const normalizeSelectedModels = (modelIds: string[] = []) => {
-		if ($config?.auren?.local && $models.some((m) => m.id === 'cavren:auto')) {
-			return singleAurenModel(modelIds, $models.map((m) => m.id));
+		if ($config?.auren?.local && ($models ?? []).some((m) => m.id === 'cavren:auto')) {
+			return singleAurenModel(modelIds, ($models ?? []).map((m) => m.id));
 		}
 		if (
 			isMachineAvailable($selectedMachineId) &&
@@ -3646,7 +3646,7 @@
 
 				params = structuredClone(chatContent?.params ?? {});
 				if ($config?.auren?.local && !params.auren_task) {
-					params.auren_task = restoreAurenTask(params, ($models.find((m) => m.id === selectedModels[0]) as any)?.cavren?.image_only === true);
+					params.auren_task = restoreAurenTask(params, (($models ?? []).find((m) => m.id === selectedModels[0]) as any)?.cavren?.image_only === true);
 					params.lunvri_image_generation = params.auren_task === 'image';
 				}
 				delete params.note_id;

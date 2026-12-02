@@ -61,7 +61,7 @@
 	};
 	export let onCavrenChange: (options: typeof cavrenOptions) => void = () => {};
 	export let generating = false;
-	$: cavrenActive = $models.some((model) => model.id.startsWith('cavren:'));
+	$: cavrenActive = ($models ?? []).some((model) => model.id.startsWith('cavren:'));
 	export let tabbed = false;
 	export let tabTitleEditor: Snippet | undefined = undefined;
 	export let tabActions: Snippet | undefined = undefined;

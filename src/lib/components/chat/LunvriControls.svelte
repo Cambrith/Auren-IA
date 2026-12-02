@@ -55,7 +55,7 @@
 		aihorde: 'AI Horde'
 	};
 	const providerName = (id?: string) => (id ? (providerNames[id] ?? id) : 'Escolha automática');
-	$: cavrenModels = $models.filter((model) => model.id.startsWith('cavren:'));
+	$: cavrenModels = ($models ?? []).filter((model) => model.id.startsWith('cavren:'));
 	$: selected = cavrenModels.find((model) => model.id === selectedModels[0]);
 	$: selectedInfo = (selected as any)?.cavren;
 	let modelSearch = '';
