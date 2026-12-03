@@ -98,6 +98,8 @@ class VoiceDaemon:
             'logs': list(self.logs)[-40:],
             'stt': self.stt.backend,
             'tts': self.tts.backend,
+            'voice': self.tts.active_voice,
+            'voices': self.tts.list_voices(),
             'briefing': bool(self.brain.briefing),
             'jarvis': self.jarvis_ok,
         }
@@ -151,6 +153,10 @@ class VoiceDaemon:
         elif cmd == 'view' and msg.get('view') in VIEWS:
             self.view = msg['view']
             self.emit({'t': 'view', 'view': self.view})
+        elif cmd == 'voice' and isinstance(msg.get('voice'), str):
+            vid = await asyncio.to_thread(self.tts.set_voice, msg['voice'])
+            if vid:
+                self.emit({'t': 'voice', 'voice': vid, 'tts': self.tts.backend})
         elif cmd == 'snapshot':
             self.emit(self.snapshot())
 
@@ -256,13 +262,13 @@ class VoiceDaemon:
         async def synth():
             while (sentence := await sentences.get()) is not None:
                 clean = speakable(sentence)
-                if clean:
-                    await audios.put(await self.tts.synthesize(clean))
+                if clean:  # dispara já; Kokoro da próxima frase roda enquanto a anterior converte/toca
+                    await audios.put(asyncio.ensure_future(self.tts.synthesize(clean)))
             await audios.put(None)
 
         async def play():
-            while (item := await audios.get()) is not None:
-                audio, rate = item
+            while (fut := await audios.get()) is not None:
+                audio, rate = await fut
                 if audio.size == 0:
                     continue
                 if first['audio'] is None:
@@ -295,6 +301,10 @@ class VoiceDaemon:
             await sentences.put(None)
             await asyncio.gather(synth_task, play_task)
         finally:
+            while not audios.empty():
+                pending = audios.get_nowait()
+                if pending is not None:
+                    pending.cancel()
             for task in (synth_task, play_task):
                 if not task.done():
                     task.cancel()

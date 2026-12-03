@@ -29,13 +29,34 @@ def speakable(text: str) -> str:
 class SentenceSplitter:
     """Recebe pedaços de texto e entrega frases completas para a voz começar cedo."""
 
-    def __init__(self, min_chars: int = 24) -> None:
+    def __init__(self, min_chars: int = 24, first_min_chars: int = 12) -> None:
         self.buf = ''
         self.min_chars = min_chars
+        self.first_min_chars = first_min_chars
+        self.emitted = False
+
+    def _early_clause(self) -> str | None:
+        """Antes da 1ª frase sair, corta na primeira vírgula/dois-pontos: a voz começa antes."""
+        for m in re.finditer(r'[,;:—] ', self.buf):
+            if m.start() >= self.first_min_chars:
+                head = self.buf[: m.end()].strip()
+                self.buf = self.buf[m.end() :]
+                return head
+        return None
 
     def feed(self, delta: str) -> list[str]:
+        out = self._feed(delta)
+        if out:
+            self.emitted = True
+        return out
+
+    def _feed(self, delta: str) -> list[str]:
         self.buf += delta
         out: list[str] = []
+        if not self.emitted and not _SENTENCE_END.search(self.buf):
+            clause = self._early_clause()
+            if clause:
+                return [clause]
         while True:
             m = _SENTENCE_END.search(self.buf)
             if not m:

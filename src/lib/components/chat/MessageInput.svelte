@@ -3150,67 +3150,15 @@
 										{#if callEnabled && !embedded && prompt === '' && files.length === 0 && showCallButton}
 											<div class=" flex items-center">
 												<!-- {$i18n.t('Call')} -->
-												<Tooltip
-													content={callActive ? $i18n.t('Call in progress') : $i18n.t('Voice mode')}
-												>
+												<Tooltip content="Minerva Voz">
 													<button
 														class=" bg-base-1000 text-base-0 hover:bg-base-900 dark:bg-base-0 dark:text-base-1000 dark:hover:bg-base-100 transition rounded-full p-[0.3125rem] self-center"
-														class:call-active={callActive}
 														type="button"
 														on:click={async () => {
-															if (callActive) {
-																showCallOverlay.set(true);
-																return;
-															}
-															if (selectedModels.length > 1) {
-																toast.error($i18n.t('Select only one model to call'));
-
-																return;
-															}
-
-															if ($config?.audio?.realtime?.enabled) {
-																showCallOverlay.set(true);
-																return;
-															}
-
-															// check if user has access to getUserMedia
-															try {
-																let stream = await navigator.mediaDevices.getUserMedia({
-																	audio: true
-																});
-																// If the user grants the permission, proceed to show the call overlay
-
-																if (stream) {
-																	const tracks = stream.getTracks();
-																	tracks.forEach((track) => track.stop());
-																}
-
-																stream = null;
-
-																if ($settings.audio?.tts?.engine === 'browser-kokoro') {
-																	// If the user has not initialized the TTS worker, initialize it
-																	if (!$TTSWorker) {
-																		await TTSWorker.set(
-																			new KokoroWorker({
-																				dtype: $settings.audio?.tts?.engineConfig?.dtype ?? 'fp32'
-																			})
-																		);
-
-																		await $TTSWorker.init();
-																	}
-																}
-
-																showCallOverlay.set(true);
-															} catch (err) {
-																// If the user denies the permission or an error occurs, show an error message
-																toast.error(
-																	$i18n.t('Permission denied when accessing media devices')
-																);
-															}
+															showCallOverlay.set(false);
+															await goto('/voice');
 														}}
-														aria-label={callActive
-															? $i18n.t('Return to call')
-															: $i18n.t('Voice mode')}
+														aria-label="Minerva Voz"
 													>
 														<Voice className="size-5" strokeWidth="2.5" />
 													</button>

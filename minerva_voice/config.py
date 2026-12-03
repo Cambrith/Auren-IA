@@ -12,6 +12,8 @@ from pathlib import Path
 PACKAGE_DIR = Path(__file__).resolve().parent
 AUREN_DB = Path('~/.local/share/auren/data/webui.db').expanduser()
 JARVIS_CONFIG = Path('~/.openjarvis/config.toml').expanduser()
+DEFAULT_VOICE_REF = Path('~/.local/share/auren/voices/eva_ref.mp3').expanduser()
+DEFAULT_VOICE_CLONE_DIR = Path('~/.local/share/auren/voice_clone/openvoice_v2').expanduser()
 
 
 def load_dotenv(path: Path) -> None:
@@ -100,9 +102,20 @@ class Settings:
     local_stt_model: str = 'base'
     language: str = 'pt'
     # TTS
-    tts: str = 'kokoro'  # kokoro | http | none
+    tts: str = 'kokoro'  # pocket | edge | piper | kokoro | http | none
+    pocket_language: str = 'portuguese'
+    pocket_voice: str = 'alba'  # alba | estelle | cosette | vera | rafael | eva
+    pocket_quantize: bool = True
+    edge_voice: str = 'pt-BR-FranciscaNeural'
+    edge_rate: str = '+6%'
+    edge_pitch: str = '-3Hz'
+    piper_voice: str = 'pt_BR-faber-medium'
+    piper_dir: str = ''
     kokoro_voice: str = 'pf_dora'
     kokoro_speed: float = 1.05
+    voice_ref: str = ''  # caminho .mp3/.wav da voz personalizada (vazio = padrão se existir, 'none' desliga)
+    voice_clone_model_dir: str = ''
+    voice_clone_tau: float = 0.3
     tts_http_url: str = ''  # endpoint compatível com /v1/audio/speech (OpenAI)
     tts_http_voice: str = ''
     tts_http_key: str = field(default='', repr=False)
@@ -124,6 +137,16 @@ def load_settings() -> Settings:
     stt = _env('MINERVA_STT', 'groq').lower()
     if stt == 'groq' and not groq_key:
         stt = 'local'
+    voice_ref_env = _env('MINERVA_TTS_VOICE_REF')
+    if voice_ref_env.lower() in ('none', 'off', 'false', '0'):
+        voice_ref = ''
+    elif voice_ref_env:
+        voice_ref = str(Path(voice_ref_env).expanduser())
+    elif DEFAULT_VOICE_REF.is_file():
+        voice_ref = str(DEFAULT_VOICE_REF)
+    else:
+        voice_ref = ''
+
     return Settings(
         jarvis_url=_env('MINERVA_JARVIS_URL', 'http://127.0.0.1:8000').rstrip('/'),
         jarvis_model=_env('MINERVA_JARVIS_MODEL') or _jarvis_default_model(),
@@ -135,8 +158,19 @@ def load_settings() -> Settings:
         local_stt_model=_env('MINERVA_LOCAL_STT_MODEL', 'base'),
         language=_env('MINERVA_LANGUAGE', 'pt'),
         tts=_env('MINERVA_TTS', 'kokoro').lower(),
+        pocket_language=_env('MINERVA_POCKET_LANGUAGE', 'portuguese'),
+        pocket_voice=_env('MINERVA_POCKET_VOICE', 'alba'),
+        pocket_quantize=_env('MINERVA_POCKET_QUANTIZE', '1').lower() not in ('0', 'false', 'no', 'off'),
+        edge_voice=_env('MINERVA_EDGE_VOICE', 'pt-BR-FranciscaNeural'),
+        edge_rate=_env('MINERVA_EDGE_RATE', '+6%'),
+        edge_pitch=_env('MINERVA_EDGE_PITCH', '-3Hz'),
+        piper_voice=_env('MINERVA_PIPER_VOICE', 'pt_BR-faber-medium'),
+        piper_dir=_env('MINERVA_PIPER_DIR', str(Path('~/.local/share/auren/piper_voices').expanduser())),
         kokoro_voice=_env('MINERVA_KOKORO_VOICE', 'pf_dora'),
         kokoro_speed=_float('MINERVA_KOKORO_SPEED', 1.05),
+        voice_ref=voice_ref,
+        voice_clone_model_dir=_env('MINERVA_VOICE_CLONE_MODEL_DIR', str(DEFAULT_VOICE_CLONE_DIR)),
+        voice_clone_tau=_float('MINERVA_VOICE_CLONE_TAU', 0.3),
         tts_http_url=_env('MINERVA_TTS_HTTP_URL'),
         tts_http_voice=_env('MINERVA_TTS_HTTP_VOICE'),
         tts_http_key=_env('MINERVA_TTS_HTTP_KEY'),

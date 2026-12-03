@@ -17,6 +17,11 @@ export interface VoiceLog {
 	level: string;
 	msg: string;
 }
+export interface VoiceOption {
+	id: string;
+	label: string;
+	detail: string;
+}
 export interface VoiceTelemetry {
 	cpu: number;
 	mem: number;
@@ -40,6 +45,8 @@ export const voiceSession = writable<{
 	error: string | null;
 	stt: string;
 	tts: string;
+	voice: string;
+	voices: VoiceOption[];
 	briefing: boolean;
 }>({
 	connected: false,
@@ -54,6 +61,8 @@ export const voiceSession = writable<{
 	error: null,
 	stt: '',
 	tts: '',
+	voice: '',
+	voices: [],
 	briefing: false
 });
 
@@ -114,6 +123,8 @@ function handle(ev: any) {
 				logs: ev.logs ?? [],
 				stt: ev.stt ?? '',
 				tts: ev.tts ?? '',
+				voice: ev.voice ?? s.voice,
+				voices: Array.isArray(ev.voices) ? ev.voices : s.voices,
 				briefing: !!ev.briefing
 			}));
 			setOrbState(ev.state);
@@ -159,6 +170,13 @@ function handle(ev: any) {
 			break;
 		case 'view':
 			voiceSession.update((s) => ({ ...s, view: ev.view }));
+			break;
+		case 'voice':
+			voiceSession.update((s) => ({
+				...s,
+				voice: ev.voice ?? s.voice,
+				tts: ev.tts ?? s.tts
+			}));
 			break;
 		case 'error':
 			voiceSession.update((s) => ({ ...s, error: ev.msg }));

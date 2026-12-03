@@ -130,6 +130,10 @@
 				background: #080d17;
 				margin: 0;
 			}
+			html.auren-starting body > :not(#splash-screen) {
+				pointer-events: none !important;
+				user-select: none !important;
+			}
 
 			#splash-screen {
 				position: fixed;
@@ -140,7 +144,8 @@
 				background: #080d17;
 				opacity: 1;
 				transition: opacity 360ms ease;
-				pointer-events: none;
+				pointer-events: auto;
+				user-select: none;
 			}
 			#splash-screen img {
 				width: 104px;

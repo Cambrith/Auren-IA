@@ -1587,6 +1587,7 @@
 									class="mt-0.5 flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 transition"
 									on:click={async () => {
 										showMinervaModeMenu = false;
+										if ($mobile) showSidebar.set(false);
 										await goto('/voice');
 									}}
 								>

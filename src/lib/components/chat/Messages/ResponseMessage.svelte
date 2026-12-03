@@ -799,7 +799,7 @@
 				{/if}
 			{/if}
 
-			{#if message.contextSummary && !compactionStatus}
+			{#if message.contextSummary && !compacting}
 				<ContextCompactionLabel summary={message.contextSummary} {compactPreview} />
 			{/if}
 
@@ -1048,11 +1048,7 @@
 								/>
 							{/if}
 
-							{#if compactionStatus}
-								<ContextCompactionLabel status={compactionStatus} {compactPreview} />
-							{/if}
-
-							{#if !compactionStatus && !message.done && !message.error && (!hasResponseContent || imageInProgress)}
+							{#if !compacting && !message.done && !message.error && (!hasResponseContent || imageInProgress)}
 								<AurenActivity
 									phase={activity.phase}
 									description={activity.description}
