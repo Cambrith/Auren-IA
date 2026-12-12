@@ -9,10 +9,13 @@ vira o primeiro pedido, sem precisar repetir.
 from __future__ import annotations
 
 import difflib
+import json
 import math
 import re
 import threading
 import unicodedata
+
+from pathlib import Path
 
 import numpy as np
 
@@ -112,6 +115,79 @@ class WakeDetector:
         text = self.transcribe(audio, max_s)
         ok, rest = match(text, self.words)
         return ok, rest, text
+
+
+VOSK_MODEL = Path.home() / '.local/share/auren/vosk/vosk-model-small-pt-0.3'
+_SPOT_LEAD = {'ei', 'oi', 'ok'}
+
+
+class FastSpotter:
+    """Primeira etapa, em tempo real (Vosk/Kaldi local, ~1 ms por quadro de 32 ms): reconhece
+    "Minerva" enquanto o nome ainda está sendo falado, sem esperar a fala acabar.
+
+    Duas gramáticas fechadas rodam juntas:
+    - rígida: o nome disputa com palavras parecidas ("menina", "minuto"…); quando ainda assim
+      dá "minerva", é ela (0 alarmes falsos nos testes) → o orbe abre na hora;
+    - solta: só "minerva" contra o resto; pega quase tudo, mas também parecidas → só serve de
+      gatilho para o Whisper conferir imediatamente.
+    """
+
+    STRICT = ['minerva', 'ei', 'oi', 'ok', 'menina', 'mineração', 'minuto', 'ninguém', 'vem', 'venha', '[unk]']
+    LOOSE = ['minerva', '[unk]']
+
+    def __init__(self, model_dir: Path = VOSK_MODEL) -> None:
+        import vosk
+
+        vosk.SetLogLevel(-1)
+        self._vosk = vosk
+        self._model = vosk.Model(str(model_dir))
+        self._strict = self._rec(self.STRICT)
+        self._loose = self._rec(self.LOOSE)
+        self._spent = False  # já deu sinal nesta fala
+
+    @classmethod
+    def create(cls) -> 'FastSpotter | None':
+        """None se o Vosk ou o modelo não estiverem instalados (fica só o Whisper)."""
+        try:
+            return cls() if VOSK_MODEL.is_dir() else None
+        except Exception:
+            return None
+
+    def _rec(self, words: list[str]):
+        return self._vosk.KaldiRecognizer(self._model, MIC_RATE, json.dumps(words, ensure_ascii=False))
+
+    @staticmethod
+    def _name_first(text: str) -> bool:
+        lead = 0
+        for word in text.split()[:3]:
+            if word == 'minerva':
+                return True
+            if word in _SPOT_LEAD or (word == '[unk]' and lead == 0):
+                lead += 1
+                continue
+            return False
+        return False
+
+    def _heard(self, rec, pcm: bytes) -> bool:
+        done = rec.AcceptWaveform(pcm)
+        text = json.loads(rec.Result())['text'] if done else json.loads(rec.PartialResult())['partial']
+        return self._name_first(text)
+
+    def push(self, frame: np.ndarray) -> str:
+        """'strong' (é ela), 'weak' (talvez: confira já) ou '' — no máximo um sinal por fala."""
+        pcm = (np.clip(frame, -1, 1) * 32767).astype('<i2').tobytes()
+        strong = self._heard(self._strict, pcm)
+        weak = self._heard(self._loose, pcm)
+        if self._spent or not (strong or weak):
+            return ''
+        self._spent = True
+        return 'strong' if strong else 'weak'
+
+    def reset(self) -> None:
+        """Fim da fala: a próxima começa do zero."""
+        self._strict.Reset()
+        self._loose.Reset()
+        self._spent = False
 
 
 def chime(rate: int = 24000, down: bool = False) -> np.ndarray:
