@@ -1,0 +1,104 @@
+"""Palavra de ativação ("Minerva"), 100% local.
+
+Em espera, o microfone passa pelo VAD; cada fala curta é transcrita pelo Whisper local
+(faster-whisper, CPU) e a Minerva só acorda se o nome dela estiver nas primeiras palavras.
+Nada sai do computador antes disso. O resto da frase ("Minerva, abre a calculadora")
+vira o primeiro pedido, sem precisar repetir.
+"""
+
+from __future__ import annotations
+
+import difflib
+import math
+import re
+import threading
+import unicodedata
+
+import numpy as np
+
+from minerva_voice.audio import MIC_RATE
+
+# Variações que o Whisper costuma escrever para "Minerva".
+_KNOWN = {'minerva', 'minerba', 'menerva', 'minerv', 'minerval', 'minelva', 'miniva'}
+_LEADING = {'ei', 'ey', 'hey', 'oi', 'ok', 'okay', 'o', 'a', 'e', 'alo', 'ola'}
+MAX_WAKE_AUDIO_S = 8.0  # falas longas (TV, conversa) só têm o começo analisado
+
+
+def _norm(text: str) -> list[str]:
+    text = unicodedata.normalize('NFKD', text.lower())
+    text = ''.join(c for c in text if not unicodedata.combining(c))
+    return re.findall(r"[a-z]+", text)
+
+
+def _is_name(word: str, words: tuple[str, ...]) -> bool:
+    if word in _KNOWN or any(word == w for w in words):
+        return True
+    if word.startswith('a') and word[1:] in _KNOWN:  # "Aminerva" (artigo grudado)
+        return True
+    return any(difflib.SequenceMatcher(None, word, w).ratio() >= 0.84 for w in words)
+
+
+def match(text: str, words: tuple[str, ...] = ('minerva',)) -> tuple[bool, str]:
+    """(acordou?, resto da frase). O nome precisa vir no começo: "Minerva…", "Ei, Minerva…"."""
+    tokens = _norm(text)
+    for i, tok in enumerate(tokens[:3]):
+        if _is_name(tok, words):
+            if any(t not in _LEADING for t in tokens[:i]):
+                return False, ''
+            # recupera o resto com a pontuação original, a partir da palavra seguinte ao nome
+            raw = re.split(r'\s+', text.strip())
+            rest = ' '.join(raw[i + 1:]).lstrip(' ,.!?;:-') if len(raw) > i + 1 else ''
+            return True, rest.strip()
+    return False, ''
+
+
+class WakeDetector:
+    """Transcreve falas curtas no próprio computador e procura o nome da Minerva."""
+
+    def __init__(self, model: str = 'base', words: tuple[str, ...] = ('minerva',), threads: int = 0) -> None:
+        self.model_name = model
+        self.words = tuple(w.lower() for w in words)
+        self.threads = threads or 8
+        self._model = None
+        self._lock = threading.Lock()
+
+    def warm(self) -> None:
+        with self._lock:
+            if self._model is None:
+                from faster_whisper import WhisperModel
+
+                self._model = WhisperModel(
+                    self.model_name, device='cpu', compute_type='int8_float32', cpu_threads=self.threads
+                )
+
+    def transcribe(self, audio: np.ndarray) -> str:
+        self.warm()
+        audio = audio[: int(MAX_WAKE_AUDIO_S * MIC_RATE)].astype(np.float32)
+        with self._lock:
+            segments, _ = self._model.transcribe(
+                audio,
+                language='pt',
+                beam_size=1,
+                vad_filter=False,
+                without_timestamps=True,
+                condition_on_previous_text=False,
+                hotwords='Minerva',
+            )
+            return ' '.join(s.text for s in segments).strip()
+
+    def check(self, audio: np.ndarray) -> tuple[bool, str, str]:
+        """(acordou?, resto do pedido, transcrição inteira)."""
+        text = self.transcribe(audio)
+        ok, rest = match(text, self.words)
+        return ok, rest, text
+
+
+def chime(rate: int = 24000) -> np.ndarray:
+    """Dois tons suaves e curtos (ré → lá), para o Mestre saber que ela ouviu."""
+    out = []
+    for freq, dur in ((587.33, 0.09), (880.0, 0.14)):
+        t = np.arange(int(rate * dur)) / rate
+        env = np.minimum(1.0, t / 0.012) * np.exp(-t * 9.0)
+        tone = np.sin(2 * math.pi * freq * t) + 0.25 * np.sin(4 * math.pi * freq * t)
+        out.append((tone * env * 0.16).astype(np.float32))
+    return np.concatenate(out)

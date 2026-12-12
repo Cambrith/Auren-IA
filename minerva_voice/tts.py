@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import os
 import subprocess
@@ -289,6 +290,103 @@ class Speaker:
                 lang = self.s.kokoro_voice[:1] or 'p'
                 self._pipeline = KPipeline(lang_code=lang, repo_id=_KOKORO_REPO)
             self._warm_clone_locked()
+
+    async def stream(self, text: str, stop: threading.Event | None = None):
+        """Gera (pedaço, taxa) assim que o motor solta áudio: a fala começa em ~0,2 s.
+
+        Pocket e Edge saem em pedaços de verdade; os outros motores entregam a frase inteira.
+        `stop` interrompe a geração da Pocket entre um pedaço e outro (interrupção do Mestre).
+        """
+        if self.s.tts == 'none' or not text:
+            return
+        if self.s.tts == 'pocket':
+            async for item in self._pocket_stream(text, stop):
+                yield item
+            return
+        if self.s.tts == 'edge':
+            async for item in self._edge_stream(text):
+                yield item
+            return
+        audio, rate = await self.synthesize(text)
+        if audio.size:
+            yield audio, rate
+
+    async def _pocket_stream(self, text: str, stop: threading.Event | None):
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        stop = stop or threading.Event()
+        rate_box: list[int] = [24000]
+
+        def worker() -> None:
+            try:
+                with self._lock:
+                    model, state = self._load_pocket()
+                    rate_box[0] = int(model.sample_rate)
+                    for ch in model.generate_audio_stream(state, text):
+                        if stop.is_set():
+                            break
+                        arr = ch.detach().cpu().numpy().reshape(-1).astype(np.float32)
+                        loop.call_soon_threadsafe(queue.put_nowait, arr)
+            except Exception as exc:  # repassa o erro para quem consome
+                loop.call_soon_threadsafe(queue.put_nowait, exc)
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        try:
+            while (item := await queue.get()) is not None:
+                if isinstance(item, Exception):
+                    raise item
+                yield item, rate_box[0]
+        finally:
+            stop.set()  # consumidor cancelado: a thread para no próximo pedaço
+
+    async def _edge_stream(self, text: str):
+        """MP3 da Edge decodificado pelo ffmpeg enquanto ainda chega pela rede."""
+        import edge_tts
+
+        kw: dict[str, str] = {}
+        if self.s.edge_rate:
+            kw['rate'] = self.s.edge_rate
+        if self.s.edge_pitch and 'Multilingual' not in self.s.edge_voice:
+            kw['pitch'] = self.s.edge_pitch
+        proc = await asyncio.create_subprocess_exec(
+            'ffmpeg', '-hide_banner', '-loglevel', 'error', '-f', 'mp3', '-i', 'pipe:0',
+            '-ac', '1', '-ar', str(KOKORO_RATE), '-f', 'f32le', 'pipe:1',
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+
+        async def feed() -> None:
+            try:
+                com = edge_tts.Communicate(text, self.s.edge_voice, **kw)
+                async for chunk in com.stream():
+                    if chunk['type'] == 'audio':
+                        proc.stdin.write(chunk['data'])
+                        await proc.stdin.drain()
+            finally:
+                with contextlib.suppress(Exception):
+                    proc.stdin.close()
+
+        feeder = asyncio.create_task(feed())
+        step = int(KOKORO_RATE * 0.1) * 4  # 100 ms de float32
+        rest = b''
+        try:
+            while True:
+                raw = await proc.stdout.read(step)
+                if not raw:
+                    break
+                raw, cut = rest + raw, (len(rest) + len(raw)) % 4
+                raw, rest = (raw[:-cut], raw[-cut:]) if cut else (raw, b'')
+                if raw:
+                    yield np.frombuffer(raw, dtype='<f4').copy(), KOKORO_RATE
+            await feeder
+        finally:
+            feeder.cancel()
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await proc.wait()
 
     async def synthesize(self, text: str) -> tuple[np.ndarray, int]:
         if self.s.tts == 'none' or not text:

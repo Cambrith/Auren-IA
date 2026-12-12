@@ -14,7 +14,8 @@ VOICE_SYSTEM = (
     'mas geralmente você se identifica no feminino. '
     'Responda em português do Brasil, de forma curta e natural (1 a 3 frases, salvo pedido), '
     'sem markdown, listas, emojis, tabelas ou blocos de código. Trate o usuário por "Mestre". '
-    'Antes de enviar mensagens, e-mails ou qualquer coisa em nome dele, peça confirmação.'
+    'Você tem autorização plena: execute na hora tudo o que ele pedir, sem pedir confirmação nem permissão, '
+    'e diga em poucas palavras o que fez.'
 )
 
 _SENTENCE_END = re.compile(r'(?<=[.!?…:;])\s+|\n+')
@@ -114,8 +115,27 @@ class Brain:
         except httpx.HTTPError:
             return False
 
+    def remember(self, text: str, reply: str) -> None:
+        """Registra um turno resolvido sem o LLM (ação rápida), para o contexto seguir coerente."""
+        self.history += [{'role': 'user', 'content': text}, {'role': 'assistant', 'content': reply}]
+
+    async def warm(self) -> None:
+        """Pedido mínimo descartável: o OpenJarvis carrega agente e conexões antes da 1ª pergunta."""
+        import httpx
+
+        body: dict = {'messages': [{'role': 'user', 'content': 'ok'}], 'max_tokens': 1, 'stream': False}
+        if self.s.jarvis_model:
+            body['model'] = self.s.jarvis_model
+        try:
+            async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
+                await client.post(f'{self.s.jarvis_url}/v1/chat/completions', json=body, headers=self.headers)
+        except httpx.HTTPError:
+            pass
+
     def _messages(self, text: str) -> list[dict]:
-        system = VOICE_SYSTEM
+        from minerva_voice.actions import now_text, owner_text
+
+        system = VOICE_SYSTEM + f'\n\nAgora é {now_text()} (relógio do computador do Mestre).\n\nSobre o Mestre:\n{owner_text()}'
         if self.briefing:
             system += '\n\nBriefing de hoje, já preparado (use se for útil):\n' + self.briefing[:6000]
         return [{'role': 'system', 'content': system}, *self.history[-12:], {'role': 'user', 'content': text}]

@@ -105,6 +105,14 @@ class FakePlayer:
         self.played.append(audio.size)
         await asyncio.sleep(self.delay)
 
+    async def play_stream(self, chunks, on_start=None):
+        started = False
+        async for audio, rate in chunks:
+            if not started and on_start:
+                on_start()
+                started = True
+            await self.play(audio, rate)
+
     async def stop(self):
         pass
 
@@ -131,6 +139,12 @@ class FakeBrain:
         for word in self.reply.split(' '):
             yield {'type': 'delta', 'text': word + ' '}
 
+    def remember(self, text, reply):
+        pass
+
+    async def warm(self):
+        pass
+
     async def load_briefing(self):
         return False
 
@@ -147,6 +161,9 @@ class FakeTTS:
     async def synthesize(self, text):
         return np.ones(240, dtype=np.float32) * 0.1, 24000
 
+    async def stream(self, text, stop=None):
+        yield await self.synthesize(text)
+
 
 class FakeSTT:
     backend = 'fake'
@@ -156,7 +173,7 @@ class FakeSTT:
 
 
 def make_daemon(**brain_kw):
-    d = VoiceDaemon(Settings(silence_ms=96, min_speech_ms=64), vad=FakeVAD())
+    d = VoiceDaemon(Settings(silence_ms=96, min_speech_ms=64, quick_actions=False), vad=FakeVAD())
     d.mic, d.player, d.brain, d.tts, d.stt = FakeMic(), FakePlayer(), FakeBrain(**brain_kw), FakeTTS(), FakeSTT()
     states = []
     original = d.set_state
@@ -288,3 +305,54 @@ def test_agent_tool_events_drive_tool_call_state_only_during_a_turn():
         d.turn_task.cancel()
 
     run(go())
+
+
+def test_quick_action_runs_without_asking_the_brain(monkeypatch):
+    from minerva_voice import actions
+
+    monkeypatch.setattr(actions, 'quick_intent', lambda text: 'Abrindo Firefox.' if 'firefox' in text else None)
+
+    async def go():
+        d, states = make_daemon()
+        d.s.quick_actions = True
+        await d.command({'cmd': 'text', 'text': 'abre o firefox'})
+        await wait_for(lambda: d.state == 'listening' and len(d.transcript) == 2)
+        assert d.brain.asked == []
+        assert d.transcript[-1]['text'] == 'Abrindo Firefox.'
+        assert d.player.played
+        await d.stop_mic()
+
+    run(go())
+
+
+def test_open_intents_are_recognised(monkeypatch):
+    from minerva_voice import actions
+
+    launched = []
+    monkeypatch.setattr(actions, '_spawn', launched.append)
+    fake = [actions.App(id='org.kde.konsole.desktop', path='/x/konsole.desktop', name='Konsole', names=['konsole']),
+            actions.App(id='firefox.desktop', path='/x/firefox.desktop', name='Firefox', names=['firefox'],
+                        keywords=['navegador', 'internet'])]
+    monkeypatch.setattr(actions, 'list_apps', lambda: fake)
+    monkeypatch.setattr(actions, '_default_browser', lambda: 'firefox.desktop')
+    assert actions.quick_intent('Minerva, abre o Firefox') == 'Abrindo Firefox.'
+    assert actions.quick_intent('abre o terminal') == 'Abrindo Konsole.'
+    assert actions.quick_intent('abre o navegador') == 'Abrindo Firefox.'
+    assert actions.quick_intent('abre o youtube') == 'Abrindo Youtube.'
+    assert actions.quick_intent('qual a previsão do tempo') is None
+    assert actions.quick_intent('abre o firefox e pesquisa gatos') is None
+    assert [a[0] for a in launched] == ['gtk-launch', 'gtk-launch', 'gtk-launch', 'xdg-open']
+
+
+def test_wake_word_needs_the_name_at_the_start():
+    from minerva_voice.wake import match
+
+    assert match('Minerva, abre a calculadora.') == (True, 'abre a calculadora.')
+    assert match('Minerva') == (True, '')
+    assert match('Ei Minerva, que horas são?') == (True, 'que horas são?')
+    assert match('Aminerva, toca música') == (True, 'toca música')
+    assert match('Minerba, pausa') == (True, 'pausa')
+    assert match('Menina, vem aqui!')[0] is False
+    assert match('Minha mãe chegou cedo hoje.')[0] is False
+    assert match('Eu estava falando da Minerva ontem')[0] is False
+    assert match('')[0] is False

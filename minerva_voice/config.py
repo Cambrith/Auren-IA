@@ -123,12 +123,25 @@ class Settings:
     mic_source: str = ''
     # VAD
     vad_threshold: float = 0.5
-    silence_ms: float = 700
+    silence_ms: float = 500
     min_speech_ms: float = 250
     max_utterance_s: float = 30
-    # Ciclo de vida
-    watchdog_s: float = 10
+    # Motor da conversa: local (VAD → STT → OpenJarvis → TTS) | gemini (Gemini Live, fala → fala)
+    engine: str = 'local'
+    gemini_api_key: str = field(default='', repr=False)
+    live_model: str = 'gemini-4-live'
+    live_voice: str = 'Kore'
+    live_barge_in: bool = False
+    # Atalhos locais ("abre o Firefox") executados na hora, sem passar pelo LLM
+    quick_actions: bool = True
+    # Ciclo de vida: sem nenhum cliente por watchdog_s, o pipeline encerra (modelos saem da memória)
+    watchdog_s: float = 600
     startup_grace_s: float = 20
+    # Palavra de ativação: em espera, o microfone fica aberto só localmente até ouvir o nome
+    wake: bool = False
+    wake_words: tuple = ('minerva',)
+    wake_model: str = 'base'
+    conversation_idle_s: float = 25  # sem conversa por esse tempo, volta para a espera
 
 
 def load_settings() -> Settings:
@@ -176,8 +189,18 @@ def load_settings() -> Settings:
         tts_http_key=_env('MINERVA_TTS_HTTP_KEY'),
         mic_source=_env('MINERVA_MIC_SOURCE'),
         vad_threshold=_float('MINERVA_VAD_THRESHOLD', 0.5),
-        silence_ms=_float('MINERVA_VAD_SILENCE_MS', 700),
+        silence_ms=_float('MINERVA_VAD_SILENCE_MS', 500),
         min_speech_ms=_float('MINERVA_VAD_MIN_SPEECH_MS', 250),
         max_utterance_s=_float('MINERVA_MAX_UTTERANCE_S', 30),
-        watchdog_s=_float('MINERVA_VOICE_WATCHDOG_S', 10),
+        watchdog_s=_float('MINERVA_VOICE_WATCHDOG_S', 600),
+        engine=_env('MINERVA_ENGINE', 'local').lower(),
+        gemini_api_key=_env('GEMINI_API_KEY') or _env('GOOGLE_API_KEY') or _auren_key('generativelanguage.googleapis.com'),
+        live_model=_env('MINERVA_LIVE_MODEL', 'gemini-4-live'),
+        live_voice=_env('MINERVA_LIVE_VOICE', 'Kore'),
+        live_barge_in=_env('MINERVA_LIVE_BARGE_IN', '0').lower() in ('1', 'true', 'yes', 'on'),
+        quick_actions=_env('MINERVA_QUICK_ACTIONS', '1').lower() not in ('0', 'false', 'no', 'off'),
+        wake=_env('MINERVA_WAKE', '0').lower() in ('1', 'true', 'yes', 'on'),
+        wake_words=tuple(w.strip().lower() for w in _env('MINERVA_WAKE_WORDS', 'minerva').split(',') if w.strip()),
+        wake_model=_env('MINERVA_WAKE_MODEL', 'base'),
+        conversation_idle_s=_float('MINERVA_CONVERSATION_IDLE_S', 25),
     )

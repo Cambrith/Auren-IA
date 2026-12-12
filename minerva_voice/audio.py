@@ -135,24 +135,52 @@ class Player:
 
     async def play(self, audio: np.ndarray, rate: int) -> None:
         """Toca um trecho inteiro; cancelável (interrupção corta o som na hora)."""
-        await self._ensure(rate)
-        assert self.proc is not None and self.proc.stdin is not None
-        step = max(1, int(rate * self.CHUNK_S))
-        start = time.monotonic()
+
+        async def one():
+            yield audio, rate
+
+        await self.play_stream(one())
+
+    async def play_stream(self, chunks, on_start: Callable[[], None] | None = None) -> None:
+        """Toca pedaços (float32, taxa) à medida que chegam, sem buracos entre eles.
+
+        Mantém uma linha do tempo única: se o gerador atrasar (buffer vazio), ela é
+        empurrada para a frente em vez de acumular atraso. Cancelável a qualquer momento.
+        """
+        start: float | None = None
         sent = 0.0
-        for i in range(0, audio.size, step):
-            chunk = np.ascontiguousarray(audio[i : i + step], dtype=np.float32)
-            self.proc.stdin.write(chunk.tobytes())
-            await self.proc.stdin.drain()
-            sent += chunk.size / rate
-            ahead = sent - (time.monotonic() - start)
-            if ahead > self.AHEAD_S:
-                await asyncio.sleep(ahead - self.AHEAD_S)
-            self.on_level(*analyze(chunk, rate))
-        # Espera o fim do som que ainda está no buffer.
-        rest = sent - (time.monotonic() - start)
-        if rest > 0:
-            await asyncio.sleep(rest)
+        async for audio, rate in chunks:
+            if audio.size == 0:
+                continue
+            if self.proc is None or self.proc.returncode is not None or self.rate != rate:
+                if start is not None:  # troca de taxa no meio: espera o que já foi enviado
+                    rest = sent - (time.monotonic() - start)
+                    if rest > 0:
+                        await asyncio.sleep(rest)
+                await self._ensure(rate)
+                start, sent = None, 0.0
+            assert self.proc is not None and self.proc.stdin is not None
+            step = max(1, int(rate * self.CHUNK_S))
+            for i in range(0, audio.size, step):
+                chunk = np.ascontiguousarray(audio[i : i + step], dtype=np.float32)
+                now = time.monotonic()
+                if start is None:
+                    start = now
+                    if on_start:
+                        on_start()
+                elif sent < now - start:  # faltou áudio: o som parou, recomeça a contagem daqui
+                    start = now - sent
+                self.proc.stdin.write(chunk.tobytes())
+                await self.proc.stdin.drain()
+                sent += chunk.size / rate
+                ahead = sent - (time.monotonic() - start)
+                if ahead > self.AHEAD_S:
+                    await asyncio.sleep(ahead - self.AHEAD_S)
+                self.on_level(*analyze(chunk, rate))
+        if start is not None:
+            rest = sent - (time.monotonic() - start)
+            if rest > 0:
+                await asyncio.sleep(rest)
 
     async def stop(self) -> None:
         proc, self.proc = self.proc, None
