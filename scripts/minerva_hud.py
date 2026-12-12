@@ -543,7 +543,8 @@ class Hud(QWidget):
         self.reply = ''
         self.buf = b''
         self.press_at: QPoint | None = None
-        self.anchor = self._load_anchor()
+        self.offset = self._load_offset()  # distância do canto inferior direito da tela
+        self.screen_ref = QGuiApplication.primaryScreen()
 
         self.bubble = Panel(self)
         self.orb = Orb(self.ORB)
@@ -655,29 +656,75 @@ class Hud(QWidget):
         self.bloom.setEndValue(1.0)
         self.bloom.setEasingCurve(QEasingCurve.Type.OutBack)
 
+        app = QGuiApplication.instance()
+        app.screenAdded.connect(self._watch_screen)
+        app.screenRemoved.connect(lambda _s: self._replace())
+        app.primaryScreenChanged.connect(lambda _s: self._replace())
+        for scr in app.screens():
+            self._watch_screen(scr)
+
         self._relayout()
         self._try_connect()
 
     # -- posição: canto inferior direito (ou onde o Mestre arrastou) ------------------------
-    def _load_anchor(self) -> QPoint:
+    # A posição é guardada como distância do canto da tela (não em pixels absolutos), e a tela
+    # é a que o Mestre está usando: troca de monitor, resolução ou painel não a tira do lugar.
+    def _load_offset(self) -> QPoint:
         try:
             d = json.loads(CONFIG.read_text())
-            return QPoint(int(d['right']), int(d['bottom']))
+            return QPoint(max(0, int(d['dx'])), max(0, int(d['dy'])))
         except (OSError, ValueError, KeyError, TypeError):
-            g = QGuiApplication.primaryScreen().availableGeometry()
-            return QPoint(g.right() - 6, g.bottom() - 6)
+            return QPoint(6, 6)
 
     def _save_anchor(self) -> None:
-        g = self.frameGeometry()
-        self.anchor = QPoint(g.right(), g.bottom())
+        self.dragged = False
+        orb = self.orb.geometry().translated(self.frameGeometry().topLeft())
+        scr = QGuiApplication.screenAt(orb.center()) or self.screen_ref or QGuiApplication.primaryScreen()
+        self.screen_ref = scr
+        g, f = scr.availableGeometry(), self.frameGeometry()
+        self.offset = QPoint(max(0, g.right() - f.right()), max(0, g.bottom() - f.bottom()))
         try:
             CONFIG.parent.mkdir(parents=True, exist_ok=True)
-            CONFIG.write_text(json.dumps({'right': self.anchor.x(), 'bottom': self.anchor.y()}))
+            CONFIG.write_text(json.dumps({'dx': self.offset.x(), 'dy': self.offset.y()}))
         except OSError:
             pass
 
+    def _anchor(self) -> QPoint:
+        screens = QGuiApplication.screens()
+        if self.screen_ref not in screens:
+            self.screen_ref = QGuiApplication.primaryScreen()
+        g = self.screen_ref.availableGeometry()
+        size = self.ORB + 2 * self.M  # o orbe sempre inteiro dentro da tela
+        x = min(max(g.right() - self.offset.x(), g.left() + size - 1), g.right())
+        y = min(max(g.bottom() - self.offset.y(), g.top() + size - 1), g.bottom())
+        return QPoint(x, y)
+
+    def _watch_screen(self, scr) -> None:
+        scr.availableGeometryChanged.connect(lambda _g: self._replace())
+        scr.geometryChanged.connect(lambda _g: self._replace())
+        self._replace()
+
+    def _replace(self) -> None:
+        QTimer.singleShot(300, self._relayout)  # deixa o KWin terminar de reorganizar as telas
+
+    def _follow_user(self) -> None:
+        """Vai para a tela que o Mestre está usando (a ativa no KWin)."""
+        name = ''
+        try:
+            out = subprocess.run(
+                ['qdbus6', 'org.kde.KWin', '/KWin', 'org.kde.KWin.activeOutputName'],
+                capture_output=True, text=True, timeout=0.5,
+            )
+            name = out.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        for scr in QGuiApplication.screens():
+            if scr.name() == name and scr is not self.screen_ref:
+                self.screen_ref = scr
+                break
+
     def moveEvent(self, ev) -> None:
-        if self.isVisible() and not getattr(self, '_placing', False):
+        if self.isVisible() and getattr(self, 'dragged', False) and not getattr(self, '_placing', False):
             self.save_pos.start(500)
         super().moveEvent(ev)
 
@@ -696,7 +743,8 @@ class Hud(QWidget):
         self.orb.move(w - m - orb, h - m - orb)
         self._placing = True
         self.setFixedSize(w, h)
-        self.move(self.anchor.x() - w + 1, self.anchor.y() - h + 1)
+        anchor = self._anchor()
+        self.move(anchor.x() - w + 1, anchor.y() - h + 1)
         self._placing = False
         # só o orbe e o cartão recebem cliques; o resto deixa passar para as janelas de baixo
         region = QRegion(self.orb.geometry().adjusted(6, 6, -6, -6), QRegion.RegionType.Ellipse)
@@ -760,6 +808,7 @@ class Hud(QWidget):
         if self.press_at is not None and (ev.position().toPoint() - self.press_at).manhattanLength() > 5:
             self.press_at = None
             if self.windowHandle() is not None:
+                self.dragged = True  # só arrasto do Mestre muda a posição guardada
                 self.windowHandle().startSystemMove()
         super().mouseMoveEvent(ev)
 
@@ -815,6 +864,7 @@ class Hud(QWidget):
         if self.state == 'listening':
             self.dismiss()
             return
+        self._follow_user()
         self.reply = ''
         self.user.hide()
         self.answer.setText(GREETING)
@@ -909,6 +959,7 @@ class Hud(QWidget):
         elif t == 'wake':
             self.reply = ''
             self.user.hide()
+            self._follow_user()
             self.answer.setText('Pode falar, Mestre.')
             self._hide_input()
             self._unfold()
