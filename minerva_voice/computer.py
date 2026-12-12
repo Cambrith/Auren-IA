@@ -43,6 +43,12 @@ def _json(result: tuple[str, list]) -> dict:
         return {}
 
 
+def _fold(text: str) -> str:
+    """minúsculas e sem acento, para comparar como o OCR compara"""
+    import unicodedata
+    return ''.join(c for c in unicodedata.normalize('NFD', text.lower()) if unicodedata.category(c) != 'Mn')
+
+
 def _outcome(res: str, ok: str) -> str:
     """Resposta curta: o que ela fez, ou o erro do servidor."""
     if res.startswith('Erro'):
@@ -64,7 +70,7 @@ class ComputerUse:
         self._id = 0
         self._snapshot: str | None = None  # árvore da última olhada (os números dos elementos vêm dela)
         self._names: dict[int, str] = {}  # número → nome do elemento, para dizer onde clicou
-        self._scale = 1.0  # pixel da imagem enviada → pixel da tela
+        self._target: dict = {}  # janela em foco na última olhada (o OCR e os cliques por texto leem só ela)
 
     async def _start(self) -> None:
         env = {
@@ -143,10 +149,11 @@ class ComputerUse:
                 return msg, []
             await asyncio.sleep(0.3)
         w = _json(await self.call('focused_window', {}, limit=None)).get('focused_window') or {}
-        shot_txt, images = await self.call('screenshot', {'max_width': 1600}, limit=None)
-        self._scale = float(_json((shot_txt, [])).get('scale') or 1.0)
+        # a grade traz rótulos em pixels reais da tela: x,y lidos dela vão direto para clicar
+        _, images = await self.call('screenshot', {'max_width': 1600, 'grid': True}, limit=None)
         target = {'window_id': w['window_id']} if w.get('window_id') else (
             {'wm_class': w['wm_class']} if w.get('wm_class') else {})
+        self._target = target
         tree = _json(await self.call('get_app_state', {
             **target, 'interactive_only': True, 'tree_detail': 'minimal',
             'max_tree_bytes': 32000, 'include_screenshot': False,
@@ -159,12 +166,57 @@ class ComputerUse:
             if line:
                 lines.append(line)
         head = f'Janela em foco: "{w.get("title", "?")}" ({w.get("app_id", "?")}).'
-        if not lines:
-            head += ' Esta janela não expõe elementos: use a imagem e clicar com x,y.'
-        body = '\n'.join(lines)
-        if len(body) > 9000:
-            body = body[:9000] + '\n… (lista cortada; role a tela ou foque outra parte)'
-        return head + '\nElementos (use o número em clicar e digitar):\n' + body, images[-1:]
+        body = '\n'.join(lines) or '(esta janela não expõe elementos: clique pelo texto ou por x,y da grade)'
+        if len(body) > 8000:
+            body = body[:8000] + '\n… (lista cortada; role a tela ou foque outra parte)'
+        # texto visível lido por OCR, linha a linha, com a posição real: serve para ler a tela com
+        # fidelidade e para escolher o texto exato a passar em clicar(texto=…)
+        ocr = _json(await self.call('find_text', {**target, 'max_results': 150}, limit=None))
+        seen = [f'({ln["center_x"]},{ln["center_y"]}) {ln["text"].strip()[:300]}'
+                for ln in ocr.get('lines') or [] if len(ln.get('text', '').strip()) > 1]
+        text = '\n'.join(seen)[:5000]
+        return (head + '\nElementos (use o número em clicar e digitar):\n' + body
+                + '\nTexto na janela (OCR, centro x,y em pixels da tela):\n' + (text or '(nenhum)')), images[-1:]
+
+    async def zoom(self, x: int, y: int, width: int = 400, height: int = 250) -> tuple[str, list[bytes]]:
+        """Imagem ampliada de um trecho da tela, com grade fina em pixels reais, para mirar com exatidão."""
+        region = {'x': max(0, int(x)), 'y': max(0, int(y)), 'width': max(40, int(width)), 'height': max(30, int(height))}
+        _, images = await self.call('screenshot', {'region': region, 'grid': True}, limit=None)
+        return (f'Trecho {region["width"]}x{region["height"]} a partir de ({region["x"]},{region["y"]}), ampliado. '
+                'Os rótulos da grade são pixels reais da tela: use-os em clicar x,y.'), images[-1:]
+
+    async def _locate(self, text: str, occurrence: int | None) -> tuple[tuple[int, int] | None, str]:
+        """Centro exato do texto na janela em foco. Busca a palavra/frase exata (a busca solta devolve
+        o trecho inteiro em volta, e o centro dele cai na palavra vizinha); sem achar, calcula a posição
+        do texto dentro do trecho encontrado."""
+        target = self._target
+        found = _json(await self.call('find_text', {**target, 'query': text, 'exact': True}, limit=None))
+        hits = [(m['center_x'], m['center_y'], m.get('text', text)) for m in found.get('matches') or []]
+        if not hits:
+            loose = _json(await self.call('find_text', {**target, 'query': text, 'ocr_quality': 'best'}, limit=None))
+            for m in loose.get('matches') or []:
+                span, i = _fold(m.get('text', '')), _fold(text)
+                k = span.find(i)
+                if k < 0 or not span:
+                    hits.append((m['center_x'], m['center_y'], m.get('text', '')))
+                    continue
+                cx = m['x'] + m['width'] * (k + len(i) / 2) / len(span)  # proporcional aos caracteres
+                hits.append((round(cx), m['center_y'], m.get('text', '')))
+        if not hits:
+            return None, f'Não achei o texto "{text}" na janela. Confira a grafia no texto do ver_tela ou use x,y.'
+        if len(hits) > 1 and occurrence is None:
+            # lê da esquerda para a direita, de cima para baixo
+            hits.sort(key=lambda h: (h[1] // 12, h[0]))
+            opts = '; '.join(f'{n}) ({x},{y}) "{t[:40]}"' for n, (x, y, t) in enumerate(hits[:8], 1))
+            return None, f'"{text}" aparece {len(hits)} vezes: {opts}. Repita com ocorrencia=N.'
+        if occurrence is not None:
+            hits.sort(key=lambda h: (h[1] // 12, h[0]))
+            if not 1 <= occurrence <= len(hits):
+                return None, f'Só há {len(hits)} ocorrências de "{text}".'
+            x, y, _ = hits[occurrence - 1]
+        else:
+            x, y, _ = hits[0]
+        return (x, y), ''
 
     def _describe(self, node: dict) -> str:
         role = node.get('role', '')
@@ -186,7 +238,8 @@ class ComputerUse:
         return f'[{idx}] {kind} "{label[:90]}"{extra}' + (f' ({", ".join(states)})' if states else '')
 
     async def click(self, element: int | None = None, text: str = '', x: float | None = None,
-                    y: float | None = None, button: str = 'left', double: bool = False) -> str:
+                    y: float | None = None, button: str = 'left', double: bool = False,
+                    occurrence: int | None = None) -> str:
         args: dict = {'button': button} if button and button != 'left' else {}
         if double:
             args['click_count'] = 2
@@ -201,11 +254,14 @@ class ComputerUse:
                 res, _ = await self.call('perform_action', ref)
             where = self._names.get(int(element), f'elemento {element}')
         elif text:
-            res, _ = await self.call('find_text', {'query': text, 'click': True, **args})
-            where = text
+            point, why = await self._locate(text, occurrence)
+            if not point:
+                return why
+            res, _ = await self.call('click', {**args, 'x': point[0], 'y': point[1]})
+            return _outcome(res, f'Cliquei em "{text}" (no ponto {point[0]},{point[1]}).')
         elif x is not None and y is not None:
-            res, _ = await self.call('click', {**args, 'x': round(x / self._scale), 'y': round(y / self._scale)})
-            where = f'{int(x)},{int(y)} da imagem'
+            res, _ = await self.call('click', {**args, 'x': round(x), 'y': round(y)})
+            where = f'{round(x)},{round(y)}'
         else:
             return 'Diga onde clicar: elemento (número), texto ou x,y.'
         return _outcome(res, f'Cliquei em "{where}".')

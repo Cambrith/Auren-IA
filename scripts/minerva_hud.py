@@ -12,9 +12,11 @@ que some sozinho depois. Arraste o orbe para mudar de lugar: a posição fica gu
 
 from __future__ import annotations
 
+import html
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -28,6 +30,7 @@ from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QR
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QFontMetrics,
     QGuiApplication,
     QLinearGradient,
     QPainter,
@@ -37,6 +40,7 @@ from PySide6.QtGui import (
     QPolygonF,
     QRadialGradient,
     QRegion,
+    QTextLayout,
 )
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -517,6 +521,79 @@ class Panel(QFrame):
 
 CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'minerva' / 'hud.json'
 ACTIVE = ('listening', 'thinking', 'tool_call', 'speaking')
+MAX_STEPS = 4  # passos da tarefa à vista no cartão
+CAPTION = 260  # fala longa: mostra só o final, como uma legenda
+
+_GLUED = re.compile(r'([.!?…])(?=[A-ZÁÉÍÓÚÂÊÔÃÕÀÇ])')  # "prompt.Agora" → "prompt. Agora"
+_SENTENCE = re.compile(r'(?<=[.!?…])\s+')
+
+
+def _norm(s: str) -> str:
+    return ' '.join(re.sub(r'[^\w\s]', ' ', s.lower()).split())
+
+
+def elide_lines(text: str, font: QFont, width: int, lines: int = 2) -> str:
+    """Texto em no máximo `lines` linhas, quebrando por palavras, com reticências no fim."""
+    text = ' '.join(text.split())
+    layout = QTextLayout(text, font)
+    layout.beginLayout()
+    starts: list[int] = []
+    while len(starts) <= lines:
+        line = layout.createLine()
+        if not line.isValid():
+            break
+        line.setLineWidth(width)
+        starts.append(line.textStart())
+    layout.endLayout()
+    if len(starts) <= lines:
+        return text
+    last = starts[lines - 1]
+    return text[:last] + QFontMetrics(font).elidedText(text[last:], Qt.TextElideMode.ElideRight, width - 4)
+
+
+def speech_parts(raw: str, breaks: list[int]) -> list[str]:
+    """A fala dela em trechos (um por ida às ferramentas): sem frases coladas nem repetidas."""
+    cuts = [0] + sorted({b for b in breaks if 0 < b < len(raw)}) + [len(raw)]
+    seen: list[str] = []
+    parts: list[str] = []
+    for i, (a, b) in enumerate(zip(cuts, cuts[1:])):
+        sents = _SENTENCE.split(_GLUED.sub(r'\1 ', ' '.join(raw[a:b].split())))
+        keep = []
+        for j, sent in enumerate(sents):
+            n = _norm(sent)
+            if not n or n in seen:  # o Gemini às vezes repete depois da ferramenta o que já disse
+                continue
+            arriving = i == len(cuts) - 2 and j == len(sents) - 1 and not sent.rstrip()[-1:] in '.!?…'
+            if arriving and any(o.startswith(n) for o in seen):
+                continue  # frase ainda chegando que, até aqui, só repete uma já dita
+            seen.append(n)
+            keep.append(sent)
+        if keep and parts and parts[-1][-1:] not in '.!?…:':
+            parts[-1] += ' ' + ' '.join(keep)  # a transcrição chega atrasada: a frase continua
+        elif keep:
+            parts.append(' '.join(keep))
+    return parts
+
+
+def caption(parts: list[str], limit: int = CAPTION) -> str:
+    """Os trechos mais recentes que cabem; um trecho longo demais mostra só o seu final."""
+    shown: list[str] = []
+    for part in reversed(parts):
+        if shown and sum(map(len, shown)) + len(part) > limit:
+            break
+        shown.insert(0, part)
+    if len(shown[0]) > limit:
+        sents = _SENTENCE.split(shown[0])
+        while len(sents) > 1 and len(' '.join(sents)) > limit:
+            sents.pop(0)  # começa numa frase inteira, sempre que possível
+        text = ' '.join(sents)
+        if len(text) > limit:
+            cut = text[-limit:]
+            text = cut[cut.find(' ') + 1:] if ' ' in cut else cut
+        shown[0] = '…' + text
+    elif len(shown) < len(parts):
+        shown[0] = '…' + shown[0]
+    return '\n'.join(shown)
 
 
 class Hud(QWidget):
@@ -540,7 +617,9 @@ class Hud(QWidget):
         self.wake = False
         self.want_listen = False
         self.started_unit_at = 0.0
-        self.reply = ''
+        self.reply = ''  # fala dela no turno, como chega do serviço
+        self.breaks: list[int] = []  # onde, dentro de self.reply, ela parou para usar uma ferramenta
+        self.steps: list[str] = []  # passos da tarefa atual ("Olhando…", "Clicando em…")
         self.buf = b''
         self.press_at: QPoint | None = None
         self.offset = self._load_offset()  # distância do canto inferior direito da tela
@@ -556,10 +635,17 @@ class Hud(QWidget):
         self.status.setStyleSheet(f"color:{MUTED}; font-family:'{FONT}'; font-size:12px; font-weight:500;")
         self.name = QLabel('Minerva')
         self.name.setStyleSheet(f"color:{TEXT}; font-family:'{FONT}'; font-size:13px; font-weight:600;")
-        self.user = QLabel('')
+        self.user = QLabel('')  # o que o Mestre disse: citação discreta, no máximo duas linhas
         self.user.setWordWrap(True)
-        self.user.setStyleSheet(f"color:{MUTED}; font-family:'{FONT}'; font-size:13px;")
+        self.user.setStyleSheet(
+            f"color:{MUTED}; font-family:'{FONT}'; font-size:13px;"
+            "border:none; border-left:2px solid rgba(56,189,248,0.35); padding:1px 0 1px 10px;"
+        )
         self.user.hide()
+        self.steps_lbl = QLabel('')  # passos da tarefa, o mais recente embaixo
+        self.steps_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.steps_lbl.setStyleSheet(f"color:{MUTED}; font-family:'{FONT}'; font-size:12px;")
+        self.steps_lbl.hide()
         self.answer = QLabel(GREETING)
         self.answer.setWordWrap(True)
         self.answer.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -614,6 +700,7 @@ class Hud(QWidget):
         inner.setSpacing(10)
         inner.addLayout(head)
         inner.addWidget(self.user)
+        inner.addWidget(self.steps_lbl)
         inner.addWidget(self.answer)
         inner.addWidget(self.input)
         inner.addWidget(self.options)
@@ -856,8 +943,7 @@ class Hud(QWidget):
             return
         self._untuck()
         self._follow_user()
-        self.reply = ''
-        self.user.hide()
+        self._new_turn()
         self.answer.setText(GREETING)
         self._hide_input()
         self._unfold()
@@ -919,8 +1005,7 @@ class Hud(QWidget):
             self.dismiss()
             return
         if not self.bubble.isVisible():
-            self.reply = ''
-            self.user.hide()
+            self._new_turn()
             self.answer.setText('Escreva ou fale, Mestre.')
         if self.sock.state() != QLocalSocket.LocalSocketState.ConnectedState:
             self._try_connect()
@@ -972,14 +1057,61 @@ class Hud(QWidget):
                 continue
             self._event(ev)
 
+    def _new_turn(self) -> None:
+        """Pedido novo: some o que foi dito e feito no pedido anterior."""
+        self.reply, self.breaks, self.steps = '', [], []
+        self.user.hide()
+        self.steps_lbl.hide()
+        self.answer.show()
+
+    def _speech(self) -> list[str]:
+        return speech_parts(self.reply, self.breaks)
+
     def _show_answer(self, text: str) -> None:
-        text = text.strip()
-        if len(text) > 240:  # mostra o final da fala, como uma legenda
-            cut = text[-240:]
-            text = '…' + cut[cut.find(' ') + 1:] if ' ' in cut else '…' + cut
-        self.answer.setText(text or '…')
+        """Recado dela (erro, aviso), fora da fala."""
+        self.answer.setText(text.strip() or '…')
+        self.answer.show()
         if self.bubble.isVisible():
             self._relayout()
+
+    def _render(self) -> None:
+        """Redesenha passos e fala: o que ela fez numa lista curta, embaixo só o que ela falou."""
+        if self.steps:
+            font = self.steps_lbl.font()
+            fm = QFontMetrics(font)
+            width = self.BUBBLE_W - 32 - fm.horizontalAdvance('✓') - 14
+            live = self.state == 'tool_call'
+            rows = []
+            shown = self.steps[-MAX_STEPS:]
+            for i, step in enumerate(shown):
+                text = html.escape(fm.elidedText(step, Qt.TextElideMode.ElideRight, width))
+                if live and i == len(shown) - 1:
+                    rows.append(f"<span style='color:{ACCENT}'>•</span>&nbsp;&nbsp;<span style='color:#cbd5e1'>{text}</span>")
+                else:
+                    rows.append(f"<span style='color:#5eead4'>✓</span>&nbsp;&nbsp;{text}")
+            self.steps_lbl.setText("<div style='line-height:150%'>" + '<br>'.join(rows) + '</div>')
+            self.steps_lbl.show()
+        else:
+            self.steps_lbl.hide()
+        parts = self._speech()
+        if parts:
+            self.answer.setText(caption(parts))
+            self.answer.show()
+        elif self.steps:
+            self.answer.hide()  # ainda sem fala: os passos já dizem o que ela está fazendo
+        else:
+            self.answer.setText('…')
+            self.answer.show()
+        if self.bubble.isVisible():
+            self._relayout()
+
+    def _add_step(self, detail: str) -> None:
+        detail = ' '.join(detail.split()).rstrip('….').strip()
+        if len(self.reply) and (not self.breaks or self.breaks[-1] != len(self.reply)):
+            self.breaks.append(len(self.reply))  # a fala de depois da ferramenta é outro trecho
+        if detail and (not self.steps or self.steps[-1] != detail):
+            self.steps.append(detail)
+        self._render()
 
     def _event(self, ev: dict) -> None:
         t = ev.get('t')
@@ -991,14 +1123,11 @@ class Hud(QWidget):
                 self._cmd({'cmd': 'listen'})
         elif t == 'state':
             self._set_state(ev.get('state', ''))
-            if ev.get('state') == 'tool_call' and ev.get('detail'):
-                # o que ela está fazendo, em português ("Clicando em “Enviar”"), no lugar de "Cuidando disso"
-                self.status.setText(ev['detail'])
-                if not self.reply.strip():
-                    self._show_answer(ev['detail'] + '…')
+            if ev.get('state') == 'tool_call':
+                # o que ela está fazendo, em português ("Clicando em “Enviar”"), vira um passo da lista
+                self._add_step(str(ev.get('detail') or ''))
         elif t == 'wake':
-            self.reply = ''
-            self.user.hide()
+            self._new_turn()
             self._untuck()
             self._follow_user()
             self.answer.setText('Pode falar, Mestre.')
@@ -1017,21 +1146,27 @@ class Hud(QWidget):
             if self.bubble.isVisible():
                 self.wave.push(lv)
         elif t == 'transcript' and ev.get('role') == 'user':
-            self.user.setText(ev.get('text', '').strip())
-            self.user.show()
+            text = ' '.join(str(ev.get('text') or '').split())
             if not ev.get('update'):
-                self.reply = ''
-                self._show_answer('…')
-            else:
-                self._relayout()
+                self._new_turn()
+            if text:
+                self.user.ensurePolished()
+                self.user.setToolTip(text)
+                self.user.setText(elide_lines(text, self.user.font(), self.BUBBLE_W - 32 - 12))
+                self.user.show()
+            self._render()
         elif t == 'reply_start':
-            self.reply = ''
+            self.reply, self.breaks, self.steps = '', [], []
+            self._render()
         elif t == 'reply':
             self.reply += ev.get('delta', '')
-            self._show_answer(self.reply)
+            self._render()
         elif t == 'reply_done':
-            self.reply = ev.get('text', self.reply)
-            self._show_answer(self.reply)
+            text = ev.get('text') or ''
+            if text.strip() != self.reply.strip():  # o serviço manda a fala inteira: vale a dele
+                self.reply = text
+                self.breaks = [b for b in self.breaks if b < len(text)]
+            self._render()
         elif t == 'error':
             self._show_answer(ev.get('msg') or 'Desculpe, Mestre, não consegui agora. Pode repetir?')
 
@@ -1051,11 +1186,13 @@ class Hud(QWidget):
             else 'Minerva · diga "Minerva" ou clique' if state in ('standby', 'offline', 'starting')
             else 'Minerva'
         )
+        if self.steps and (prev == 'tool_call') != (state == 'tool_call'):
+            self._render()  # o passo em andamento vira concluído (ou volta a andar)
         if state in ACTIVE:
             self._unfold()
         elif state == 'off' and prev != 'off':
             if self.bubble.isVisible():  # avisa e some sozinha
-                self.user.hide()
+                self._new_turn()
                 self._hide_input()
                 self._show_answer('Desligada. Para me chamar de novo, use Meta+Shift+M.')
                 self.fade.start(4000)
@@ -1100,11 +1237,11 @@ class Hud(QWidget):
         self._unfold()
 
     def _refresh_options(self) -> None:
-        self.opt_copy.setEnabled(bool(self.reply.strip()))
+        self.opt_copy.setEnabled(bool(self._speech()))
 
     def _copy(self) -> None:
-        if self.reply.strip():
-            QGuiApplication.clipboard().setText(self.reply.strip())
+        if parts := self._speech():
+            QGuiApplication.clipboard().setText('\n\n'.join(parts))
             self.opt_copy.setText('Copiado ✓')
             QTimer.singleShot(1500, lambda: self.opt_copy.setText('Copiar'))
 

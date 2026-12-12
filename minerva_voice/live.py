@@ -16,6 +16,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import re
 import time
 from typing import Awaitable, Callable
 
@@ -56,22 +57,28 @@ SCREEN_TOOLS = [
     {
         'name': 'ver_tela',
         'description': (
-            'Olha a tela: foca a janela pedida (opcional), manda a imagem da tela e lista os elementos da '
-            'janela em foco (campos de texto, botões, links, abas…) com números. Use sempre antes de clicar '
-            'ou digitar, e de novo depois para conferir.'
+            'Olha a tela: foca a janela pedida (opcional), manda a imagem da tela com uma grade de '
+            'coordenadas, lista os elementos da janela em foco (campos, botões, links, abas…) com números e '
+            'todo o texto visível lido por OCR, linha a linha, com a posição. Use antes de clicar ou digitar, '
+            'e de novo depois para conferir. Para ler o que está escrito, confie no texto do OCR.'
         ),
         'parameters': _obj({'janela': {'type': 'STRING', 'description': 'Título ou nome do app a focar antes (opcional)'}}),
     },
     {
         'name': 'clicar',
         'description': (
-            'Clica num elemento. Prefira o número da lista do ver_tela (preciso). Sem número, use o texto '
-            'visível; x,y (pixels da imagem) só se não houver outro jeito.'
+            'Clica com precisão de pixel. Ordem de preferência: 1) elemento = número da lista do ver_tela; '
+            '2) texto = a palavra ou frase exata que aparece na tela (o clique vai no centro exato dela, '
+            'mesmo com textos colados); se aparecer em vários lugares, a resposta lista as ocorrências e '
+            'você repete com ocorrencia=N; 3) x,y = pixels reais da tela, lidos dos rótulos da grade do '
+            'ver_tela ou do ampliar (para ícones sem texto).'
         ),
         'parameters': _obj({
             'elemento': {'type': 'INTEGER', 'description': 'Número do elemento na lista do ver_tela'},
-            'texto': {'type': 'STRING', 'description': 'Texto visível em que clicar'},
-            'x': {'type': 'NUMBER'}, 'y': {'type': 'NUMBER'},
+            'texto': {'type': 'STRING', 'description': 'Texto exato visível em que clicar'},
+            'ocorrencia': {'type': 'INTEGER', 'description': 'Qual ocorrência do texto (1 = primeira, lendo da esquerda para a direita, de cima para baixo)'},
+            'x': {'type': 'NUMBER', 'description': 'Pixel real da tela (rótulo da grade)'},
+            'y': {'type': 'NUMBER', 'description': 'Pixel real da tela (rótulo da grade)'},
             'botao': {'type': 'STRING', 'description': 'left (padrão), right ou middle'},
             'duplo': {'type': 'BOOLEAN', 'description': 'Clique duplo'},
         }),
@@ -89,6 +96,17 @@ SCREEN_TOOLS = [
             'enviar': {'type': 'STRING', 'description': 'Tecla para enviar depois de digitar (opcional)'},
             'substituir': {'type': 'BOOLEAN'},
         }, ['texto']),
+    },
+    {
+        'name': 'ampliar',
+        'description': (
+            'Amplia um trecho da tela com grade fina em pixels reais, para ler texto miúdo ou mirar um ícone '
+            'pequeno antes de clicar com x,y. x,y = canto superior esquerdo do trecho (da grade do ver_tela).'
+        ),
+        'parameters': _obj({
+            'x': {'type': 'NUMBER'}, 'y': {'type': 'NUMBER'},
+            'largura': {'type': 'NUMBER', 'description': 'padrão 400'}, 'altura': {'type': 'NUMBER', 'description': 'padrão 250'},
+        }, ['x', 'y']),
     },
     {
         'name': 'apertar_tecla',
@@ -156,7 +174,8 @@ ASK_MINERVA = {
 }
 
 
-_SCREEN = {'ver_tela', 'clicar', 'digitar', 'apertar_tecla', 'rolar', 'janelas'}
+_ANNOUNCED = re.compile(r'\b(cliqu|clican|clicar|digit|escrev|apert|selecion|abrind|vou )', re.I)
+_SCREEN = {'ver_tela', 'clicar', 'digitar', 'apertar_tecla', 'rolar', 'janelas', 'ampliar'}
 
 
 def friendly(name: str, a: dict, computer=None) -> str:
@@ -190,6 +209,8 @@ def friendly(name: str, a: dict, computer=None) -> str:
         return f'Clicando em {q(label)}' if label else 'Clicando'
     if name == 'digitar':
         return f'Escrevendo {q(a.get("texto"))}'
+    if name == 'ampliar':
+        return 'Olhando de perto'
     if name == 'apertar_tecla':
         return f'Apertando {a.get("tecla", "")}'
     if name == 'rolar':
@@ -233,6 +254,8 @@ class GeminiLive:
         self._finalize: asyncio.TimerHandle | None = None
         self._off_task: asyncio.Task | None = None
         self._images: list[str] = []  # capturas da última ferramenta, a anexar na resposta
+        self._looked = self._acted = self._nudged = False  # olhou a tela / agiu nela / já foi cobrada
+        self._used_tool = False  # este pedido já chamou ferramenta: a fala seguinte continua a mesma resposta
         self._reply_entry: dict | None = None  # entrada da resposta atual no histórico (cresce no lugar)
         self._user_entry: dict | None = None
         self._responding = False  # já saiu algo (texto, áudio ou ferramenta) neste turno
@@ -246,8 +269,9 @@ class GeminiLive:
             + '\n\nAplicativos instalados (nome: categoria; tipo; janela). Para open_app use o nome exato. Um "app web do Firefox (PWA)" é um aplicativo separado, com janela própria: abra com open_app, nunca como aba do navegador.\n' + _safe(actions.app_inventory)
             + '\n\nUsar o computador: prefira o caminho direto (open_app, open_url, run_command). Para mexer '
             'na tela: 1) ver_tela (com janela= o app, se não estiver em foco); 2) ache na lista o número do '
-            'campo ou botão certo; 3) digitar/clicar com esse número; 4) ver_tela de novo para conferir. '
-            'Nunca chute onde fica um campo: leia a lista. A tela muda: para dizer o que está nela agora, chame ver_tela de novo em vez de usar uma olhada antiga. Antes de uma tarefa na tela, diga em poucas '
+            'campo ou botão certo; 3) digitar/clicar com esse número (sem número, clicar com o texto exato '
+            'que o OCR leu; ícone sem texto: ampliar e clicar x,y pela grade); 4) ver_tela de novo para conferir. '
+            'Ver a tela não faz nada nela: depois do ver_tela, chame de fato clicar/digitar na mesma vez, sem esperar o Mestre. Só diga que clicou, digitou ou fez algo depois de a ferramenta responder que fez ''("Cliquei…", "Digitei…"); se ela der erro, diga o erro e tente de outro jeito. Nunca chute onde fica um campo: leia a lista. A tela muda: para dizer o que está nela agora, chame ver_tela de novo em vez de usar uma olhada antiga. Antes de uma tarefa na tela, diga em poucas '
             'palavras o que vai fazer; no fim, diga o que fez e o resultado. Widgets, painéis e papel de '
             'parede do Plasma: plasma_script.'
         )
@@ -419,7 +443,7 @@ class GeminiLive:
         if self._responding:
             return
         self._responding = True
-        if not self.user_text.strip() and (self._reply_entry is not None or self.reply_text):
+        if not self.user_text.strip() and (self._reply_entry is not None or self.reply_text or self._used_tool):
             # Nada novo do Mestre: é a mesma resposta continuando (ex.: depois de usar uma ferramenta).
             if self._finalize is not None:
                 self._finalize.cancel()
@@ -432,6 +456,7 @@ class GeminiLive:
         text, self.user_text = self.user_text.strip(), ''
         self._user_entry = None
         if text:
+            self._looked = self._acted = self._nudged = self._used_tool = False  # pedido novo
             self._user_entry = {'role': 'user', 'text': text}
             self.d.transcript.append(self._user_entry)
             self.d.emit({'t': 'transcript', 'role': 'user', 'text': text})
@@ -461,9 +486,18 @@ class GeminiLive:
         else:
             self._reply_entry['text'] = reply
         self.d.emit({'t': 'reply_done', 'text': reply})
+        if self._looked and not self._acted and not self._nudged and _ANNOUNCED.search(reply):
+            # anunciou (ou disse que fez) uma ação na tela, mas a vez acabou sem chamar a ferramenta
+            self._nudged = True
+            self.d.log('info', 'Ação anunciada sem ferramenta: pedindo para executar')
+            asyncio.ensure_future(self._send({'clientContent': {'turns': [{'role': 'user', 'parts': [{'text': (
+                '(Aviso do sistema, não do Mestre: você só olhou a tela, nenhuma ação foi feita nela. '
+                'Chame agora a ferramenta (clicar, digitar…) para concluir o pedido. Não repita o que já disse; '
+                'depois diga em uma frase o resultado.)')}]}], 'turnComplete': True}}))
 
     async def _tools(self, calls: list[dict]) -> None:
         self._begin_reply()
+        self._used_tool = True
         responses = []
         for call in calls:
             name, args = call.get('name') or '', call.get('args') or {}
@@ -474,7 +508,12 @@ class GeminiLive:
                 result = await self._ask_minerva(str(args.get('request') or ''))
             elif name in _SCREEN:
                 result = await self._screen(name, args)
+                if name in ('ver_tela', 'ampliar'):
+                    self._looked = True
+                elif name != 'janelas':
+                    self._acted = True
             elif name == 'usar_computador':
+                self._acted = True
                 result = await self._computer(str(args.get('ferramenta') or ''), args.get('argumentos'))
             elif name == 'desligar_minerva':
                 result = 'Desligando assim que você terminar de falar.'
@@ -500,10 +539,17 @@ class GeminiLive:
             return text
         if name == 'clicar':
             el = a.get('elemento')
+            oc = a.get('ocorrencia')
             return await c.click(
                 int(el) if el is not None else None, str(a.get('texto') or ''), a.get('x'), a.get('y'),
-                str(a.get('botao') or 'left'), bool(a.get('duplo')),
+                str(a.get('botao') or 'left'), bool(a.get('duplo')), int(oc) if oc else None,
             )
+        if name == 'ampliar':
+            text, images = await c.zoom(int(a.get('x') or 0), int(a.get('y') or 0),
+                                        int(a.get('largura') or 400), int(a.get('altura') or 250))
+            if images:
+                self._images = [base64.b64encode(images[-1]).decode()]
+            return text
         if name == 'digitar':
             el = a.get('elemento')
             return await c.type(str(a.get('texto') or ''), int(el) if el is not None else None,
