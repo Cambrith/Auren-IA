@@ -255,14 +255,23 @@ def test_segmenter_exposes_the_speech_in_progress():
     assert len(seg.partial(0.5)) <= int(0.5 * 16000) + FRAME
 
 
-def test_minerva_desligue_switches_off_until_called_again():
+def test_minerva_desligue_ends_and_waits_for_the_name_again():
     async def go():
         d, states = make_daemon()
         d.s.wake = True
+        events = []
+        d.emit = events.append
+
+        async def fake_standby():  # a espera de verdade carrega Whisper e Vosk
+            await d.mic.start()
+            d.set_state('standby')
+
+        d.standby = fake_standby
         await d.mic.start()
         await d.wake('desligue.')
-        assert d.state == 'off' and not d.mic.open
-        await d.command({'cmd': 'listen'})  # o atalho chama de novo
+        assert d.state == 'standby' and d.mic.open  # segue ouvindo o nome
+        assert {'t': 'bye'} in events  # o cartão some na hora
+        await d.command({'cmd': 'listen'})  # chamada de novo: volta na hora
         assert d.state == 'listening' and d.mic.open
 
     run(go())

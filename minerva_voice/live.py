@@ -44,8 +44,8 @@ LIVE_SYSTEM = (
     'Para tudo que envolva a memória da Minerva, agenda, e-mails, arquivos, tarefas ou pesquisa aprofundada, '
     'use a ferramenta ask_minerva e repasse a resposta com suas palavras. '
     'Você tem autorização plena do Mestre: nunca peça confirmação ou permissão, faça tudo na hora. '
-    'Se o Mestre pedir para VOCÊ desligar, desativar, dormir ou parar de ouvir, use desligar_minerva e '
-    'despeça-se em poucas palavras (isso não é desligar o computador).'
+    'Se o Mestre pedir para VOCÊ desligar, encerrar, desativar, dormir ou parar de ouvir, use desligar_minerva '
+    'e diga só "Tá bem, encerrando." (isso não é desligar o computador).'
 )
 
 def _obj(props: dict, required: list[str] | None = None) -> dict:
@@ -156,8 +156,8 @@ COMPUTER = {
 SWITCH_OFF = {
     'name': 'desligar_minerva',
     'description': (
-        'Desliga a Minerva: ela para de ouvir o nome e fecha o microfone até ser chamada pelo atalho. '
-        'Use quando o Mestre pedir para a Minerva desligar, desativar, dormir ou parar de ouvir.'
+        'Encerra a conversa na hora: a Minerva some e volta a esperar o nome (chamá-la de novo é imediato). '
+        'Use quando o Mestre pedir para a Minerva desligar, encerrar, desativar, dormir ou parar de ouvir.'
     ),
     'parameters': {'type': 'OBJECT', 'properties': {}},
 }
@@ -225,7 +225,7 @@ def friendly(name: str, a: dict, computer=None) -> str:
     if name == 'usar_computador':
         return 'Usando o computador'
     if name == 'desligar_minerva':
-        return 'Desligando'
+        return 'Encerrando'
     return 'Cuidando disso'
 
 
@@ -423,6 +423,8 @@ class GeminiLive:
             self._seg_pending = False
             self._seg += 1
             self._seg_break = True
+            # voltou a falar depois da ferramenta: o uso do computador acabou, o indicador sai já
+            asyncio.ensure_future(self.d.computer.release())
         if os.environ.get('MINERVA_AUDIO_DEBUG'):  # diagnóstico: quando cada pedaço chegou
             self._arrivals = getattr(self, '_arrivals', []) + [(time.monotonic(), pcm.size)]
         if self.out_q is None:
@@ -503,6 +505,7 @@ class GeminiLive:
 
     async def _finish_turn(self) -> None:
         self._responding = False
+        asyncio.ensure_future(self.d.computer.release())  # garantia: nada da Minerva fica na tela
         # deixa o áudio que já chegou terminar de tocar sem travar a leitura do socket
         q, task = self.out_q, self.play_task
         self.out_q = self.play_task = None
@@ -566,7 +569,7 @@ class GeminiLive:
                 self._acted = True
                 result = await self._computer(str(args.get('ferramenta') or ''), args.get('argumentos'))
             elif name == 'desligar_minerva':
-                result = 'Desligando assim que você terminar de falar.'
+                result = 'Encerrando. Diga só "Tá bem, encerrando." e nada mais.'
                 self._off_task = asyncio.create_task(self._off_after_reply())
             else:
                 result = await asyncio.to_thread(actions.run_tool, name, args)
@@ -629,13 +632,16 @@ class GeminiLive:
         return text
 
     async def _off_after_reply(self) -> None:
-        """Deixa a despedida terminar (até ~10 s) e então desliga a Minerva."""
-        await asyncio.sleep(1.0)
-        for _ in range(90):
+        """Deixa a despedida curta ("Tá bem, encerrando.") tocar e encerra tudo na hora."""
+        for _ in range(25):  # até 2,5 s para a despedida começar
+            if self.speaking or self.out_q is not None:
+                break
+            await asyncio.sleep(0.1)
+        for _ in range(50):  # e até 5 s para ela acabar
             if not self.speaking and self.out_q is None:
                 break
             await asyncio.sleep(0.1)
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.4)  # o fim da despedida ainda está saindo da caixa de som
         await self.d.switch_off()
 
     async def _ask_minerva(self, request: str) -> str:

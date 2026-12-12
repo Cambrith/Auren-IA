@@ -185,6 +185,7 @@ class VoiceDaemon:
         await self.pause()
 
     async def stop_live(self) -> None:
+        asyncio.ensure_future(self.computer.release())  # conversa encerrada: o indicador sai junto
         task, self.live_task = self.live_task, None
         if task and not task.done() and task is not asyncio.current_task():
             task.cancel()
@@ -468,14 +469,13 @@ class VoiceDaemon:
             await self.listen()
 
     async def switch_off(self) -> None:
-        """"Minerva, desligue": para de ouvir o nome e fecha o microfone, até ser chamada pelo
-        atalho (ou pelo orbe). No próximo login ela volta a esperar pelo nome."""
-        self._listen_gen += 1
+        """"Minerva, desligue": encerra tudo na hora (conversa, sessão com o Google, cartão) e volta
+        a esperar o nome. Dizer "Minerva" de novo a chama na hora, como sempre."""
         await self.stop_live()
-        await self.stop_mic()
-        self.log('info', 'Desligada por voz; chame pelo atalho para ligar de novo.')
-        self.set_state('off')
-        await self.player.play(chime(down=True), 24000)
+        self.log('info', 'Encerrada por voz; diga "Minerva" para chamar de novo.')
+        self.emit({'t': 'bye'})
+        asyncio.ensure_future(self.player.play(chime(down=True), 24000))
+        await (self.standby() if self.s.wake else self.pause())
 
     async def _idle_loop(self) -> None:
         """Sem conversa por um tempo, volta para a espera (e fecha a sessão com o Google)."""

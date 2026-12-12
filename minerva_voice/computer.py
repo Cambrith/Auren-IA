@@ -18,6 +18,8 @@ from pathlib import Path
 _LOCAL = Path.home() / '.local/share/computer-use-linux-cambrith'
 BIN = os.environ.get('COMPUTER_USE_LINUX_BIN') or str(_LOCAL / 'computer-use-linux')
 INDICATOR = os.environ.get('COMPUTER_USE_LINUX_INDICATOR_BIN') or str(_LOCAL / 'computer-use-linux-indicator')
+# o binário real (sem o lançador, que abre um escopo do systemd): só para esconder o indicador rápido
+REAL_BIN = str(_LOCAL / 'computer-use-linux.bin') if os.access(_LOCAL / 'computer-use-linux.bin', os.X_OK) else BIN
 MAX_TEXT = 6000  # resposta de ferramenta que volta ao Gemini (o resto é cortado)
 
 
@@ -75,12 +77,16 @@ def available() -> bool:
 class ComputerUse:
     def __init__(self) -> None:
         self.proc: asyncio.subprocess.Process | None = None
-        self._lock = asyncio.Lock()
+        self._lock = asyncio.Lock()  # só para abrir o servidor uma vez
+        self._wlock = asyncio.Lock()  # uma mensagem por vez no stdin
+        self._pending: dict[int, asyncio.Future] = {}  # pedidos em andamento (o servidor atende em paralelo)
+        self._reader: asyncio.Task | None = None
         self._id = 0
         self._snapshot: str | None = None  # árvore da última olhada (os números dos elementos vêm dela)
         self._names: dict[int, str] = {}  # número → nome do elemento, para dizer onde clicou
         self._last_click: tuple = (None, 0.0)  # (o quê, quando): evita o mesmo clique repetido sem querer
         self._target: dict = {}
+        self._shown = False  # o contorno e o cursor da Minerva podem estar na tela
         self._last_window: dict = {}  # última janela real em uso pelo Mestre (não o cartão da Minerva)  # janela em foco na última olhada (o OCR e os cliques por texto leem só ela)
 
     async def _start(self) -> None:
@@ -100,6 +106,7 @@ class ComputerUse:
             env=env,
             limit=64 << 20,  # capturas de tela vêm inteiras numa linha
         )
+        self._reader = asyncio.create_task(self._read_loop(self.proc))
         await self._rpc('initialize', {
             'protocolVersion': '2025-06-18',
             'capabilities': {},
@@ -109,36 +116,55 @@ class ComputerUse:
 
     async def _send(self, msg: dict) -> None:
         assert self.proc and self.proc.stdin
-        self.proc.stdin.write((json.dumps(msg) + '\n').encode())
-        await self.proc.stdin.drain()
+        async with self._wlock:
+            self.proc.stdin.write((json.dumps(msg) + '\n').encode())
+            await self.proc.stdin.drain()
+
+    async def _read_loop(self, proc: asyncio.subprocess.Process) -> None:
+        """Entrega cada resposta a quem a pediu (as respostas podem chegar fora de ordem)."""
+        try:
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                with contextlib.suppress(ValueError):
+                    msg = json.loads(line)
+                    fut = self._pending.pop(msg.get('id'), None) if isinstance(msg, dict) else None
+                    if fut is not None and not fut.done():
+                        fut.set_result(msg)
+        finally:
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(ConnectionError('o servidor do computer use fechou'))
+            self._pending.clear()
 
     async def _rpc(self, method: str, params: dict, timeout: float = 60) -> dict:
         self._id += 1
         rid = self._id
-        await self._send({'jsonrpc': '2.0', 'id': rid, 'method': method, 'params': params})
-        assert self.proc and self.proc.stdout
-        while True:
-            line = await asyncio.wait_for(self.proc.stdout.readline(), timeout)
-            if not line:
-                raise ConnectionError('o servidor do computer use fechou')
-            msg = json.loads(line)
-            if msg.get('id') == rid:
-                if 'error' in msg:
-                    raise RuntimeError(msg['error'].get('message') or str(msg['error']))
-                return msg.get('result') or {}
+        fut = asyncio.get_running_loop().create_future()
+        self._pending[rid] = fut
+        try:
+            await self._send({'jsonrpc': '2.0', 'id': rid, 'method': method, 'params': params})
+            msg = await asyncio.wait_for(fut, timeout)
+        finally:
+            self._pending.pop(rid, None)
+        if 'error' in msg:
+            raise RuntimeError(msg['error'].get('message') or str(msg['error']))
+        return msg.get('result') or {}
 
     async def call(self, tool: str, args: dict, limit: int | None = MAX_TEXT) -> tuple[str, list[bytes]]:
         """(texto do resultado, imagens JPEG). Erros viram texto, para o Gemini tentar de outro jeito."""
         if tool == 'screenshot' or args.get('screenshot_after'):  # JPEG leve e legível para o Gemini
             args = {'format': 'jpeg', 'quality': 70, 'max_width': 1280, **args}
-        async with self._lock:
-            try:
+        self._shown = True
+        try:
+            async with self._lock:
                 if self.proc is None or self.proc.returncode is not None:
                     await self._start()
-                result = await self._rpc('tools/call', {'name': tool, 'arguments': args}, timeout=120)
-            except Exception as exc:
-                await self.close()
-                return f'Erro em {tool}: {exc}', []
+            result = await self._rpc('tools/call', {'name': tool, 'arguments': args}, timeout=120)
+        except Exception as exc:
+            await self.close()
+            return f'Erro em {tool}: {exc}', []
         texts, images = [], []
         for item in result.get('content') or []:
             if item.get('type') == 'text':
@@ -183,10 +209,16 @@ class ComputerUse:
             return ('Não sei qual janela o Mestre está usando agora (o foco está no cartão da Minerva). '
                     'Não suponha: descreva só o que a imagem mostra, ou olhe uma janela específica com '
                     f'ver_tela(janela=…). Janelas abertas:\n{rows}'), images[-1:]
-        tree = _json(await self.call('get_app_state', {
-            **target, 'interactive_only': True, 'tree_detail': 'minimal',
-            'max_tree_bytes': 32000, 'include_screenshot': False,
-        }, limit=None))
+        # elementos e texto (OCR) ao mesmo tempo: a olhada leva o tempo da mais lenta, não a soma.
+        # 400 nós bastam para a parte visível e cortam a leitura da árvore de ~8 s para ~3 s no Chrome
+        tree_raw, ocr_raw = await asyncio.gather(
+            self.call('get_app_state', {
+                **target, 'interactive_only': True, 'tree_detail': 'minimal',
+                'max_tree_bytes': 32000, 'include_screenshot': False, 'max_nodes': 400,
+            }, limit=None),
+            self.call('find_text', {**target, 'max_results': 150}, limit=None),
+        )
+        tree = _json(tree_raw)
         self._snapshot = tree.get('snapshot_id')
         self._names = {}
         lines = []
@@ -201,7 +233,7 @@ class ComputerUse:
             body = body[:8000] + '\n… (lista cortada; role a tela ou foque outra parte)'
         # texto visível lido por OCR, linha a linha, com a posição real: serve para ler a tela com
         # fidelidade e para escolher o texto exato a passar em clicar(texto=…)
-        ocr = _json(await self.call('find_text', {**target, 'max_results': 150}, limit=None))
+        ocr = _json(ocr_raw)
         seen = [f'({ln["center_x"]},{ln["center_y"]}) {ln["text"].strip()[:300]}'
                 for ln in ocr.get('lines') or [] if len(ln.get('text', '').strip()) > 1]
         text = '\n'.join(seen)[:5000]
@@ -345,8 +377,25 @@ class ComputerUse:
         rows = [f'- "{w.get("title", "")}" ({w.get("app_id", "")})' for w in data.get('windows') or []]
         return 'Janelas abertas:\n' + '\n'.join(rows) if rows else 'Nenhuma janela aberta.'
 
+    async def release(self) -> None:
+        """Terminou de mexer no computador: tira o contorno e o cursor da Minerva da tela na hora,
+        sem esperar os 30 s de folga do indicador. Se ela agir de novo, eles voltam sozinhos."""
+        if not self._shown:
+            return
+        self._shown = False
+        with contextlib.suppress(Exception):
+            proc = await asyncio.create_subprocess_exec(
+                REAL_BIN, 'indicator-sync', 'hide', 'Minerva',
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.wait(), 3)
+
     async def close(self) -> None:
         proc, self.proc = self.proc, None
+        reader, self._reader = self._reader, None
+        if reader is not None:
+            reader.cancel()
         if proc and proc.returncode is None:
             with contextlib.suppress(Exception):
                 proc.kill()

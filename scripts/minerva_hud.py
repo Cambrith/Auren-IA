@@ -1206,6 +1206,9 @@ class Hud(QWidget):
             if 'breaks' in ev:
                 self.reply, self.breaks = text, list(ev['breaks'])
             self._render()
+        elif t == 'bye':  # "desligue": encerra na hora, sem deixar o cartão na tela
+            self.reply, self.steps = '', []
+            self._fold()
         elif t == 'error':
             self._show_answer(ev.get('msg') or 'Desculpe, Mestre, não consegui agora. Pode repetir?')
 
