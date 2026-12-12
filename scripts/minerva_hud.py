@@ -761,6 +761,7 @@ class Hud(QWidget):
 
     # -- cartão ------------------------------------------------------------------------------
     def _unfold(self) -> None:
+        self._untuck()  # chamada: o orbe aparece junto com o cartão
         self.fade.stop()
         if not self.bubble.isVisible():
             self.bubble.show()
@@ -774,7 +775,7 @@ class Hud(QWidget):
         self.options.hide()
         self.kbd_btn.set_icon('keyboard', on=False)
         self.more_btn.set_icon('more', on=False)
-        self._relayout()
+        self._hide_orb()  # fim da conversa: some de novo e fica só ouvindo o nome
 
     def _maybe_fold(self) -> None:
         busy = self.state in ACTIVE
@@ -879,6 +880,10 @@ class Hud(QWidget):
                 timeout=2, check=False,
             )
             subprocess.run(['xdotool', 'windowmap', '--sync', wid], timeout=2, check=False)
+            # escondida e mostrada de novo, a janela perde o "fora da barra de tarefas": pede de volta
+            # ao KWin (com a janela já visível, que é quando ele aceita o pedido)
+            for state in ('SKIP_TASKBAR', 'SKIP_PAGER'):
+                subprocess.run(['xdotool', 'windowstate', '--add', state, wid], timeout=2, check=False)
         except (OSError, subprocess.SubprocessError):
             pass  # sem xdotool/xprop: continua como janela "sempre no topo"
         self._relayout()
@@ -886,7 +891,11 @@ class Hud(QWidget):
     def tuck(self) -> None:
         """Tira o orbe da tela; ela continua esperando pelo nome e pelo atalho."""
         if self.bubble.isVisible():
-            self.dismiss()
+            self.dismiss()  # dismiss → _fold → _hide_orb
+        else:
+            self._hide_orb()
+
+    def _hide_orb(self) -> None:
         self.tucked = True
         self.orb.hide()
         self.orb.timer.stop()
@@ -1128,6 +1137,8 @@ def main() -> int:
         conn.readyRead.connect(got)
 
     server.newConnection.connect(on_conn)
+    if '--background' in sys.argv:
+        hud.tuck()  # no login: invisível, só ouvindo; aparece ao ouvir "Minerva" ou pelo atalho
     hud.show()
     QTimer.singleShot(300, hud.above_fullscreen)
     if '--background' not in sys.argv:

@@ -1,0 +1,19 @@
+# Minerva — orbe (janela pequena no canto), serviço de segundo plano da sessão gráfica.
+# Sobe invisível no login e só aparece ao ouvir "Minerva" (ou pelo atalho Meta+Shift+M).
+# Instalado por scripts/minerva_voice_install.py --sempre (@ROOT@ e @PYTHON@ são preenchidos lá).
+
+[Unit]
+Description=Minerva - orbe (aparece ao ouvir "Minerva")
+PartOf=graphical-session.target
+After=graphical-session.target minerva-voz-pipeline.service
+
+[Service]
+Type=simple
+WorkingDirectory=@ROOT@
+Environment=QT_QPA_PLATFORM=xcb
+ExecStart="@PYTHON@" "@ROOT@/scripts/minerva_hud.py" --background
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

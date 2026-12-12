@@ -13,7 +13,8 @@ O que faz:
   ~/.config/systemd/user/minerva-voz-pipeline.service   (sem [Install]: só sobe sob demanda)
   ~/.local/bin/minerva-trigger                          (link para scripts/minerva_trigger.py)
   ~/.local/share/applications/minerva-voz.desktop       (lançador "Minerva Voz")
-  com --sempre: a unit ganha [Install] e é habilitada, e o orbe entra em ~/.config/autostart/
+  com --sempre: a unit ganha [Install] e é habilitada, e o orbe vira o serviço minerva-orbe
+  (invisível no login; aparece ao ouvir "Minerva" ou pelo atalho)
 O trecho do Hyprland fica em deploy/shortcuts/hyprland.lua (colar à mão).
 """
 
@@ -32,7 +33,8 @@ TRIGGER = HOME / '.local/bin/minerva-trigger'
 DESKTOP = HOME / '.local/share/applications/minerva-voz.desktop'
 DEFAULT_PYTHON = HOME / 'Projetos/Minerva-Assistente/.venv/bin/python'
 SHORTCUT = 'Meta+Shift+M'
-AUTOSTART = HOME / '.config/autostart/minerva-orbe.desktop'
+AUTOSTART = HOME / '.config/autostart/minerva-orbe.desktop'  # versão antiga do orbe no login
+ORB_UNIT = HOME / '.config/systemd/user/minerva-orbe.service'
 
 
 def install(python: Path, kde: bool, app_env: list[str] | None = None, always: bool = False) -> None:
@@ -47,17 +49,21 @@ def install(python: Path, kde: bool, app_env: list[str] | None = None, always: b
     subprocess.run(['systemctl', '--user', 'enable' if always else 'disable', UNIT.name], check=False, capture_output=True)
     print(f'unit: {UNIT}' + (' (sempre ligada)' if always else ''))
 
+    if AUTOSTART.exists():
+        AUTOSTART.unlink()  # o orbe agora é um serviço, não um programa de inicialização
     if always:
         hud_python = ROOT / '.venv/bin/python'
-        AUTOSTART.parent.mkdir(parents=True, exist_ok=True)
-        AUTOSTART.write_text(
-            (ROOT / 'deploy/desktop/minerva-orbe.desktop').read_text()
+        ORB_UNIT.write_text(
+            (ROOT / 'deploy/systemd/minerva-orbe.service').read_text()
             .replace('@PYTHON@', str(hud_python if hud_python.exists() else python))
             .replace('@ROOT@', str(ROOT))
         )
-        print(f'orbe no login: {AUTOSTART}')
-    elif AUTOSTART.exists():
-        AUTOSTART.unlink()
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
+        subprocess.run(['systemctl', '--user', 'enable', ORB_UNIT.name], check=False, capture_output=True)
+        print(f'orbe: {ORB_UNIT} (serviço, invisível até ouvir "Minerva")')
+    elif ORB_UNIT.exists():
+        subprocess.run(['systemctl', '--user', 'disable', '--now', ORB_UNIT.name], check=False, capture_output=True)
+        ORB_UNIT.unlink()
 
     TRIGGER.parent.mkdir(parents=True, exist_ok=True)
     if TRIGGER.is_symlink() or TRIGGER.exists():
@@ -99,7 +105,8 @@ def install(python: Path, kde: bool, app_env: list[str] | None = None, always: b
 def uninstall() -> None:
     subprocess.run(['systemctl', '--user', 'stop', UNIT.name], check=False, capture_output=True)
     subprocess.run(['systemctl', '--user', 'disable', UNIT.name], check=False, capture_output=True)
-    for path in (UNIT, TRIGGER, DESKTOP, AUTOSTART):
+    subprocess.run(['systemctl', '--user', 'disable', '--now', ORB_UNIT.name], check=False, capture_output=True)
+    for path in (UNIT, TRIGGER, DESKTOP, AUTOSTART, ORB_UNIT):
         if path.is_symlink() or path.exists():
             path.unlink()
             print(f'removido: {path}')
