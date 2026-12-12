@@ -461,3 +461,83 @@ def test_no_screen_nudge_while_a_tool_is_still_running():
         live._tool_task.cancel()
 
     run(go())
+
+
+def test_name_the_fast_spotter_missed_still_wakes_by_voice():
+    """O Vosk não deu sinal, mas a fala soa como o Mestre dizendo o nome: o Whisper confere e ela atende."""
+    import asyncio
+    import numpy as np
+    from minerva_voice.audio import FRAME
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    class Spot:
+        def reset(self):
+            pass
+
+        def push(self, frame):
+            return None  # o Vosk não ouviu nada
+
+    class Det:
+        voiceprint = type('VP', (), {'accept': 1.0, 'instant': 0.5, 'score': lambda self, a: 0.8})()
+
+        def check(self, audio, max_s=3.0):
+            return True, '', 'Minerva'
+
+    async def go():
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True))
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.spotter, d.detector, d.vad = Spot(), Det(), FakeVAD()
+        woke = []
+
+        async def fake_wake(request='', audio=None, announced=False):
+            woke.append(announced)
+        d.wake = fake_wake
+        await d.mic.start()
+        for p in [0.9] * 25 + [0.0] * 15:  # ~0,8 s de fala e silêncio
+            d.mic.queue.put_nowait(np.full(FRAME, p, np.float32))
+        d.wake_task = asyncio.current_task()
+        await asyncio.wait_for(d._wake_loop(), 5)
+        await asyncio.sleep(0)
+        return woke
+
+    assert asyncio.run(go()) == [True]
+
+
+def test_missing_mic_is_retried_quickly_and_reported_once():
+    """Sem o aparelho (receptor USB desligado), ela avisa uma vez e tenta de novo a cada 2 s."""
+    import asyncio
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    async def go():
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True))
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.vad = FakeVAD()
+        async def describe():
+            return 'Microfone USB'
+        d.mic.describe = describe
+        d.mic.stalled = False
+        waits = []
+        real_sleep = asyncio.sleep
+
+        async def fast_sleep(s, *a):
+            waits.append(s)
+            await real_sleep(0)
+        restarts = []
+
+        async def fake_standby():
+            restarts.append(1)
+        d.standby = fake_standby
+        asyncio.sleep = fast_sleep
+        try:
+            for _ in range(3):
+                d.wake_task = asyncio.current_task()
+                await d._wake_loop()  # FakeMic fechado: read() devolve None
+        finally:
+            asyncio.sleep = real_sleep
+        return d, waits, restarts
+
+    d, waits, restarts = asyncio.run(go())
+    assert waits == [0.5, 2.0, 2.0] and len(restarts) == 3
+    assert sum('Sem microfone' in l['msg'] for l in d.logs) == 1

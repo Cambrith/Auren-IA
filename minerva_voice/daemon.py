@@ -16,6 +16,7 @@ import contextlib
 import json
 import os
 import signal
+import sys
 import time
 from collections import deque
 
@@ -65,8 +66,10 @@ class VoiceDaemon:
         self.computer = ComputerUse()  # a tela do Mestre (computer-use-linux), aberta na 1ª vez que usar
         self.last_activity = time.monotonic()  # última fala/resposta (para voltar à espera)
         self._mic_fails = 0
+        self._mic_down = False  # já avisou que está sem microfone (avisa uma vez só)
         self._mic_retry = False  # esperando para reabrir o microfone (o vigia não se mete)
         self._waking = False  # ouviu o nome e está abrindo a conversa (o vigia não se mete)
+        self._waking_at = 0.0
         self.server: asyncio.base_events.Server | None = None
         self.stopping = asyncio.Event()
 
@@ -89,6 +92,7 @@ class VoiceDaemon:
         entry = {'ts': time.time(), 'level': level, 'msg': msg}
         self.logs.append(entry)
         self.emit({'t': 'log', **entry})
+        print(f'[{level}] {msg}', file=sys.stderr, flush=True)  # fica no journal: dá para investigar depois
 
     def set_state(self, state: str, detail: str = '') -> None:
         if state == self.state and detail == self.detail:
@@ -272,6 +276,9 @@ class VoiceDaemon:
         Minerva está em espera. Se ela parou (erro, microfone travado), religa sozinha."""
         while True:
             await asyncio.sleep(2)
+            if self._waking and self.state == 'standby' and time.monotonic() - self._waking_at > 60:
+                self.log('error', 'Ouviu o nome mas a conversa não abriu: voltando a escutar.')
+                self._waking = False
             task = self.wake_task
             if (self.s.wake and self.state == 'standby' and not self._mic_retry and not self._waking
                     and (task is None or task.done())):
@@ -319,13 +326,15 @@ class VoiceDaemon:
                     self.wake_task = None
                     await self.mic.stop()
                     self._mic_fails += 1
-                    wait = min(30, 3 * self._mic_fails)
+                    # tentar de novo é barato: a cada 2 s ela volta a ouvir logo que o aparelho voltar
+                    wait = 0.5 if self._mic_fails == 1 else 2.0
                     stalled, self.mic.stalled = self.mic.stalled, False
                     if stalled:
                         self.log('info', 'O microfone parou de mandar áudio (suspensão ou troca de aparelho?): reabrindo.')
-                        wait = 0.5 if self._mic_fails == 1 else wait
-                    elif self._mic_fails == 1:
-                        self.log('error', 'Microfone indisponível; a Minerva tenta de novo sozinha.')
+                    elif not self._mic_down:
+                        self._mic_down = True
+                        self.log('error', f'Sem microfone ({await self.mic.describe()} não abre); '
+                                          'volto a ouvir sozinha assim que ele voltar.')
                         self.emit({'t': 'mic', 'ok': False})
                     gen = self._listen_gen
                     await asyncio.sleep(wait)
@@ -336,9 +345,9 @@ class VoiceDaemon:
                         self._mic_retry = False
                 return
             if self._mic_fails:
-                self.log('info', 'Microfone de volta.')
+                self.log('info', f'Microfone de volta ({await self.mic.describe()}).')
                 self.emit({'t': 'mic', 'ok': True})
-                self._mic_fails = 0
+                self._mic_fails, self._mic_down = 0, False
             utterance = seg.push(frame, self.vad(frame))
             if spotter is not None and early is None:
                 hint = spotter.push(frame)
@@ -410,19 +419,36 @@ class VoiceDaemon:
                         self._announce_wake(heard)
                     else:
                         self.log('debug', f'Sem o nome: "{heard[:60]}"')
+                elif early is None and not was_suspect and vp is not None and dur >= 0.5:
+                    # o Vosk não ouviu nada: o começo soa como o Mestre dizendo o nome? (~40 ms)
+                    score = await asyncio.to_thread(vp.score, utterance[:int(1.5 * MIC_RATE)])
+                    if score < vp.accept:
+                        ok, rest, heard = await asyncio.to_thread(self.detector.check, utterance)
+                        if ok:
+                            early = (rest, dur)
+                            self._announce_wake(f'{heard} (sua voz, sem o Vosk)')
+                        else:
+                            self.log('debug', f'Parecia sua voz ({score:.2f}), mas sem o nome: "{heard[:60]}"')
+                    else:
+                        self.log('debug', f'Fala de {dur:.1f} s sem sinal do nome (voz {score:.2f})')
             if early is None:
                 probed_s = 0.0
                 seg.max_utterance_s = 8
                 continue
             rest, seen_s = early
             self._waking = True  # até a conversa abrir, o vigia não religa a escuta
+            self._waking_at = time.monotonic()
             self.wake_task = None
             # o que veio depois do nome ainda não foi conferido? manda a fala inteira para o STT
             more_audio = rest is None or dur > seen_s + 0.3
             asyncio.ensure_future(
                 self.wake(rest or '', utterance if (rest or more_audio) else None, announced=True)
-            )
+            ).add_done_callback(self._wake_failed)
             return
+
+    def _wake_failed(self, task: asyncio.Task) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            self.log('error', f'Ouviu o nome, mas falhou ao abrir a conversa: {task.exception()!r}')
 
     def _announce_wake(self, heard: str) -> None:
         """Ouviu o nome: o orbe aparece e toca o aviso na hora (o pedido ainda pode estar vindo)."""
