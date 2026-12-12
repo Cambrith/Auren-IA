@@ -1,10 +1,11 @@
-# Minerva Voz — pipeline sob demanda (microfone, VAD, STT, TTS).
-# Sem [Install] de propósito: nunca sobe no boot. O backend da Minerva o inicia
-# quando a rota /voice abre e o para ~2 s depois que ela fecha.
+# Minerva Voz — pipeline de voz (microfone, VAD, STT, TTS).
+# Por padrão sob demanda (sem [Install]): o backend o inicia quando a rota /voice abre.
+# Com `minerva_voice_install.py --sempre` ganha [Install] e sobe no login, esperando
+# ouvir "Minerva" (MINERVA_WAKE=1 em minerva_voice/.env).
 # Instalado por scripts/minerva_voice_install.py (@ROOT@ e @PYTHON@ são preenchidos lá).
 
 [Unit]
-Description=Minerva Voz - pipeline sob demanda (microfone, VAD, STT e TTS)
+Description=Minerva Voz - pipeline de voz (microfone, VAD, STT e TTS)
 After=pipewire-pulse.service minerva-voz.service
 
 [Service]

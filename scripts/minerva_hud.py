@@ -1,0 +1,1041 @@
+#!/usr/bin/env python3
+"""Minerva Voz — orbe no canto inferior direito da tela, sempre presente.
+
+Fala direto com o pipeline de voz pelo socket Unix ($XDG_RUNTIME_DIR/minerva/voice.sock)
+e o inicia pelo systemd se ainda não estiver no ar. Em espera, o orbe só respira; ao ouvir
+"Minerva" (ou com o atalho Meta+Shift+M, ou um clique no orbe) abre um cartão com a conversa,
+que some sozinho depois. Arraste o orbe para mudar de lugar: a posição fica guardada.
+
+  minerva_hud.py              # mostra e já começa a ouvir
+  minerva_hud.py --background # só o orbe, em espera (início da sessão)
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from collections import deque
+
+from pathlib import Path
+
+import numpy as np
+
+from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, Qt, QTimer, Property
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QGuiApplication,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    QRadialGradient,
+    QRegion,
+)
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+UNIT = os.environ.get('MINERVA_VOICE_UNIT', 'minerva-voz-pipeline.service')
+
+
+def runtime_dir() -> Path:
+    base = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+    return Path(base) / 'minerva'
+
+
+VOICE_SOCK = Path(os.environ.get('MINERVA_VOICE_SOCKET') or runtime_dir() / 'voice.sock')
+HUD_SOCK = runtime_dir() / 'hud.sock'
+
+FONT = 'Geist'
+GREETING = 'Como posso ajudar, Mestre?'
+
+# Só o que importa para quem usa: nada de motor, latência ou detalhes técnicos.
+STATE_TEXT = {
+    'starting': 'Um instante',
+    'offline': 'Um instante',
+    'idle': 'Microfone desligado',
+    'standby': 'Em espera',
+    'listening': 'Ouvindo',
+    'thinking': 'Pensando',
+    'tool_call': 'Cuidando disso',
+    'speaking': 'Falando',
+}
+
+# Paleta da Minerva (azul-céu) com variações por estado: três tons que giram dentro do orbe.
+PALETTES = {
+    'listening': ('#38bdf8', '#7dd3fc', '#818cf8'),
+    'thinking': ('#818cf8', '#38bdf8', '#c084fc'),
+    'tool_call': ('#38bdf8', '#a78bfa', '#fbbf24'),
+    'speaking': ('#22d3ee', '#38bdf8', '#5eead4'),
+    'starting': ('#64748b', '#94a3b8', '#38bdf8'),
+    'offline': ('#64748b', '#94a3b8', '#38bdf8'),
+    'idle': ('#475569', '#64748b', '#334155'),
+    'standby': ('#7dd3fc', '#818cf8', '#38bdf8'),
+}
+TEXT = '#f1f5f9'
+MUTED = '#8b95a8'
+ACCENT = '#38bdf8'
+
+
+# Aparência por estado. Cores da Minerva: azul-céu, índigo e branco; âmbar só ao usar ferramentas.
+LOOKS = {
+    #               cor principal  acento       energia vel.  cometa raio
+    'standby': dict(c1='#7dd3fc', c2='#818cf8', energy=0.55, speed=0.35, tail=0.9, radius=0.84),
+    'listening': dict(c1='#38bdf8', c2='#818cf8', energy=1.0, speed=0.8, tail=1.25, radius=1.0),
+    'thinking': dict(c1='#a5b4fc', c2='#c084fc', energy=1.0, speed=2.2, tail=1.6, radius=0.94),
+    'tool_call': dict(c1='#7dd3fc', c2='#fbbf24', energy=1.0, speed=1.8, tail=1.5, radius=0.94),
+    'speaking': dict(c1='#22d3ee', c2='#7dd3fc', energy=1.15, speed=1.0, tail=1.4, radius=1.0),
+    'idle': dict(c1='#64748b', c2='#475569', energy=0.35, speed=0.12, tail=0.7, radius=0.82),
+}
+LOOKS['starting'] = LOOKS['offline'] = LOOKS['standby']
+
+# Órbitas fixas (inclinação, giro do plano, fase, sentido): cinco anéis em ângulos harmônicos.
+ORBITS = [(0.30, 0.0, 0.0, 1), (1.05, 1.2, 2.1, -1), (1.35, 2.5, 4.0, 1), (0.70, 3.9, 1.1, -1), (1.55, 5.1, 5.2, 1)]
+
+
+def _unit_frame(tilt: float, yaw: float) -> tuple[np.ndarray, np.ndarray]:
+    """Dois vetores que geram o plano de uma órbita (círculo máximo da esfera)."""
+    u = np.array([math.cos(yaw), 0.0, math.sin(yaw)])
+    v = np.array([-math.sin(yaw) * math.cos(tilt), math.sin(tilt), math.cos(yaw) * math.cos(tilt)])
+    return u, v / np.linalg.norm(v)
+
+
+class Orb(QWidget):
+    """Orbe da Minerva: cometas de luz em órbita ao redor de um núcleo de poeira luminosa.
+
+    Calmo em espera, desperta ao ouvir, acelera ao pensar e pulsa com a própria voz.
+    """
+
+    DUST = 240
+    SEGS = 22
+
+    def __init__(self, size: int = 84) -> None:
+        super().__init__()
+        self.setFixedSize(size, size)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        rng = np.random.default_rng(11)
+        d = rng.normal(size=(3, self.DUST))
+        d /= np.linalg.norm(d, axis=0)
+        self.dust = (d * np.abs(rng.normal(0, 0.38, self.DUST)).clip(0, 0.95)).astype(np.float32)
+        self.dust_seed = rng.random(self.DUST).astype(np.float32)
+        self.frames = [_unit_frame(t, y) for t, y, _, _ in ORBITS]
+        self.cur = {k: (QColor(v) if k in ('c1', 'c2') else v) for k, v in LOOKS['standby'].items()}
+        self.state = 'standby'
+        self.level = 0.0
+        self.want = 0.0
+        self.phase = 0.0
+        self.spin = 0.0
+        self._bloom = 1.0
+        self.t0 = self.last = time.monotonic()
+        self.tm = 0.0
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start(50)
+
+    def get_bloom(self) -> float:
+        return self._bloom
+
+    def set_bloom(self, v: float) -> None:
+        self._bloom = v
+
+    bloom = Property(float, get_bloom, set_bloom)
+
+    def set_state(self, state: str) -> None:
+        self.state = state if state in LOOKS else 'standby'
+        calm = self.state in ('standby', 'idle', 'starting', 'offline')
+        self.timer.setInterval(50 if calm else 25)  # 20 quadros/s em espera, 40 em conversa
+
+    def set_audio(self, level: float, _bins=None) -> None:
+        self.want = max(self.want, max(0.0, min(1.0, level)))
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        dt = min(0.08, now - self.last)
+        self.last = now
+        self.tm = now - self.t0
+        target = LOOKS[self.state]
+        k = 1 - math.exp(-dt * 3.0)
+        for key, val in target.items():
+            if key in ('c1', 'c2'):
+                a, b = self.cur[key], QColor(val)
+                self.cur[key] = QColor.fromRgbF(
+                    a.redF() + (b.redF() - a.redF()) * k,
+                    a.greenF() + (b.greenF() - a.greenF()) * k,
+                    a.blueF() + (b.blueF() - a.blueF()) * k,
+                )
+            else:
+                self.cur[key] += (val - self.cur[key]) * k
+        want = self.want
+        if self.state == 'thinking' or self.state == 'tool_call':
+            want = 0.25 + 0.1 * math.sin(self.tm * 3.2)
+        elif self.state in ('standby', 'idle', 'starting', 'offline'):
+            want = 0.0
+        rise = 1 - math.exp(-dt * (28 if want > self.level else 6))
+        self.level += (want - self.level) * rise
+        self.want *= 0.82
+        self.phase += dt * self.cur['speed'] * (1 + self.level * 0.8)
+        self.spin += dt * 0.12 * self.cur['speed']
+        self.update()
+
+    def _col(self, base: QColor, a: float, white: float = 0.0) -> QColor:
+        c = QColor.fromRgbF(
+            base.redF() + (1 - base.redF()) * white,
+            base.greenF() + (1 - base.greenF()) * white,
+            base.blueF() + (1 - base.blueF()) * white,
+        )
+        c.setAlphaF(max(0.0, min(1.0, a)))
+        return c
+
+    def _project(self, pts: np.ndarray, cx: float, cy: float, R: float):
+        """Gira a esfera devagar (eixo levemente inclinado) e projeta com um toque de perspectiva."""
+        ca, sa = math.cos(self.spin), math.sin(self.spin)
+        x = pts[0] * ca + pts[2] * sa
+        z = -pts[0] * sa + pts[2] * ca
+        ct, st = math.cos(0.32), math.sin(0.32)
+        y = pts[1] * ct - z * st
+        z2 = pts[1] * st + z * ct
+        persp = 3.4 / (3.4 + z2)
+        return cx + x * R * persp, cy + y * R * persp, z2
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+        w = self.width()
+        cx = cy = w / 2
+        c, lv, tm = self.cur, self.level, self.tm
+        e = c['energy']
+        R = w * 0.33 * c['radius'] * (1 + lv * 0.10) * self._bloom
+        c1, c2 = c['c1'], c['c2']
+        center = QPointF(cx, cy)
+
+        # halo: luz suave que respira (cresce com a voz)
+        halo = QRadialGradient(center, w / 2)
+        halo.setColorAt(0.0, self._col(c1, 0.20 * e + lv * 0.18))
+        halo.setColorAt(0.55, self._col(c2, 0.07 * e + lv * 0.06))
+        halo.setColorAt(1.0, self._col(c2, 0.0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(halo)
+        p.drawEllipse(center, w / 2, w / 2)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+        # órbitas: anel quase invisível + um cometa de luz percorrendo cada uma
+        theta = np.linspace(0, math.tau, 48)
+        tail = c['tail'] * (1 + lv * 0.5)
+        for i, ((u, v), (_, _, ph, sense)) in enumerate(zip(self.frames, ORBITS)):
+            ring = np.outer(u, np.cos(theta)) + np.outer(v, np.sin(theta))
+            xs, ys, zs = self._project(ring, cx, cy, R)
+            path = QPainterPath(QPointF(float(xs[0]), float(ys[0])))
+            for x, y in zip(xs[1:].tolist(), ys[1:].tolist()):
+                path.lineTo(x, y)
+            p.setPen(QPen(self._col(c1, 0.07 * e), 0.6))
+            p.drawPath(path)
+
+            head = ph + sense * self.phase * (1 + i * 0.17)
+            a = head - sense * np.linspace(tail, 0, self.SEGS)
+            arc = np.outer(u, np.cos(a)) + np.outer(v, np.sin(a))
+            xs, ys, zs = self._project(arc, cx, cy, R)
+            xs, ys, zs = xs.tolist(), ys.tolist(), zs.tolist()
+            for j in range(1, self.SEGS):
+                f = j / (self.SEGS - 1)  # 0 cauda … 1 cabeça
+                depth = 0.45 + 0.55 * (1 - (zs[j] + 1) / 2)  # atrás fica mais apagado
+                alpha = (f ** 1.6) * depth * e * (0.75 + 0.6 * lv)
+                pen = QPen(self._col(c1 if i % 2 == 0 else c2, alpha, white=f * 0.55), 0.5 + f * (1.2 + lv * 0.8))
+                pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+                p.setPen(pen)
+                p.drawLine(QPointF(xs[j - 1], ys[j - 1]), QPointF(xs[j], ys[j]))
+            # cabeça do cometa: um ponto de luz
+            hx, hy, hz = xs[-1], ys[-1], zs[-1]
+            spark = QRadialGradient(QPointF(hx, hy), 3.2 + lv * 2)
+            spark.setColorAt(0, self._col(c1, (0.9 - 0.4 * (hz + 1) / 2) * e, white=0.7))
+            spark.setColorAt(1, self._col(c1, 0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(spark)
+            p.drawEllipse(QPointF(hx, hy), 3.2 + lv * 2, 3.2 + lv * 2)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+
+        # poeira do núcleo: pontos finos, mais densos no centro, cintilando devagar
+        xs, ys, zs = self._project(self.dust * (1 + lv * 0.25), cx, cy, R)
+        tw = 0.55 + 0.45 * np.sin(tm * 1.7 + self.dust_seed * 40)
+        front = 0.4 + 0.6 * (1 - (zs + 1) / 2)
+        alphas = (tw * front * (0.35 + 0.5 * e + 0.4 * lv)).clip(0, 1)
+        buckets = np.minimum(3, (alphas * 4).astype(int))
+        for b in range(4):
+            sel = buckets == b
+            if not sel.any():
+                continue
+            p.setPen(QPen(self._col(c1, (b + 0.5) / 4, white=0.45), 1.1))
+            p.drawPoints(QPolygonF([QPointF(x, y) for x, y in zip(xs[sel].tolist(), ys[sel].tolist())]))
+
+        # núcleo: luz branca-azulada que acende com a voz
+        core_r = R * (0.42 + lv * 0.18)
+        core = QRadialGradient(center, core_r)
+        core.setColorAt(0.0, self._col(c1, 0.55 * e + lv * 0.35, white=0.85))
+        core.setColorAt(0.35, self._col(c1, 0.22 * e + lv * 0.2, white=0.3))
+        core.setColorAt(1.0, self._col(c2, 0.0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(core)
+        p.drawEllipse(center, core_r, core_r)
+
+
+class Wave(QWidget):
+    """Barras finas que seguem o volume (sua voz ao ouvir, a dela ao falar)."""
+
+    BARS = 34
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedHeight(26)
+        self.setMinimumWidth(int(self.BARS * 6))
+        self.history: deque[float] = deque([0.0] * self.BARS, maxlen=self.BARS)
+        self.active = False
+        self.color = QColor(ACCENT)
+        self.pending = 0.0
+        timer = QTimer(self)
+        timer.timeout.connect(self._tick)
+        timer.start(45)
+
+    def push(self, level: float) -> None:
+        self.pending = max(self.pending, level)
+
+    def set_state(self, state: str) -> None:
+        self.active = state in ('listening', 'speaking')
+        self.color = QColor(PALETTES.get(state, PALETTES['starting'])[0])
+
+    def _tick(self) -> None:
+        self.history.append(self.pending if self.active else 0.0)
+        self.pending *= 0.4
+        self.update()
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        h = self.height()
+        n = self.BARS
+        gap = 3.0
+        bw = 3.0
+        x0 = 0.0
+        for i, lv in enumerate(self.history):
+            fade = 0.35 + 0.65 * (i / (n - 1))  # mais recente à direita, mais forte
+            bh = max(3.0, min(h, 3 + lv * (h - 3) * 1.4))
+            col = QColor(self.color)
+            col.setAlpha(int(255 * fade * (0.55 if not self.active else 1.0)))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(col)
+            x = x0 + i * (bw + gap)
+            p.drawRoundedRect(QRectF(x, (h - bh) / 2, bw, bh), 1.5, 1.5)
+
+
+class IconButton(QWidget):
+    """Botão redondo com ícone desenhado (sem texto técnico)."""
+
+    def __init__(self, icon: str, tip: str, slot) -> None:
+        super().__init__()
+        self.icon = icon
+        self.slot = slot
+        self.on = False
+        self.hover = False
+        self.setFixedSize(36, 36)
+        self.setToolTip(tip)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_icon(self, icon: str, on: bool | None = None) -> None:
+        self.icon = icon
+        if on is not None:
+            self.on = on
+        self.update()
+
+    def enterEvent(self, _ev) -> None:
+        self.hover = True
+        self.update()
+
+    def leaveEvent(self, _ev) -> None:
+        self.hover = False
+        self.update()
+
+    def resizeEvent(self, ev) -> None:
+        self._shadow = None
+        super().resizeEvent(ev)
+
+    def paintEvent(self, _ev) -> None:
+        if self._shadow is None or self._shadow.size() != self.size():
+            self._shadow = QPixmap(self.size())
+            self._shadow.fill(Qt.GlobalColor.transparent)
+            sp = QPainter(self._shadow)
+            sp.setRenderHint(QPainter.RenderHint.Antialiasing)
+            sp.setPen(Qt.PenStyle.NoPen)
+            r = QRectF(self.panel.geometry()).translated(0, 12)
+            steps = 22
+            for i in range(steps):  # camadas concêntricas = sombra suave
+                grow = steps - i
+                sp.setBrush(QColor(0, 0, 0, int(4 + 7 * (i / steps) ** 2)))
+                sp.drawRoundedRect(r.adjusted(-grow, -grow * 0.6, grow, grow), 26 + grow, 26 + grow)
+            sp.end()
+        QPainter(self).drawPixmap(0, 0, self._shadow)
+
+    def mousePressEvent(self, ev) -> None:
+        ev.accept()  # sem isso o clique "solto" nunca chega a este botão
+
+    def mouseReleaseEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton and self.rect().contains(ev.position().toPoint()):
+            self.slot()
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        if self.on:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(56, 189, 248, 50 if not self.hover else 75))
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 22 if self.hover else 10))
+        p.drawEllipse(r)
+        col = QColor(ACCENT) if self.on else QColor('#cbd5e1' if self.hover else '#94a3b8')
+        pen = QPen(col, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        cx, cy = self.width() / 2, self.height() / 2
+        getattr(self, f'_draw_{self.icon}')(p, cx, cy, col)
+
+    def _draw_mic(self, p, cx, cy, col, slash=False):
+        p.drawRoundedRect(QRectF(cx - 3.5, cy - 8, 7, 11), 3.5, 3.5)
+        path = QPainterPath()
+        path.moveTo(cx - 6.5, cy - 1)
+        path.cubicTo(cx - 6.5, cy + 6, cx + 6.5, cy + 6, cx + 6.5, cy - 1)
+        p.drawPath(path)
+        p.drawLine(QPointF(cx, cy + 4.5), QPointF(cx, cy + 8))
+        if slash:
+            p.drawLine(QPointF(cx - 8, cy - 8), QPointF(cx + 8, cy + 8))
+
+    def _draw_mic_off(self, p, cx, cy, col):
+        self._draw_mic(p, cx, cy, col, slash=True)
+
+    def _draw_keyboard(self, p, cx, cy, col):
+        p.drawRoundedRect(QRectF(cx - 8.5, cy - 5.5, 17, 11), 2.5, 2.5)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        for row, y in enumerate((cy - 2.2, cy + 0.6)):
+            for k in range(4):
+                p.drawEllipse(QPointF(cx - 4.5 + k * 3 + (row * 1.5 if row else 0) - (0.75 if row else 0), y), 0.85, 0.85)
+        p.drawRoundedRect(QRectF(cx - 4, cy + 2.7, 8, 1.5), 0.75, 0.75)
+
+    def _draw_more(self, p, cx, cy, col):
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        for dx in (-5, 0, 5):
+            p.drawEllipse(QPointF(cx + dx, cy), 1.5, 1.5)
+
+    def _draw_close(self, p, cx, cy, col):
+        p.drawLine(QPointF(cx - 4.5, cy - 4.5), QPointF(cx + 4.5, cy + 4.5))
+        p.drawLine(QPointF(cx + 4.5, cy - 4.5), QPointF(cx - 4.5, cy + 4.5))
+
+
+class StatusDot(QWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(8, 8)
+        self.color = QColor(ACCENT)
+        self.phase = 0.0
+        self.pulse = True
+        timer = QTimer(self)
+        timer.timeout.connect(self._tick)
+        timer.start(40)
+
+    def set_state(self, state: str) -> None:
+        self.color = QColor(PALETTES.get(state, PALETTES['starting'])[0])
+        self.pulse = state not in ('idle',)
+
+    def _tick(self) -> None:
+        self.phase += 0.12
+        self.update()
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        col = QColor(self.color)
+        col.setAlpha(int(150 + 105 * (0.5 + 0.5 * math.sin(self.phase))) if self.pulse else 140)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawEllipse(QRectF(1, 1, 6, 6))
+
+
+class Panel(QFrame):
+    """Cartão de vidro escuro com leve brilho no topo."""
+
+    _cache: QPixmap | None = None
+
+    def paintEvent(self, _ev) -> None:
+        dpr = self.devicePixelRatioF()
+        if self._cache is None or self._cache.size() != self.size() * dpr:
+            self._cache = QPixmap(self.size() * dpr)
+            self._cache.setDevicePixelRatio(dpr)
+            self._cache.fill(Qt.GlobalColor.transparent)
+            self._draw(QPainter(self._cache))
+        QPainter(self).drawPixmap(0, 0, self._cache)
+
+    def _draw(self, p: QPainter) -> None:
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(r, 26, 26)
+        bg = QLinearGradient(r.topLeft(), r.bottomLeft())
+        bg.setColorAt(0.0, QColor(22, 28, 44))
+        bg.setColorAt(1.0, QColor(11, 14, 24))
+        p.fillPath(path, bg)
+        sheen = QRadialGradient(QPointF(r.width() * 0.22, 0), r.width() * 0.6)
+        sheen.setColorAt(0.0, QColor(56, 189, 248, 26))
+        sheen.setColorAt(1.0, QColor(56, 189, 248, 0))
+        p.fillPath(path, sheen)
+        border = QLinearGradient(r.topLeft(), r.bottomLeft())
+        border.setColorAt(0.0, QColor(255, 255, 255, 38))
+        border.setColorAt(1.0, QColor(255, 255, 255, 10))
+        p.setPen(QPen(border, 1))
+        p.drawPath(path)
+        p.end()
+
+
+
+
+CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'minerva' / 'hud.json'
+ACTIVE = ('listening', 'thinking', 'tool_call', 'speaking')
+
+
+class Hud(QWidget):
+    """Orbe no canto da tela; o cartão com a conversa aparece só enquanto ela atende."""
+
+    ORB = 88
+    GAP = 8
+    BUBBLE_W = 380
+    M = 18  # margem para sombra e brilho
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle('Minerva')
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+
+        self.state = 'offline'
+        self.engine = 'local'
+        self.engines: list[dict] = []
+        self.wake = False
+        self.want_listen = False
+        self.started_unit_at = 0.0
+        self.reply = ''
+        self.buf = b''
+        self.press_at: QPoint | None = None
+        self.anchor = self._load_anchor()
+
+        self.bubble = Panel(self)
+        self.orb = Orb(self.ORB)
+        self.orb.setParent(self)
+        self._shadow: QPixmap | None = None
+
+        self.dot = StatusDot()
+        self.status = QLabel(STATE_TEXT['offline'])
+        self.status.setStyleSheet(f"color:{MUTED}; font-family:'{FONT}'; font-size:12px; font-weight:500;")
+        self.name = QLabel('Minerva')
+        self.name.setStyleSheet(f"color:{TEXT}; font-family:'{FONT}'; font-size:13px; font-weight:600;")
+        self.user = QLabel('')
+        self.user.setWordWrap(True)
+        self.user.setStyleSheet(f"color:{MUTED}; font-family:'{FONT}'; font-size:13px;")
+        self.user.hide()
+        self.answer = QLabel(GREETING)
+        self.answer.setWordWrap(True)
+        self.answer.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.answer.setStyleSheet(f"color:{TEXT}; font-family:'{FONT}'; font-size:16px; font-weight:400;")
+
+        self.input = QLineEdit()
+        self.input.setPlaceholderText('Escreva para a Minerva…')
+        self.input.returnPressed.connect(self._send_text)
+        self.input.setStyleSheet(
+            f"QLineEdit{{background:rgba(255,255,255,0.05); color:{TEXT}; border:1px solid rgba(255,255,255,0.08);"
+            f"border-radius:12px; padding:9px 12px; font-family:'{FONT}'; font-size:14px;"
+            "selection-background-color:rgba(56,189,248,0.35);}"
+            "QLineEdit:focus{border:1px solid rgba(56,189,248,0.45);}"
+        )
+        self.input.hide()
+
+        self.wave = Wave()
+        self.kbd_btn = IconButton('keyboard', 'Escrever', self._toggle_input)
+        self.mic_btn = IconButton('mic', 'Desligar o microfone', self._toggle_mic)
+        self.more_btn = IconButton('more', 'Mais opções', self._menu)
+        self.close_btn = IconButton('close', 'Fechar (Esc)', self.dismiss)
+
+        self.options = QFrame()
+        self.options.setStyleSheet('QFrame{background:transparent;}')
+        seg = QFrame()
+        seg.setObjectName('seg')
+        seg.setStyleSheet('#seg{background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.07); border-radius:12px;}')
+        seg_l = QHBoxLayout(seg)
+        seg_l.setContentsMargins(3, 3, 3, 3)
+        seg_l.setSpacing(2)
+        self.opt_natural = self._pill('Voz natural', checkable=True, tip='Mais expressiva; usa a internet')
+        self.opt_private = self._pill('Voz privada', checkable=True, tip='Roda só no seu computador')
+        self.opt_natural.clicked.connect(lambda: self._choose_engine('gemini'))
+        self.opt_private.clicked.connect(lambda: self._choose_engine('local'))
+        seg_l.addWidget(self.opt_natural)
+        seg_l.addWidget(self.opt_private)
+        self.opt_copy = self._pill('Copiar')
+        self.opt_copy.clicked.connect(self._copy)
+        self.opt_full = self._pill('Abrir Minerva')
+        self.opt_full.clicked.connect(self._open_full)
+        opt_l = QHBoxLayout(self.options)
+        opt_l.setContentsMargins(0, 0, 0, 0)
+        opt_l.setSpacing(6)
+        opt_l.addWidget(seg)
+        opt_l.addStretch(1)
+        opt_l.addWidget(self.opt_copy)
+        opt_l.addWidget(self.opt_full)
+        self.options.hide()
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        head.addWidget(self.name)
+        head.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addWidget(self.status)
+        head.addStretch(1)
+        head.addWidget(self.close_btn)
+        bottom = QHBoxLayout()
+        bottom.setSpacing(6)
+        bottom.addWidget(self.wave, 1, Qt.AlignmentFlag.AlignVCenter)
+        bottom.addWidget(self.kbd_btn)
+        bottom.addWidget(self.mic_btn)
+        bottom.addWidget(self.more_btn)
+        inner = QVBoxLayout(self.bubble)
+        inner.setContentsMargins(18, 14, 14, 12)
+        inner.setSpacing(10)
+        inner.addLayout(head)
+        inner.addWidget(self.user)
+        inner.addWidget(self.answer)
+        inner.addWidget(self.input)
+        inner.addWidget(self.options)
+        inner.addLayout(bottom)
+        self.bubble.setFixedWidth(self.BUBBLE_W)
+        self.bubble.hide()
+
+        self.sock = QLocalSocket(self)
+        self.sock.readyRead.connect(self._read)
+        self.sock.connected.connect(lambda: self.retry.stop())
+        self.sock.disconnected.connect(self._on_disconnected)
+        self.sock.errorOccurred.connect(lambda _e: None)
+        self.retry = QTimer(self)
+        self.retry.setInterval(1000)
+        self.retry.timeout.connect(self._try_connect)
+
+        self.fade = QTimer(self)  # depois de atender, o cartão some sozinho
+        self.fade.setSingleShot(True)
+        self.fade.timeout.connect(self._maybe_fold)
+        self.save_pos = QTimer(self)
+        self.save_pos.setSingleShot(True)
+        self.save_pos.timeout.connect(self._save_anchor)
+
+        self.bloom = QPropertyAnimation(self.orb, b'bloom', self)
+        self.bloom.setDuration(520)
+        self.bloom.setStartValue(0.6)
+        self.bloom.setEndValue(1.0)
+        self.bloom.setEasingCurve(QEasingCurve.Type.OutBack)
+
+        self._relayout()
+        self._try_connect()
+
+    # -- posição: canto inferior direito (ou onde o Mestre arrastou) ------------------------
+    def _load_anchor(self) -> QPoint:
+        try:
+            d = json.loads(CONFIG.read_text())
+            return QPoint(int(d['right']), int(d['bottom']))
+        except (OSError, ValueError, KeyError, TypeError):
+            g = QGuiApplication.primaryScreen().availableGeometry()
+            return QPoint(g.right() - 6, g.bottom() - 6)
+
+    def _save_anchor(self) -> None:
+        g = self.frameGeometry()
+        self.anchor = QPoint(g.right(), g.bottom())
+        try:
+            CONFIG.parent.mkdir(parents=True, exist_ok=True)
+            CONFIG.write_text(json.dumps({'right': self.anchor.x(), 'bottom': self.anchor.y()}))
+        except OSError:
+            pass
+
+    def moveEvent(self, ev) -> None:
+        if self.isVisible() and not getattr(self, '_placing', False):
+            self.save_pos.start(500)
+        super().moveEvent(ev)
+
+    def _relayout(self) -> None:
+        m, orb = self.M, self.ORB
+        show = self.bubble.isVisible()
+        bh = 0
+        if show:
+            self.bubble.layout().activate()
+            bh = self.bubble.layout().totalHeightForWidth(self.BUBBLE_W) if self.bubble.layout().hasHeightForWidth() else self.bubble.sizeHint().height()
+            bh = max(bh, self.bubble.minimumSizeHint().height())
+        w = (self.BUBBLE_W if show else orb) + 2 * m
+        h = m + (bh + self.GAP if show else 0) + orb + m
+        if show:
+            self.bubble.setGeometry(m, m, self.BUBBLE_W, bh)
+        self.orb.move(w - m - orb, h - m - orb)
+        self._placing = True
+        self.setFixedSize(w, h)
+        self.move(self.anchor.x() - w + 1, self.anchor.y() - h + 1)
+        self._placing = False
+        # só o orbe e o cartão recebem cliques; o resto deixa passar para as janelas de baixo
+        region = QRegion(self.orb.geometry().adjusted(6, 6, -6, -6), QRegion.RegionType.Ellipse)
+        if show:
+            region += QRegion(self.bubble.geometry().adjusted(-4, -4, 4, 8))
+        self.setMask(region)
+        self._shadow = None
+        self.update()
+
+    def paintEvent(self, _ev) -> None:
+        if not self.bubble.isVisible():
+            return
+        if self._shadow is None or self._shadow.size() != self.size():
+            self._shadow = QPixmap(self.size())
+            self._shadow.fill(Qt.GlobalColor.transparent)
+            sp = QPainter(self._shadow)
+            sp.setRenderHint(QPainter.RenderHint.Antialiasing)
+            sp.setPen(Qt.PenStyle.NoPen)
+            r = QRectF(self.bubble.geometry()).translated(0, 4)
+            for i in range(8):
+                grow = 8 - i
+                sp.setBrush(QColor(0, 0, 0, 10 + i * 4))
+                sp.drawRoundedRect(r.adjusted(-grow * 0.5, -grow * 0.3, grow * 0.5, grow * 0.6), 22 + grow, 22 + grow)
+            sp.end()
+        QPainter(self).drawPixmap(0, 0, self._shadow)
+
+    # -- cartão ------------------------------------------------------------------------------
+    def _unfold(self) -> None:
+        self.fade.stop()
+        if not self.bubble.isVisible():
+            self.bubble.show()
+            self.bloom.start()
+        self._relayout()
+
+    def _fold(self) -> None:
+        self.fade.stop()
+        self.bubble.hide()
+        self.input.hide()
+        self.options.hide()
+        self.kbd_btn.set_icon('keyboard', on=False)
+        self.more_btn.set_icon('more', on=False)
+        self._relayout()
+
+    def _maybe_fold(self) -> None:
+        busy = self.state in ACTIVE
+        typing = self.input.isVisible() and (self.input.hasFocus() or self.input.text())
+        if busy or typing or self.options.isVisible() or self.bubble.underMouse():
+            self.fade.start(4000)
+            return
+        self._fold()
+
+    # -- mouse: clique no orbe atende; arrastar move ---------------------------------------
+    def mousePressEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.press_at = ev.position().toPoint()
+            ev.accept()
+            return
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev) -> None:
+        if self.press_at is not None and (ev.position().toPoint() - self.press_at).manhattanLength() > 5:
+            self.press_at = None
+            if self.windowHandle() is not None:
+                self.windowHandle().startSystemMove()
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev) -> None:
+        if self.press_at is not None and self.orb.geometry().contains(self.press_at):
+            self.summon()
+        self.press_at = None
+        super().mouseReleaseEvent(ev)
+
+    def keyPressEvent(self, ev) -> None:
+        if ev.key() == Qt.Key.Key_Escape:
+            if self.options.isVisible():
+                self._menu()
+            elif self.input.isVisible() and self.input.text():
+                self.input.clear()
+            else:
+                self.dismiss()
+        else:
+            super().keyPressEvent(ev)
+
+    def _pill(self, label: str, checkable: bool = False, tip: str = '') -> QPushButton:
+        b = QPushButton(label)
+        b.setCheckable(checkable)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        if tip:
+            b.setToolTip(tip)
+        b.setStyleSheet(
+            f"QPushButton{{background:transparent; color:#aab4c5; border:none; border-radius:9px;"
+            f"padding:6px 10px; font-family:'{FONT}'; font-size:12px;}}"
+            "QPushButton:hover{color:#f1f5f9; background:rgba(255,255,255,0.06);}"
+            "QPushButton:checked{color:#e0f2fe; background:rgba(56,189,248,0.20);}"
+            "QPushButton:disabled{color:#4b5566;}"
+            if checkable
+            else f"QPushButton{{background:rgba(255,255,255,0.05); color:#cbd5e1; border:1px solid rgba(255,255,255,0.07);"
+            f"border-radius:11px; padding:7px 11px; font-family:'{FONT}'; font-size:12px;}}"
+            "QPushButton:hover{background:rgba(255,255,255,0.10); color:#ffffff;}"
+            "QPushButton:disabled{color:#4b5566;}"
+        )
+        return b
+
+    def _choose_engine(self, engine: str) -> None:
+        if engine != self.engine:
+            self._cmd({'cmd': 'engine', 'engine': engine})
+        self._refresh_options()
+
+    # -- ciclo ----------------------------------------------------------------------------------
+    def summon(self) -> None:
+        """Atalho ou clique no orbe."""
+        if self.state in ('thinking', 'tool_call', 'speaking'):
+            self._cmd({'cmd': 'interrupt'})
+            return
+        if self.state == 'listening':
+            self.dismiss()
+            return
+        self.reply = ''
+        self.user.hide()
+        self.answer.setText(GREETING)
+        self._unfold()
+        if self.sock.state() == QLocalSocket.LocalSocketState.ConnectedState:
+            self._cmd({'cmd': 'listen'})
+        else:
+            self.want_listen = True
+            self._try_connect()
+
+    def dismiss(self) -> None:
+        """Fecha o cartão; ela volta a esperar pelo nome (ou só silencia, sem palavra de ativação)."""
+        self._cmd({'cmd': 'standby' if self.wake else 'pause'})
+        self._fold()
+
+    def _try_connect(self) -> None:
+        if self.sock.state() != QLocalSocket.LocalSocketState.UnconnectedState:
+            return
+        if not VOICE_SOCK.exists() and time.monotonic() - self.started_unit_at > 30:
+            self.started_unit_at = time.monotonic()
+            subprocess.Popen(
+                ['systemctl', '--user', 'start', '--no-block', UNIT],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        self.sock.connectToServer(str(VOICE_SOCK))
+        if not self.retry.isActive():
+            self.retry.start()
+
+    def _on_disconnected(self) -> None:
+        self.buf = b''
+        self._set_state('offline')
+        self.retry.start()
+
+    def _cmd(self, payload: dict) -> None:
+        if self.sock.state() == QLocalSocket.LocalSocketState.ConnectedState:
+            self.sock.write((json.dumps(payload) + '\n').encode('utf-8'))
+            self.sock.flush()
+
+    def _read(self) -> None:
+        self.buf += bytes(self.sock.readAll())
+        while b'\n' in self.buf:
+            line, self.buf = self.buf.split(b'\n', 1)
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            self._event(ev)
+
+    def _show_answer(self, text: str) -> None:
+        text = text.strip()
+        if len(text) > 240:  # mostra o final da fala, como uma legenda
+            cut = text[-240:]
+            text = '…' + cut[cut.find(' ') + 1:] if ' ' in cut else '…' + cut
+        self.answer.setText(text or '…')
+        if self.bubble.isVisible():
+            self._relayout()
+
+    def _event(self, ev: dict) -> None:
+        t = ev.get('t')
+        if t == 'snapshot':
+            self.wake = bool(ev.get('wake'))
+            self._set_engine(ev.get('engine', 'local'), ev.get('engines') or self.engines)
+            self._set_state(ev.get('state', 'idle'))
+            if self.want_listen:
+                self.want_listen = False
+                self._cmd({'cmd': 'listen'})
+        elif t == 'state':
+            self._set_state(ev.get('state', ''))
+        elif t == 'wake':
+            self.reply = ''
+            self.user.hide()
+            self.answer.setText('Pode falar, Mestre.')
+            self._unfold()
+        elif t == 'level':
+            lv = float(ev.get('level') or 0)
+            self.orb.set_audio(lv)
+            if self.bubble.isVisible():
+                self.wave.push(lv)
+        elif t == 'transcript' and ev.get('role') == 'user':
+            self.user.setText(ev.get('text', '').strip())
+            self.user.show()
+            if not ev.get('update'):
+                self.reply = ''
+                self._show_answer('…')
+            else:
+                self._relayout()
+        elif t == 'reply_start':
+            self.reply = ''
+        elif t == 'reply':
+            self.reply += ev.get('delta', '')
+            self._show_answer(self.reply)
+        elif t == 'reply_done':
+            self.reply = ev.get('text', self.reply)
+            self._show_answer(self.reply)
+        elif t == 'engine':
+            self._set_engine(ev.get('engine', 'local'), self.engines)
+        elif t == 'error':
+            self._show_answer('Desculpe, Mestre, não consegui agora. Pode repetir?')
+
+    def _set_state(self, state: str) -> None:
+        if not state:
+            return
+        prev, self.state = self.state, state
+        self.status.setText(STATE_TEXT.get(state, ''))
+        self.orb.set_state(state)
+        self.wave.set_state(state)
+        self.dot.set_state(state)
+        muted = state == 'idle'
+        self.mic_btn.set_icon('mic_off' if muted else 'mic', on=not muted)
+        self.mic_btn.setToolTip('Ligar o microfone' if muted else 'Desligar o microfone')
+        self.orb.setToolTip(
+            'Minerva · microfone desligado' if muted
+            else 'Minerva · diga "Minerva" ou clique' if state in ('standby', 'offline', 'starting')
+            else 'Minerva'
+        )
+        if state in ACTIVE:
+            self._unfold()
+        elif prev in ACTIVE and self.bubble.isVisible():
+            self.fade.start(6000)  # deixa a última resposta à vista por alguns segundos
+
+    def _set_engine(self, engine: str, engines: list[dict]) -> None:
+        self.engine = engine
+        self.engines = engines
+        if self.options.isVisible():
+            self._refresh_options()
+
+    # -- ações ----------------------------------------------------------------------------------
+    def _toggle_mic(self) -> None:
+        if self.state == 'idle':
+            self._cmd({'cmd': 'standby' if self.wake else 'listen'})
+        else:
+            self._cmd({'cmd': 'pause'})
+
+    def _toggle_input(self) -> None:
+        show = not self.input.isVisible()
+        self.input.setVisible(show)
+        self.kbd_btn.set_icon('keyboard', on=show)
+        self._unfold()
+        if show:
+            self.activateWindow()
+            self.input.setFocus()
+
+    def _send_text(self) -> None:
+        text = self.input.text().strip()
+        if text:
+            self.input.clear()
+            self._cmd({'cmd': 'text', 'text': text})
+
+    def _menu(self) -> None:
+        show = not self.options.isVisible()
+        self.options.setVisible(show)
+        self.more_btn.set_icon('more', on=show)
+        if show:
+            self._refresh_options()
+        self._unfold()
+
+    def _refresh_options(self) -> None:
+        gem_ok = any(e.get('id') == 'gemini' and e.get('available') for e in self.engines)
+        self.opt_natural.setEnabled(gem_ok)
+        self.opt_natural.setChecked(self.engine == 'gemini')
+        self.opt_private.setChecked(self.engine == 'local')
+        self.opt_copy.setEnabled(bool(self.reply.strip()))
+
+    def _copy(self) -> None:
+        if self.reply.strip():
+            QGuiApplication.clipboard().setText(self.reply.strip())
+            self.opt_copy.setText('Copiado ✓')
+            QTimer.singleShot(1500, lambda: self.opt_copy.setText('Copiar'))
+
+    def _open_full(self) -> None:
+        subprocess.Popen(
+            [sys.executable, str(ROOT / 'scripts/minerva_trigger.py'), 'chat'],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.dismiss()
+
+
+def main() -> int:
+    # XWayland: no Wayland puro o KDE ignora a posição pedida e o recorte de cliques.
+    os.environ.setdefault('QT_QPA_PLATFORM', 'xcb')
+    # Instância já aberta: só entrega o toque do atalho.
+    probe = QLocalSocket()
+    probe.connectToServer(str(HUD_SOCK))
+    if probe.waitForConnected(300):
+        probe.write(b'summon\n' if '--background' not in sys.argv else b'noop\n')
+        probe.flush()
+        probe.waitForBytesWritten(300)
+        return 0
+
+    app = QApplication(sys.argv)
+    app.setApplicationName('Minerva')
+    app.setDesktopFileName('minerva-voz')
+    app.setQuitOnLastWindowClosed(False)
+    app.setFont(QFont(FONT, 10))
+    hud = Hud()
+
+    runtime_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
+    QLocalServer.removeServer(str(HUD_SOCK))
+    server = QLocalServer()
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    server.listen(str(HUD_SOCK))
+
+    def on_conn() -> None:
+        conn = server.nextPendingConnection()
+
+        def got() -> None:
+            if b'summon' in bytes(conn.readAll()):
+                hud.summon()
+            conn.disconnectFromServer()
+
+        conn.readyRead.connect(got)
+
+    server.newConnection.connect(on_conn)
+    hud.show()
+    if '--background' not in sys.argv:
+        hud.summon()
+    return app.exec()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

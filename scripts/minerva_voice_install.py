@@ -3,6 +3,8 @@
 
   python3 scripts/minerva_voice_install.py            # unit + minerva-trigger + lançador
   python3 scripts/minerva_voice_install.py --kde      # + atalho Meta+Shift+M no KDE Plasma
+  python3 scripts/minerva_voice_install.py --kde --sempre
+      # Minerva sempre ligada: sobe no login, espera ouvir "Minerva" e mostra o orbe no canto
   python3 scripts/minerva_voice_install.py --uninstall
   ... --app-env AUREN_PORT=8091 --app-env AUREN_STATE_DIR=~/.local/share/minerva-voz-teste
       (cópia de teste: o gatilho vira um script que abre o app com essas variáveis)
@@ -11,6 +13,7 @@ O que faz:
   ~/.config/systemd/user/minerva-voz-pipeline.service   (sem [Install]: só sobe sob demanda)
   ~/.local/bin/minerva-trigger                          (link para scripts/minerva_trigger.py)
   ~/.local/share/applications/minerva-voz.desktop       (lançador "Minerva Voz")
+  com --sempre: a unit ganha [Install] e é habilitada, e o orbe entra em ~/.config/autostart/
 O trecho do Hyprland fica em deploy/shortcuts/hyprland.lua (colar à mão).
 """
 
@@ -29,14 +32,32 @@ TRIGGER = HOME / '.local/bin/minerva-trigger'
 DESKTOP = HOME / '.local/share/applications/minerva-voz.desktop'
 DEFAULT_PYTHON = HOME / 'Projetos/Minerva-Assistente/.venv/bin/python'
 SHORTCUT = 'Meta+Shift+M'
+AUTOSTART = HOME / '.config/autostart/minerva-orbe.desktop'
 
 
-def install(python: Path, kde: bool, app_env: list[str] | None = None) -> None:
+def install(python: Path, kde: bool, app_env: list[str] | None = None, always: bool = False) -> None:
     UNIT.parent.mkdir(parents=True, exist_ok=True)
     unit = (ROOT / 'deploy/systemd/minerva-voz-pipeline.service').read_text()
-    UNIT.write_text(unit.replace('@ROOT@', str(ROOT)).replace('@PYTHON@', str(python)))
+    unit = unit.replace('@ROOT@', str(ROOT)).replace('@PYTHON@', str(python))
+    if always:
+        unit = unit.replace('Restart=no', 'Restart=on-failure\nRestartSec=5')
+        unit += '\n[Install]\nWantedBy=graphical-session.target\n'
+    UNIT.write_text(unit)
     subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
-    print(f'unit: {UNIT}')
+    subprocess.run(['systemctl', '--user', 'enable' if always else 'disable', UNIT.name], check=False, capture_output=True)
+    print(f'unit: {UNIT}' + (' (sempre ligada)' if always else ''))
+
+    if always:
+        hud_python = ROOT / '.venv/bin/python'
+        AUTOSTART.parent.mkdir(parents=True, exist_ok=True)
+        AUTOSTART.write_text(
+            (ROOT / 'deploy/desktop/minerva-orbe.desktop').read_text()
+            .replace('@PYTHON@', str(hud_python if hud_python.exists() else python))
+            .replace('@ROOT@', str(ROOT))
+        )
+        print(f'orbe no login: {AUTOSTART}')
+    elif AUTOSTART.exists():
+        AUTOSTART.unlink()
 
     TRIGGER.parent.mkdir(parents=True, exist_ok=True)
     if TRIGGER.is_symlink() or TRIGGER.exists():
@@ -77,7 +98,8 @@ def install(python: Path, kde: bool, app_env: list[str] | None = None) -> None:
 
 def uninstall() -> None:
     subprocess.run(['systemctl', '--user', 'stop', UNIT.name], check=False, capture_output=True)
-    for path in (UNIT, TRIGGER, DESKTOP):
+    subprocess.run(['systemctl', '--user', 'disable', UNIT.name], check=False, capture_output=True)
+    for path in (UNIT, TRIGGER, DESKTOP, AUTOSTART):
         if path.is_symlink() or path.exists():
             path.unlink()
             print(f'removido: {path}')
@@ -97,6 +119,8 @@ def main() -> None:
     parser.add_argument('--python', default=os.environ.get('MINERVA_VOICE_PYTHON', str(DEFAULT_PYTHON)))
     parser.add_argument('--app-env', action='append', metavar='CHAVE=VALOR',
                         help='variável para o app aberto pelo gatilho (repetível)')
+    parser.add_argument('--sempre', action='store_true',
+                        help='sempre ligada: sobe no login com a palavra de ativação e o orbe no canto')
     parser.add_argument('--uninstall', action='store_true')
     args = parser.parse_args()
     if args.uninstall:
@@ -106,7 +130,7 @@ def main() -> None:
             if '=' not in kv:
                 parser.error(f'--app-env espera CHAVE=VALOR: {kv}')
         app_env = [k + '=' + os.path.expanduser(v) for k, v in (kv.split('=', 1) for kv in args.app_env or [])]
-        install(Path(args.python), args.kde, app_env)
+        install(Path(args.python), args.kde, app_env, always=args.sempre)
 
 
 if __name__ == '__main__':

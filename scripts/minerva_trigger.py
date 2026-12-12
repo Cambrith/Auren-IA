@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Atalho global da Minerva (ex.: Super+Shift+M).
 
-  minerva-trigger voice        # Modo Voz: abre, foca ou alterna a escuta
+  minerva-trigger voice        # Minerva Voz leve (janela pequena, sem abrir a Minerva inteira)
+  minerva-trigger voice-app    # Modo Voz em tela cheia dentro da Minerva
   minerva-trigger chat|dev     # foca a janela no modo pedido
   minerva-trigger show         # só traz a janela para frente
 
@@ -37,8 +38,37 @@ def launch(mode: str | None) -> None:
     )
 
 
+def summon_hud() -> None:
+    """Entrega o toque ao HUD residente; se não houver, abre um (já começa a ouvir)."""
+    import socket
+
+    hud = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}') / 'minerva/hud.sock'
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.5)
+            sock.connect(str(hud))
+            sock.sendall(b'summon\n')
+        return
+    except OSError:
+        pass
+    python = os.environ.get('MINERVA_APP_PYTHON') or str(ROOT / '.venv/bin/python')
+    subprocess.Popen(
+        [python, str(ROOT / 'scripts/minerva_hud.py')],
+        cwd=str(ROOT),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
 def main(argv: list[str]) -> int:
     what = argv[1] if len(argv) > 1 else 'voice'
+    if what == 'voice':
+        summon_hud()
+        return 0
+    if what == 'voice-app':
+        what = 'voice'
     if what not in (*MODES, 'show'):
         print(__doc__.strip(), file=sys.stderr)
         return 2

@@ -2,8 +2,8 @@
 
 O WebSocket da rota /voice controla o ciclo de vida: o primeiro cliente sobe o
 pipeline (`minerva-voz-pipeline.service`, ou um processo filho se a unit não
-estiver instalada) e, quando o último sai, o pipeline é parado após GRACE_S.
-Assim, fora do Modo Voz não há microfone aberto, VAD, STT nem modelo em memória.
+estiver instalada) e, quando o último sai, o pipeline é parado após GRACE_S (10 min).
+O microfone fecha na hora em que o último cliente sai; só os modelos ficam na memória.
 """
 
 from __future__ import annotations
@@ -18,8 +18,7 @@ import sys
 import time
 from pathlib import Path
 
-import httpx
-from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 
 from open_webui.utils.auth import get_verified_user, get_verified_user_by_token
 
@@ -27,10 +26,11 @@ log = logging.getLogger(__name__)
 router = APIRouter()
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-GRACE_S = 2.0
+# Depois que a tela fecha, o pipeline segue carregado (microfone já fechado) por este tempo:
+# reabrir o Modo Voz fica instantâneo. O próprio pipeline também se encerra após MINERVA_VOICE_WATCHDOG_S.
+GRACE_S = float(os.environ.get('MINERVA_VOICE_KEEP_S', '600'))
 CONNECT_TIMEOUT_S = 25.0
 UNIT = os.environ.get('MINERVA_VOICE_UNIT', 'minerva-voz-pipeline.service')
-JARVIS_URL = os.environ.get('MINERVA_JARVIS_URL', 'http://127.0.0.1:8000').rstrip('/')
 
 
 def _socket_path() -> Path:
@@ -117,8 +117,13 @@ class Supervisor:
     async def _stop_later(self) -> None:
         await asyncio.sleep(GRACE_S)
         async with self.lock:
-            if self.clients == 0:
+            if self.clients == 0 and not await self._always_on():
                 await self.stop()
+
+    async def _always_on(self) -> bool:
+        """Minerva sempre ligada (palavra de ativação): a unit sobe no login e não é parada aqui."""
+        code, out = await _run('systemctl', '--user', 'is-enabled', UNIT)
+        return code == 0 and out.strip() == 'enabled'
 
     async def stop(self) -> None:
         if self.mode == 'systemd' or (self.mode is None and await self._launch_mode() == 'systemd'):
@@ -146,17 +151,6 @@ class Supervisor:
 
 
 supervisor = Supervisor()
-
-
-async def _send_daemon(payload: dict) -> bool:
-    try:
-        _r, w = await asyncio.wait_for(asyncio.open_unix_connection(str(_socket_path())), 1.0)
-    except (OSError, asyncio.TimeoutError):
-        return False
-    w.write((json.dumps(payload) + '\n').encode('utf-8'))
-    await w.drain()
-    w.close()
-    return True
 
 
 @router.websocket('/events')
@@ -212,30 +206,3 @@ async def voice_events(ws: WebSocket):
 @router.get('/status')
 async def voice_status(user=Depends(get_verified_user)):
     return {'running': await supervisor.running(), 'clients': supervisor.clients, 'mode': supervisor.mode}
-
-
-# -- Fila de aprovações (nativa do OpenJarvis) -------------------------------------
-@router.get('/approvals')
-async def list_approvals(user=Depends(get_verified_user)):
-    try:
-        async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
-            resp = await client.get(f'{JARVIS_URL}/v1/approvals/pending')
-        resp.raise_for_status()
-        return resp.json()
-    except httpx.HTTPError:
-        raise HTTPException(status_code=503, detail='OpenJarvis indisponível.')
-
-
-@router.post('/approvals/{action_id}/{decision}')
-async def decide_approval(action_id: str, decision: str, user=Depends(get_verified_user)):
-    """Só um clique humano no HUD chega aqui: o modelo nunca aprova a si mesmo."""
-    if decision not in ('approve', 'deny'):
-        raise HTTPException(status_code=400, detail='Decisão inválida.')
-    try:
-        async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
-            resp = await client.post(f'{JARVIS_URL}/v1/approvals/{action_id}/{decision}')
-        resp.raise_for_status()
-    except httpx.HTTPError:
-        raise HTTPException(status_code=503, detail='OpenJarvis indisponível.')
-    await _send_daemon({'cmd': 'snapshot'})
-    return resp.json()
