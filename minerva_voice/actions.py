@@ -12,6 +12,7 @@ from __future__ import annotations
 import configparser
 import difflib
 import os
+import json
 import re
 import shutil
 import subprocess
@@ -51,6 +52,9 @@ class App:
     name: str
     names: list[str] = field(default_factory=list)  # nomes normalizados (pesam mais)
     keywords: list[str] = field(default_factory=list)  # GenericName e Keywords normalizados
+    kind: str = ''  # que tipo de app é (app web do Firefox, Flatpak, AppImage…), em português
+    wm_class: str = ''  # classe da janela, quando o atalho informa (StartupWMClass)
+    category: str = ''
 
 
 def _desktop_dirs() -> list[Path]:
@@ -101,10 +105,69 @@ def list_apps() -> list[App]:
             apps[f.name] = App(
                 id=f.name, path=str(f), name=name,
                 names=sorted(n for n in names if n), keywords=sorted(k for k in keywords - names if k),
+                kind=_kind(e.get('Exec', '')), wm_class=e.get('StartupWMClass', ''),
+                category=_category(e.get('Categories', '')),
             )
     result = [a for a in apps.values() if a]
     _CACHE.update(at=time.monotonic(), apps=result)
     return result
+
+
+_PWA_CONFIG = Path.home() / '.local/share/firefoxpwa/config.json'
+_CATEGORIES = [
+    ('Game', 'jogo'), ('Development', 'programação'), ('Office', 'escritório'), ('Graphics', 'gráficos'),
+    ('AudioVideo', 'áudio e vídeo'), ('Audio', 'áudio'), ('Video', 'vídeo'), ('Education', 'estudos'),
+    ('Network', 'internet'), ('Settings', 'configurações'), ('System', 'sistema'), ('Utility', 'utilitário'),
+]
+
+
+def _pwa_sites() -> dict[str, str]:
+    """id do app web do Firefox (firefoxpwa) → domínio do site."""
+    try:
+        sites = json.loads(_PWA_CONFIG.read_text())['sites']
+    except (OSError, ValueError, KeyError):
+        return {}
+    out = {}
+    for ulid, site in sites.items():
+        cfg, man = site.get('config') or {}, site.get('manifest') or {}
+        url = cfg.get('document_url') or man.get('start_url') or ''
+        out[ulid] = re.sub(r'^https?://(www\.)?', '', url).split('/')[0]
+    return out
+
+
+def _kind(exe: str) -> str:
+    low = exe.lower()
+    if 'firefoxpwa' in low or 'ffpwa-launch' in low:
+        m = re.search(r'site launch (\w+)', exe)
+        site = _pwa_sites().get(m.group(1), '') if m else ''
+        return 'app web do Firefox (PWA)' + (f' de {site}' if site else '')
+    if re.search(r'--app(-id)?=', low):
+        return 'app web do Chrome/Chromium'
+    if 'flatpak run' in low:
+        return 'Flatpak'
+    if '.appimage' in low:
+        return 'AppImage'
+    if 'steam://' in low:
+        return 'jogo da Steam'
+    if re.search(r'\bwine\b|\.exe\b|bottles', low):
+        return 'programa do Windows (Wine/Bottles)'
+    if re.match(r'(/usr/bin/)?xdg-open https?://', low):
+        return 'atalho para um site (abre no navegador)'
+    return 'programa instalado no sistema'
+
+
+def _category(cats: str) -> str:
+    parts = set(cats.split(';'))
+    return next((pt for key, pt in _CATEGORIES if key in parts), '')
+
+
+def app_inventory() -> str:
+    """Todos os aplicativos instalados, com o tipo de cada um, para a Minerva não ter dúvida do que abrir."""
+    lines = []
+    for a in sorted(list_apps(), key=lambda a: a.name.lower()):
+        extra = '; '.join(x for x in (a.category, a.kind, f'janela {a.wm_class}' if a.wm_class else '') if x)
+        lines.append(f'- {a.name}: {extra}')
+    return '\n'.join(lines)
 
 
 # Apelidos falados → termo de busca (ou id do .desktop).
@@ -184,11 +247,6 @@ def find_app(query: str) -> tuple[App | None, float]:
             if s > score:
                 best, score = app, s
     return best, min(score, 1.0)
-
-
-def app_names() -> str:
-    """Os aplicativos instalados, por nome, para a Minerva já saber o que existe."""
-    return ', '.join(sorted({a.name for a in list_apps() if a.name}, key=str.lower))
 
 
 def plasma_script(script: str) -> str:

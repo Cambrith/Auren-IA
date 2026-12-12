@@ -991,6 +991,11 @@ class Hud(QWidget):
                 self._cmd({'cmd': 'listen'})
         elif t == 'state':
             self._set_state(ev.get('state', ''))
+            if ev.get('state') == 'tool_call' and ev.get('detail'):
+                # o que ela está fazendo, em português ("Clicando em “Enviar”"), no lugar de "Cuidando disso"
+                self.status.setText(ev['detail'])
+                if not self.reply.strip():
+                    self._show_answer(ev['detail'] + '…')
         elif t == 'wake':
             self.reply = ''
             self.user.hide()

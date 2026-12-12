@@ -45,10 +45,73 @@ LIVE_SYSTEM = (
     'despeça-se em poucas palavras (isso não é desligar o computador).'
 )
 
+def _obj(props: dict, required: list[str] | None = None) -> dict:
+    out = {'type': 'OBJECT', 'properties': props}
+    if required:
+        out['required'] = required
+    return out
+
+
+SCREEN_TOOLS = [
+    {
+        'name': 'ver_tela',
+        'description': (
+            'Olha a tela: foca a janela pedida (opcional), manda a imagem da tela e lista os elementos da '
+            'janela em foco (campos de texto, botões, links, abas…) com números. Use sempre antes de clicar '
+            'ou digitar, e de novo depois para conferir.'
+        ),
+        'parameters': _obj({'janela': {'type': 'STRING', 'description': 'Título ou nome do app a focar antes (opcional)'}}),
+    },
+    {
+        'name': 'clicar',
+        'description': (
+            'Clica num elemento. Prefira o número da lista do ver_tela (preciso). Sem número, use o texto '
+            'visível; x,y (pixels da imagem) só se não houver outro jeito.'
+        ),
+        'parameters': _obj({
+            'elemento': {'type': 'INTEGER', 'description': 'Número do elemento na lista do ver_tela'},
+            'texto': {'type': 'STRING', 'description': 'Texto visível em que clicar'},
+            'x': {'type': 'NUMBER'}, 'y': {'type': 'NUMBER'},
+            'botao': {'type': 'STRING', 'description': 'left (padrão), right ou middle'},
+            'duplo': {'type': 'BOOLEAN', 'description': 'Clique duplo'},
+        }),
+    },
+    {
+        'name': 'digitar',
+        'description': (
+            'Digita um texto. Passe o número do campo (do ver_tela) para clicar nele antes: assim o texto '
+            'cai no lugar certo. enviar = tecla para enviar depois (Return; no Google AI Studio e em vários '
+            'chats de IA, ctrl+Return). substituir apaga o que já havia no campo.'
+        ),
+        'parameters': _obj({
+            'texto': {'type': 'STRING'},
+            'elemento': {'type': 'INTEGER', 'description': 'Número do campo de texto no ver_tela'},
+            'enviar': {'type': 'STRING', 'description': 'Tecla para enviar depois de digitar (opcional)'},
+            'substituir': {'type': 'BOOLEAN'},
+        }, ['texto']),
+    },
+    {
+        'name': 'apertar_tecla',
+        'description': 'Aperta uma tecla ou atalho: Return, Escape, Tab, ctrl+c, ctrl+l, alt+F4, super, F5…',
+        'parameters': _obj({'tecla': {'type': 'STRING'}}, ['tecla']),
+    },
+    {
+        'name': 'rolar',
+        'description': 'Rola a janela em foco: up, down, left ou right (paginas: quanto rolar, padrão 1).',
+        'parameters': _obj({'direcao': {'type': 'STRING'}, 'paginas': {'type': 'NUMBER'}}, ['direcao']),
+    },
+    {
+        'name': 'janelas',
+        'description': 'Lista as janelas abertas, ou foca uma (focar = título ou nome do app).',
+        'parameters': _obj({'focar': {'type': 'STRING'}}),
+    },
+]
+
 COMPUTER = {
     'name': 'usar_computador',
     'description': (
-        'Usa a tela do computador como uma pessoa: ver, ler, clicar, digitar, teclas, janelas. '
+        'Avançado: qualquer ferramenta do computer-use-linux, para o que ver_tela/clicar/digitar não cobrem '
+        '(arrastar, área da tela ampliada, área de transferência, esperar a tela mudar…). '
         'ferramenta = uma do computer-use-linux; argumentos = JSON. Principais: '
         'screenshot {} (você recebe a imagem da tela; o resultado traz scale), '
         'click {"x":..,"y":..} em pixels de captura (pixel da imagem dividido por scale; '
@@ -93,6 +156,53 @@ ASK_MINERVA = {
 }
 
 
+_SCREEN = {'ver_tela', 'clicar', 'digitar', 'apertar_tecla', 'rolar', 'janelas'}
+
+
+def friendly(name: str, a: dict, computer=None) -> str:
+    """O que ela está fazendo, em português simples, para o orbe mostrar."""
+    def q(text, n=40):
+        text = str(text or '').strip()
+        return f'“{text[:n]}…”' if len(text) > n else f'“{text}”'
+    if name == 'open_app':
+        return f'Abrindo {a.get("name") or "o aplicativo"}'
+    if name == 'open_url':
+        return 'Abrindo o site'
+    if name == 'open_web_search':
+        return f'Pesquisando {q(a.get("query"))}'
+    if name in ('media', 'volume'):
+        return 'Ajustando o som'
+    if name == 'get_datetime':
+        return 'Vendo as horas'
+    if name == 'run_command':
+        return 'Fazendo isso no sistema'
+    if name == 'lock_screen':
+        return 'Bloqueando a tela'
+    if name == 'plasma_script':
+        return 'Mexendo na área de trabalho'
+    if name == 'ask_minerva':
+        return 'Consultando a memória'
+    if name == 'ver_tela':
+        return f'Olhando {a["janela"]}' if a.get('janela') else 'Olhando a tela'
+    if name == 'clicar':
+        el = a.get('elemento')
+        label = computer._names.get(int(el)) if computer is not None and el is not None else a.get('texto')
+        return f'Clicando em {q(label)}' if label else 'Clicando'
+    if name == 'digitar':
+        return f'Escrevendo {q(a.get("texto"))}'
+    if name == 'apertar_tecla':
+        return f'Apertando {a.get("tecla", "")}'
+    if name == 'rolar':
+        return 'Rolando a página'
+    if name == 'janelas':
+        return f'Indo para {a["focar"]}' if a.get('focar') else 'Vendo as janelas abertas'
+    if name == 'usar_computador':
+        return 'Usando o computador'
+    if name == 'desligar_minerva':
+        return 'Desligando'
+    return 'Cuidando disso'
+
+
 def _safe(fn) -> str:
     try:
         return fn()
@@ -133,11 +243,13 @@ class GeminiLive:
             f'\n\nAgora é {actions.now_text()} (relógio do computador do Mestre). '
             'Você não tem relógio próprio: para dizer hora ou data, chame get_datetime; nunca use UTC nem adivinhe.'
             + '\n\nSobre o Mestre:\n' + actions.owner_text()
-            + '\n\nAplicativos instalados (para open_app, use o nome exato daqui): ' + _safe(actions.app_names)
-            + '\n\nUsar o computador: prefira o caminho direto (open_app, open_url, run_command, atalhos com '
-            'usar_computador press_key). Quando precisar ver ou mexer na tela, use usar_computador: tire um '
-            'screenshot, aja (click/type_text/press_key) e confira com outro screenshot. Widgets, painéis e '
-            'papel de parede do Plasma: plasma_script.'
+            + '\n\nAplicativos instalados (nome: categoria; tipo; janela). Para open_app use o nome exato. Um "app web do Firefox (PWA)" é um aplicativo separado, com janela própria: abra com open_app, nunca como aba do navegador.\n' + _safe(actions.app_inventory)
+            + '\n\nUsar o computador: prefira o caminho direto (open_app, open_url, run_command). Para mexer '
+            'na tela: 1) ver_tela (com janela= o app, se não estiver em foco); 2) ache na lista o número do '
+            'campo ou botão certo; 3) digitar/clicar com esse número; 4) ver_tela de novo para conferir. '
+            'Nunca chute onde fica um campo: leia a lista. A tela muda: para dizer o que está nela agora, chame ver_tela de novo em vez de usar uma olhada antiga. Antes de uma tarefa na tela, diga em poucas '
+            'palavras o que vai fazer; no fim, diga o que fez e o resultado. Widgets, painéis e papel de '
+            'parede do Plasma: plasma_script.'
         )
         if self.d.brain.briefing:
             system += '\n\nBriefing de hoje (use se for útil):\n' + self.d.brain.briefing[:4000]
@@ -149,7 +261,7 @@ class GeminiLive:
                 'model': self.model,
                 'generationConfig': gen,
                 'systemInstruction': {'parts': [{'text': system}]},
-                'tools': [{'functionDeclarations': [*actions.TOOL_DECLARATIONS, ASK_MINERVA, COMPUTER, SWITCH_OFF]}],
+                'tools': [{'functionDeclarations': [*actions.TOOL_DECLARATIONS, ASK_MINERVA, *SCREEN_TOOLS, COMPUTER, SWITCH_OFF]}],
                 'inputAudioTranscription': {},
                 'outputAudioTranscription': {},
                 'contextWindowCompression': {'slidingWindow': {}},
@@ -355,11 +467,13 @@ class GeminiLive:
         responses = []
         for call in calls:
             name, args = call.get('name') or '', call.get('args') or {}
-            self.d.set_state('tool_call', name)
+            self.d.set_state('tool_call', friendly(name, args, self.d.computer))
             self.d.log('info', f'Ferramenta: {name}')
             t = time.monotonic()
             if name == 'ask_minerva':
                 result = await self._ask_minerva(str(args.get('request') or ''))
+            elif name in _SCREEN:
+                result = await self._screen(name, args)
             elif name == 'usar_computador':
                 result = await self._computer(str(args.get('ferramenta') or ''), args.get('argumentos'))
             elif name == 'desligar_minerva':
@@ -375,6 +489,32 @@ class GeminiLive:
             responses.append(resp)
         await self._send({'toolResponse': {'functionResponses': responses}})
         self.d.set_state('thinking')
+
+    async def _screen(self, name: str, a: dict) -> str:
+        c = self.d.computer
+        if name == 'ver_tela':
+            text, images = await c.look(str(a.get('janela') or ''))
+            if images:
+                self._images = [base64.b64encode(images[-1]).decode()]
+                text += '\n(A imagem da tela vai anexa a esta resposta.)'
+            return text
+        if name == 'clicar':
+            el = a.get('elemento')
+            return await c.click(
+                int(el) if el is not None else None, str(a.get('texto') or ''), a.get('x'), a.get('y'),
+                str(a.get('botao') or 'left'), bool(a.get('duplo')),
+            )
+        if name == 'digitar':
+            el = a.get('elemento')
+            return await c.type(str(a.get('texto') or ''), int(el) if el is not None else None,
+                                str(a.get('enviar') or ''), bool(a.get('substituir')))
+        if name == 'apertar_tecla':
+            return await c.key(str(a.get('tecla') or ''))
+        if name == 'rolar':
+            return await c.scroll(str(a.get('direcao') or 'down'), float(a.get('paginas') or 1))
+        if name == 'janelas':
+            return await c.focus(str(a['focar'])) if a.get('focar') else await c.windows()
+        return 'Ferramenta desconhecida.'
 
     async def _computer(self, tool: str, raw) -> str:
         if not tool:
