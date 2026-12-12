@@ -2314,7 +2314,7 @@
 
 							{#if files.length > 0}
 								<div
-									class="mx-2 mt-2 pb-1 flex items-center flex-wrap gap-1.5"
+									class="mx-2 mt-2 pb-1 flex items-center flex-wrap gap-2"
 									dir={$settings?.chatDirection ?? 'auto'}
 								>
 									{#each files as file, fileIdx}
@@ -2328,7 +2328,7 @@
 													<Image
 														src={fileUrl}
 														alt=""
-														imageClassName=" size-10 rounded-xl object-cover"
+														imageClassName=" h-16 min-w-16 max-w-44 w-auto rounded-xl object-contain border border-base-200/70 dark:border-base-700/70 bg-base-50/80 dark:bg-base-950/80"
 													/>
 													{#if selectedModelIds.length !== visionCapableModels.length && !routesAurenAttachments(selectedModelIds)}
 														<Tooltip
@@ -2775,11 +2775,6 @@
 											{/if}
 										</svelte:fragment>
 									</InputMenu>
-
-									<div
-										aria-hidden="true"
-										class="flex self-center w-[0.0625rem] h-4 mx-1 bg-base-200/50 dark:bg-base-800/50 shrink-0"
-									></div>
 
 									{#if hasChatVariables}
 										<Tooltip content={$i18n.t('Chat Variables')} placement="top">

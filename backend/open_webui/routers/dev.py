@@ -33,6 +33,7 @@ if _REPO_ROOT not in sys.path:
 
 from minerva_dev.claude_harness import (  # noqa: E402
     build_claude_command,
+    build_vision_subagent_config,
     filter_claude_stderr,
     list_recent_sessions,
     parse_stream_event,
@@ -51,10 +52,13 @@ from minerva_dev.fcc_bridge import (  # noqa: E402
     ensure_fcc_running,
     fetch_fcc_models,
     fetch_fcc_status,
+    format_fcc_cli_model,
     format_model_name,
     format_provider_name,
     is_dev_chat_model,
     is_free_model,
+    resolve_turn_model_override,
+    supports_tool_result_vision,
 )
 from minerva_dev.theme import format_tool_summary, translate_tool_name  # noqa: E402
 
@@ -1570,6 +1574,28 @@ async def dev_chat_stream(payload: DevChatPayload, user=Depends(get_verified_use
     uid = getattr(user, "id", "default")
     st = fetch_fcc_status(DEFAULT_FCC_URL)
     effective_model = (payload.model or st.active_model or "").strip()
+    cli_model = format_fcc_cli_model(payload.model) if payload.model else None
+    req_kinds = (
+        [item.kind for item in payload.media if item.kind in {"image", "audio", "video"}]
+        if payload.media
+        else []
+    )
+    override, override_reason = resolve_turn_model_override(
+        effective_model,
+        prompt=payload.prompt,
+        media_kinds=req_kinds,
+        configured_providers=st.configured_providers,
+    )
+    if override:
+        effective_model = override
+        cli_model = format_fcc_cli_model(override)
+    auto_switched_media = override_reason == "media"
+    auto_switched_computer_use = override_reason == "computer_use"
+    vision_agents = (
+        build_vision_subagent_config(st.configured_providers)
+        if not supports_tool_result_vision(effective_model)
+        else None
+    )
     modalities = detect_model_modalities(effective_model)
 
     stream_json_envelope: str | None = None
@@ -1721,11 +1747,12 @@ async def dev_chat_stream(payload: DevChatPayload, user=Depends(get_verified_use
         "" if use_stream_input else prompt_text_override,
         session_id=payload.session_id,
         permission_mode=effective_perm,
-        model=payload.model,
+        model=cli_model,
         extra_dirs=valid_extra_dirs or None,
         effort=payload.effort,
         folderless=folderless,
         use_stream_json_input=use_stream_input,
+        agents=vision_agents,
     )
     env = build_claude_env(proxy_url=DEFAULT_FCC_URL, auth_token=DEFAULT_FCC_TOKEN)
 
@@ -1759,7 +1786,19 @@ async def dev_chat_stream(payload: DevChatPayload, user=Depends(get_verified_use
                 stderr_lines.append(line.decode("utf-8", errors="replace"))
 
         stderr_task = asyncio.create_task(_drain_stderr())
-        yield _sse("run", {"run_id": run_id, "cwd": "" if folderless else exec_cwd, "folderless": folderless})
+        yield _sse(
+            "run",
+            {
+                "run_id": run_id,
+                "cwd": "" if folderless else exec_cwd,
+                "folderless": folderless,
+                "model": effective_model,
+                "model_name": format_model_name(effective_model),
+                "auto_switched_media": auto_switched_media,
+                "auto_switched_computer_use": auto_switched_computer_use,
+                "override_reason": override_reason,
+            },
+        )
 
         last_tool_name = ""
         last_tool_input: dict[str, Any] = {}

@@ -327,6 +327,7 @@ def test_default_sabia_mode_and_modalities():
 
     assert DEFAULT_MINERVA_MODE == "sabia"
     assert next(iter(MINERVA_DEV_MODES.keys())) == "sabia"
+    assert MINERVA_DEV_MODES["sabia"]["model"] == "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b"
     assert FREE_PROVIDER_PRESETS["nvidia_nim"]["default_model"] == MINERVA_DEV_MODES["sabia"]["model"]
 
     assert detect_model_modalities("nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b") == {
@@ -398,3 +399,149 @@ def test_parse_stream_event_tool_result_images_and_stream_input_cmd():
     idx = cmd.index("--input-format")
     assert cmd[idx + 1] == "stream-json"
     assert "" not in cmd
+
+
+def test_pick_multimodal_override_and_cli_model_format():
+    from minerva_dev.fcc_bridge import (
+        format_fcc_cli_model,
+        pick_multimodal_override,
+    )
+
+    assert (
+        pick_multimodal_override(
+            "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+            ["image"],
+            ["nvidia_nim", "gemini"],
+        )
+        == "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b"
+    )
+    assert (
+        pick_multimodal_override(
+            "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+            ["audio"],
+            ["nvidia_nim", "gemini"],
+        )
+        == "gemini/models/gemini-4-hydrogen"
+    )
+    assert (
+        pick_multimodal_override(
+            "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+            ["video"],
+            ["nvidia_nim", "gemini"],
+        )
+        == "gemini/models/gemini-4-hydrogen"
+    )
+    assert (
+        pick_multimodal_override(
+            "gemini/models/gemini-4-hydrogen",
+            ["image", "video"],
+            ["nvidia_nim", "gemini"],
+        )
+        is None
+    )
+    assert (
+        pick_multimodal_override(
+            "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b",
+            ["image"],
+            ["nvidia_nim", "gemini"],
+        )
+        is None
+    )
+    assert (
+        pick_multimodal_override(
+            "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b",
+            ["audio"],
+            ["nvidia_nim", "gemini"],
+        )
+        == "gemini/models/gemini-4-hydrogen"
+    )
+    assert (
+        pick_multimodal_override(
+            "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+            ["image"],
+            ["gemini"],
+        )
+        == "gemini/models/gemini-4-hydrogen"
+    )
+
+    assert (
+        format_fcc_cli_model("nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b")
+        == "anthropic/nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b"
+    )
+    assert (
+        format_fcc_cli_model("anthropic/nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b")
+        == "anthropic/nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b"
+    )
+    assert format_fcc_cli_model("claude-sonnet-5-5") == "claude-sonnet-5-5"
+
+
+def test_computer_use_routing_and_vision_subagent():
+    from minerva_dev.claude_harness import build_vision_subagent_config
+    from minerva_dev.fcc_bridge import (
+        is_computer_use_prompt,
+        resolve_turn_model_override,
+        supports_tool_result_vision,
+    )
+    from minerva_dev.persona import build_minerva_dev_system_prompt
+
+    # tool_result vision support (Gemini omitted via FCC; Nemotron Super VL / OpenRouter / Cloudflare OK)
+    assert supports_tool_result_vision("nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b") is False
+    assert supports_tool_result_vision("gemini/models/gemini-4-hydrogen") is False
+    assert supports_tool_result_vision("nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b") is True
+    assert supports_tool_result_vision("open_router/nvidia/nemotron-3.5-super-vl:free") is True
+    assert supports_tool_result_vision("cloudflare/@cf/qwen/qwen3.8-27b") is True
+
+    # Computer use prompt detection (positives)
+    assert is_computer_use_prompt("Tira um print da minha tela") is True
+    assert is_computer_use_prompt("Use o computer use para abrir o Firefox e clicar em entrar") is True
+    assert is_computer_use_prompt("Olha a tela e fecha a janela do Spotify") is True
+    assert is_computer_use_prompt("Clica no botão salvar da janela aberta") is True
+
+    # Computer use prompt detection (negatives: pure code)
+    assert is_computer_use_prompt("Corrija o bug na função de soma em Python") is False
+    assert is_computer_use_prompt("Explique como funciona asyncio.gather") is False
+    assert is_computer_use_prompt("Refatore o componente Button em Svelte com on:click") is False
+
+    # Turn routing resolution
+    assert resolve_turn_model_override(
+        "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+        prompt="Olha a tela e fecha a janela do Spotify",
+        configured_providers=["nvidia_nim", "gemini"],
+    ) == ("nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b", "computer_use")
+
+    assert resolve_turn_model_override(
+        "gemini/models/gemini-4-hydrogen",
+        prompt="Tira um print da minha tela",
+        configured_providers=["nvidia_nim", "gemini"],
+    ) == ("nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b", "computer_use")
+
+    assert resolve_turn_model_override(
+        "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+        prompt="Corrija o bug na função de soma em Python",
+        configured_providers=["nvidia_nim", "gemini"],
+    ) == (None, None)
+
+    assert resolve_turn_model_override(
+        "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+        prompt="",
+        media_kinds=["audio"],
+        configured_providers=["nvidia_nim", "gemini"],
+    ) == ("gemini/models/gemini-4-hydrogen", "media")
+
+    assert resolve_turn_model_override(
+        "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+        prompt="Tira um print da minha tela",
+        configured_providers=["cloudflare"],
+    ) == ("cloudflare/@cf/qwen/qwen3.8-27b", "computer_use")
+
+    # Vision subagent config + --agents flag
+    agents_cfg = build_vision_subagent_config(["nvidia_nim", "gemini"])
+    assert "minerva-visao" in agents_cfg
+    assert agents_cfg["minerva-visao"]["model"] == "anthropic/nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b"
+    cmd = build_claude_command("teste", agents=agents_cfg)
+    assert "--agents" in cmd
+    parsed_agents = json.loads(cmd[cmd.index("--agents") + 1])
+    assert parsed_agents["minerva-visao"]["model"].startswith("anthropic/")
+
+    # System prompt rule
+    assert "minerva-visao" in build_minerva_dev_system_prompt()

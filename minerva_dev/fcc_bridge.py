@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import time
+import unicodedata
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 import httpx
 
@@ -144,23 +146,24 @@ def format_model_name(model_id: str) -> str:
     pretty = " ".join(_format_model_token(t) for t in tokens)
     return pretty
 
-# Modos da Minerva Dev reordenados em 2026-11-25 com base em (1) teste ao vivo pelo fcc-server
-# (3 chamadas com tool calling por modelo), (2) logs reais do fcc (25/10-25/11) e (3) benchmarks
-# públicos (Artificial Analysis, llm-stats, BenchLM, benchmark.ai). Groq fica fora do Dev: 55 de 60
-# chamadas reais falharam (400/413/404). Fallbacks alternam provedores para não caírem juntos.
+# Modos da Minerva Dev atualizados em 2026-12-09 com base em benchmarks públicos (Artificial
+# Analysis, SWE-bench, GPQA) e testes ao vivo pelo fcc-server (chat + tool calling + visão).
+# Nemotron 3 Ultra 550B assumiu o topo da Sábia pela combinação de inteligência aberta (~48 AA)
+# e baixa latência (~3-13 s), com Gemini 4 Hydrogen, OpenRouter e Kimi de reserva.
 DEFAULT_MINERVA_MODE = "sabia"
 
 MINERVA_DEV_MODES: dict[str, dict[str, Any]] = {
     "sabia": {
         "label": "Sábia",
-        "description": "Máxima profundidade: Kimi K3.1 Pro (melhor modelo aberto, ~30 s por resposta) com fallbacks de outros provedores",
-        "model": "nvidia_nim/moonshotai/kimi-k3.1-pro",
+        "description": "Máxima profundidade e agilidade: Nemotron 3 Ultra 550B (melhor aberto, 1M ctx, ~3-13 s) com Gemini 4 Hydrogen, OpenRouter e Kimi de reserva",
+        "model": "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
         "fallbacks": [
             "gemini/models/gemini-4-hydrogen",
-            "nvidia_nim/minimaxai/minimax-m3.1-flash",
-            "nvidia_nim/mistralai/mistral-large-4-1t-a52b",
-            "cerebras/qwen-3.8-27b",
+            "open_router/nvidia/nemotron-3-ultra-550b-a55b:free",
             "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "cloudflare/@cf/zai-org/glm-5.3",
+            "nvidia_nim/moonshotai/kimi-k3.1-pro",
+            "nvidia_nim/stepfun-ai/step-5-preview",
         ],
     },
     "harmonia": {
@@ -194,7 +197,7 @@ FREE_PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     "nvidia_nim": {
         "label": "NVIDIA NIM (Gratuito)",
         "env_key": "NVIDIA_NIM_API_KEY",
-        "default_model": "nvidia_nim/moonshotai/kimi-k3.1-pro",
+        "default_model": "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
     },
     "gemini": {
         "label": "Google Gemini (Gratuito)",
@@ -300,8 +303,34 @@ _VISION_MODEL_MARKERS: tuple[str, ...] = (
     "aya-vision",
     "command-a-vision",
     "kimi-k2.5",
+    "kimi-k3",
+    "step-5",
+    "inkling-2",
+    "mistral-large-4",
     "glm-4.6v",
     "minimax-m3",
+)
+
+FAST_VISION_MODELS: tuple[str, ...] = (
+    "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "gemini/models/gemini-4-hydrogen",
+    "gemini/models/gemini-2.5-flash",
+    "open_router/nvidia/nemotron-3.5-super-vl:free",
+    "nvidia_nim/moonshotai/kimi-k3.1-pro",
+)
+
+FAST_OMNI_MODELS: tuple[str, ...] = (
+    "gemini/models/gemini-4-hydrogen",
+    "gemini/models/gemini-2.5-flash",
+    "nvidia_nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+    "open_router/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+)
+
+FAST_COMPUTER_USE_MODELS: tuple[str, ...] = (
+    "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "open_router/nvidia/nemotron-3.5-super-vl:free",
+    "cloudflare/@cf/qwen/qwen3.8-27b",
+    "nvidia_nim/stepfun-ai/step-5-preview",
 )
 
 _FULL_OMNI_MARKERS: tuple[str, ...] = (
@@ -346,6 +375,184 @@ def detect_model_modalities(model_id: str) -> dict[str, bool]:
         return {"text": True, "image": True, "audio": False, "video": False}
 
     return {"text": True, "image": False, "audio": False, "video": False}
+
+
+def format_fcc_cli_model(model_id: str) -> str:
+    """Formata um ID de modelo para a flag `--model` do Claude CLI via fcc-server."""
+    mid = (model_id or "").strip()
+    if not mid:
+        return ""
+    if mid.startswith(("anthropic/", "claude-")):
+        return mid
+    return f"anthropic/{mid}"
+
+
+def pick_multimodal_override(
+    current_model: str,
+    required_kinds: Iterable[str],
+    configured_providers: Iterable[str] | None = None,
+) -> str | None:
+    """Escolhe um modelo multimodal rápido para o turno quando o modelo atual não cobre a mídia."""
+    kinds = {str(k).strip().lower() for k in required_kinds if str(k).strip()}
+    needs_video = "video" in kinds
+    needs_audio = "audio" in kinds
+    needs_image = "image" in kinds
+    if not (needs_video or needs_audio or needs_image):
+        return None
+
+    mods = detect_model_modalities(current_model)
+    if (
+        (not needs_image or mods.get("image", False))
+        and (not needs_audio or mods.get("audio", False))
+        and (not needs_video or mods.get("video", False))
+    ):
+        return None
+
+    allowed = {
+        str(p).strip().lower()
+        for p in (configured_providers or ())
+        if str(p).strip()
+    }
+
+    def _matches_provider(candidate: str) -> bool:
+        if not allowed:
+            return True
+        prov = candidate.split("/", 1)[0].strip().lower() if "/" in candidate else ""
+        return prov in allowed
+
+    if needs_video or needs_audio:
+        for candidate in FAST_OMNI_MODELS:
+            if not _matches_provider(candidate):
+                continue
+            cmods = detect_model_modalities(candidate)
+            if (
+                (not needs_video or cmods.get("video", False))
+                and (not needs_audio or cmods.get("audio", False))
+                and (not needs_image or cmods.get("image", False))
+            ):
+                return candidate
+        if allowed:
+            for candidate in (*FAST_OMNI_MODELS, *FAST_VISION_MODELS):
+                if not _matches_provider(candidate):
+                    continue
+                cmods = detect_model_modalities(candidate)
+                if cmods.get("audio", False) or cmods.get("image", False):
+                    return candidate
+        return FAST_OMNI_MODELS[0]
+
+    for candidate in FAST_VISION_MODELS:
+        if _matches_provider(candidate):
+            return candidate
+    return FAST_VISION_MODELS[0]
+
+
+_COMPUTER_USE_DIRECT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bcomputer[\s-]+use\b"),
+    re.compile(r"\bcomputer_use_linux\b"),
+    re.compile(r"\bscreen\s*shot\b"),
+    re.compile(r"\bscreenshot_windows\b"),
+    re.compile(r"\bwatch_screen\b"),
+    re.compile(r"\bprint\s+da\s+tela\b"),
+    re.compile(r"\bcaptur[ae]r?\s+(?:de\s+|a\s+)?tela\b"),
+    re.compile(r"\btir[ae]r?\s+(?:um\s+)?print\b"),
+    re.compile(r"\bolh[ae]r?\s+(?:a\s+|na\s+|para\s+a\s+)?tela\b"),
+    re.compile(r"\bv(?:er|eja)\s+(?:a\s+|na\s+|o\s+que\s+esta\s+na\s+)?tela\b"),
+    re.compile(r"\b(?:na\s+)?minha\s+tela\b"),
+    re.compile(r"\bus[ae]r?\s+o\s+computador\b"),
+    re.compile(r"\bcontrol[ae]r?\s+o\s+mouse\b"),
+    re.compile(r"\bmov[ae]r?\s+o\s+mouse\b"),
+    re.compile(r"\bduplo\s+clique\b"),
+    re.compile(r"\b(?:clic(?:a|ar|o|ou|ando)|clique)\s+(?:no|na|em|nos|nas)\b"),
+    re.compile(r"\barr[aá]st[ae]r?\s+(?:o|a|os|as|para|ate)\b"),
+    re.compile(r"\brol[ae]r?\s+a\s+tela\b"),
+    re.compile(r"\bdar\s+scroll\b"),
+    re.compile(r"\bjanelas?\s+abertas?\b"),
+    re.compile(r"\bqual\s+janela\s+esta\b"),
+)
+
+_COMPUTER_USE_ACTION_RE = re.compile(
+    r"\b(?:abr[aei]r?|fech[ae]r?|foc[ae]r?|mex[ae]r?|interag[ei]r?|preench[ae]r?|"
+    r"digit[ae]r?|clic(?:a|ar|o|ou|ando)|clique|selecion[ae]r?|naveg[ae]r?)\b"
+)
+
+_COMPUTER_USE_TARGET_RE = re.compile(
+    r"\b(?:janela|navegador|browser|firefox|chrome|chromium|brave|spotify|discord|"
+    r"obs|vlc|telegram|whatsapp|steam|dolphin|konsole|configuracoes\s+do\s+sistema|"
+    r"painel|menu\s+iniciar|barra\s+de\s+tarefas|area\s+de\s+trabalho|desktop|tela)\b"
+)
+
+
+def _strip_accents(text: str) -> str:
+    norm = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in norm if not unicodedata.combining(ch))
+
+
+def supports_tool_result_vision(model_id: str) -> bool:
+    """Retorna True se o modelo consegue enxergar imagens retornadas dentro de tool_result via FCC."""
+    low = (model_id or "").strip().lower()
+    if low.startswith("anthropic/"):
+        low = low[len("anthropic/") :]
+    if not low or not detect_model_modalities(low).get("image", False):
+        return False
+    prov = low.split("/", 1)[0] if "/" in low else ""
+    if prov == "gemini":
+        return False
+    return True
+
+
+def is_computer_use_prompt(prompt: str) -> bool:
+    """Detecta pedidos de operação visual/GUI no desktop sem falsos positivos em código puro."""
+    raw = (prompt or "").strip()
+    if not raw:
+        return False
+    norm = _strip_accents(raw).lower()
+    if any(pat.search(norm) for pat in _COMPUTER_USE_DIRECT_PATTERNS):
+        return True
+    return bool(_COMPUTER_USE_ACTION_RE.search(norm) and _COMPUTER_USE_TARGET_RE.search(norm))
+
+
+def pick_computer_use_override(
+    current_model: str,
+    configured_providers: Iterable[str] | None = None,
+) -> str | None:
+    """Escolhe o melhor modelo visual compatível com tool_result para Computer Use."""
+    if current_model and supports_tool_result_vision(current_model):
+        return None
+    allowed = {
+        str(p).strip().lower()
+        for p in (configured_providers or ())
+        if str(p).strip()
+    }
+    if allowed:
+        for candidate in FAST_COMPUTER_USE_MODELS:
+            prov = candidate.split("/", 1)[0].strip().lower() if "/" in candidate else ""
+            if prov in allowed:
+                return candidate
+    return FAST_COMPUTER_USE_MODELS[0]
+
+
+def resolve_turn_model_override(
+    current_model: str,
+    *,
+    prompt: str = "",
+    media_kinds: Iterable[str] = (),
+    configured_providers: Iterable[str] | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve se o turno precisa de override por mídia anexada ou por Computer Use."""
+    kinds = [
+        str(k).strip().lower()
+        for k in media_kinds
+        if str(k).strip().lower() in {"image", "audio", "video"}
+    ]
+    if kinds:
+        override = pick_multimodal_override(current_model, kinds, configured_providers)
+        if override:
+            return override, "media"
+    if is_computer_use_prompt(prompt):
+        cu_override = pick_computer_use_override(current_model, configured_providers)
+        if cu_override:
+            return cu_override, "computer_use"
+    return None, None
 
 
 def detect_minerva_mode(model: str) -> str | None:

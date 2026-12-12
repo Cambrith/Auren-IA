@@ -23,6 +23,7 @@ from textual.widgets.option_list import Option
 from . import __version__
 from .claude_harness import (
     build_claude_command,
+    build_vision_subagent_config,
     copy_to_clipboard,
     filter_claude_stderr,
     is_corrupted_session_error,
@@ -44,8 +45,11 @@ from .fcc_bridge import (
     ensure_fcc_running,
     fetch_fcc_models,
     fetch_fcc_status,
+    format_fcc_cli_model,
     format_model_name,
     format_provider_name,
+    resolve_turn_model_override,
+    supports_tool_result_vision,
     test_fcc_provider,
 )
 from .mascot import MinervaMascot
@@ -1021,14 +1025,42 @@ class MinervaApp(App[int]):
 
         self.call_from_thread(_mount_card)
 
+        configured_providers: list[str] = []
+        active_model = ""
+        try:
+            st = fetch_fcc_status(self.fcc_url)
+            configured_providers = st.configured_providers
+            active_model = st.active_model
+        except Exception:
+            pass
+
+        effective_model = (self.model or active_model or "").strip()
+        override, _reason = resolve_turn_model_override(
+            effective_model,
+            prompt=prompt,
+            configured_providers=configured_providers,
+        )
+        if override:
+            effective_model = override
+            cli_model: str | None = format_fcc_cli_model(override)
+        else:
+            cli_model = format_fcc_cli_model(self.model) if self.model else None
+
+        vision_agents = (
+            build_vision_subagent_config(configured_providers)
+            if not supports_tool_result_vision(effective_model)
+            else None
+        )
+
         cmd = build_claude_command(
             prompt,
             session_id=self.session_id,
             continue_last=self.continue_last,
             permission_mode=self.permission_mode,
-            model=self.model,
+            model=cli_model,
             extra_dirs=self.extra_dirs,
             effort=self.effort,
+            agents=vision_agents,
         )
         env = build_claude_env(proxy_url=self.fcc_url, auth_token=DEFAULT_FCC_TOKEN)
 
