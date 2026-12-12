@@ -765,7 +765,7 @@ class Hud(QWidget):
 
     def mouseReleaseEvent(self, ev) -> None:
         if self.press_at is not None and self.orb.geometry().contains(self.press_at):
-            self.summon()
+            self.open_text()
         self.press_at = None
         super().mouseReleaseEvent(ev)
 
@@ -818,12 +818,34 @@ class Hud(QWidget):
         self.reply = ''
         self.user.hide()
         self.answer.setText(GREETING)
+        self._hide_input()
         self._unfold()
         if self.sock.state() == QLocalSocket.LocalSocketState.ConnectedState:
             self._cmd({'cmd': 'listen'})
         else:
             self.want_listen = True
             self._try_connect()
+
+    def open_text(self) -> None:
+        """Clique no orbe: abre o cartão já com o campo de texto (sem depender do microfone)."""
+        if self.state in ('thinking', 'tool_call', 'speaking'):
+            self._cmd({'cmd': 'interrupt'})
+            return
+        if self.bubble.isVisible() and not self.input.text():
+            self.dismiss()
+            return
+        if not self.bubble.isVisible():
+            self.reply = ''
+            self.user.hide()
+            self.answer.setText('Escreva ou fale, Mestre.')
+        if self.sock.state() != QLocalSocket.LocalSocketState.ConnectedState:
+            self._try_connect()
+        if not self.input.isVisible():
+            self._toggle_input()
+        else:
+            self._unfold()
+            self.activateWindow()
+            self.input.setFocus()
 
     def dismiss(self) -> None:
         """Fecha o cartão; ela volta a esperar pelo nome (ou só silencia, sem palavra de ativação)."""
@@ -888,7 +910,15 @@ class Hud(QWidget):
             self.reply = ''
             self.user.hide()
             self.answer.setText('Pode falar, Mestre.')
+            self._hide_input()
             self._unfold()
+        elif t == 'mic' and not ev.get('ok') and self.bubble.isVisible():
+            # sem microfone: avisa e deixa o campo de texto pronto
+            self.answer.setText('Não estou ouvindo o microfone. Escreva, Mestre.')
+            if not self.input.isVisible():
+                self._toggle_input()
+            else:
+                self._relayout()
         elif t == 'level':
             lv = float(ev.get('level') or 0)
             self.orb.set_audio(lv)
@@ -948,6 +978,11 @@ class Hud(QWidget):
             self._cmd({'cmd': 'standby' if self.wake else 'listen'})
         else:
             self._cmd({'cmd': 'pause'})
+
+    def _hide_input(self) -> None:
+        if self.input.isVisible() and not self.input.text():
+            self.input.hide()
+            self.kbd_btn.set_icon('keyboard', on=False)
 
     def _toggle_input(self) -> None:
         show = not self.input.isVisible()

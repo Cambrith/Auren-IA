@@ -343,6 +343,7 @@ class VoiceDaemon:
                     wait = min(30, 3 * self._mic_fails)
                     if self._mic_fails == 1:
                         self.log('error', 'Microfone indisponível; a Minerva tenta de novo sozinha.')
+                        self.emit({'t': 'mic', 'ok': False})
                     gen = self._listen_gen
                     await asyncio.sleep(wait)
                     if gen == self._listen_gen and self.wake_task is None:
@@ -350,6 +351,7 @@ class VoiceDaemon:
                 return
             if self._mic_fails:
                 self.log('info', 'Microfone de volta.')
+                self.emit({'t': 'mic', 'ok': True})
                 self._mic_fails = 0
             utterance = seg.push(frame, self.vad(frame))
             if utterance is None:
@@ -404,6 +406,7 @@ class VoiceDaemon:
                 deliberate = self.mic_task is not asyncio.current_task()
                 if self.state == 'listening' and not deliberate:
                     self.log('error', 'O microfone parou de responder; escuta pausada.')
+                    self.emit({'t': 'mic', 'ok': False})
                     self.mic_task = None
                     await self.pause()
                 return

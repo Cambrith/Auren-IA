@@ -154,6 +154,8 @@ class GeminiLive:
         while True:
             frame = await mic.read()
             if frame is None:
+                if self.ws is not None:  # caiu com a sessão aberta: sem microfone (não foi a Minerva que fechou)
+                    self.d.emit({'t': 'mic', 'ok': False})
                 return
             level, bins = analyze(frame, MIC_RATE)
             if self.speaking and not self.barge_in:
