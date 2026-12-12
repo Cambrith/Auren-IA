@@ -85,6 +85,7 @@ class WakeDetector:
         self.threads = threads or 4  # mais threads disputam o processador com o resto e ficam mais lentas
         self._model = None
         self._lock = threading.Lock()
+        self.voiceprint = None  # perfil de voz do Mestre (minerva_voice.voiceprint), se gravado
 
     def warm(self) -> None:
         with self._lock:
@@ -95,7 +96,7 @@ class WakeDetector:
                     self.model_name, device='cpu', compute_type='int8_float32', cpu_threads=self.threads
                 )
 
-    def transcribe(self, audio: np.ndarray, max_s: float = MAX_WAKE_AUDIO_S) -> str:
+    def transcribe(self, audio: np.ndarray, max_s: float = MAX_WAKE_AUDIO_S, hint: bool = True) -> str:
         self.warm()
         audio = audio[: int(max_s * MIC_RATE)].astype(np.float32)
         with self._lock:
@@ -106,7 +107,7 @@ class WakeDetector:
                 vad_filter=False,
                 without_timestamps=True,
                 condition_on_previous_text=False,
-                hotwords='Minerva',
+                hotwords='Minerva' if hint else None,  # a dica ajuda a ouvir o nome, mas também o inventa
             )
             return ' '.join(s.text for s in segments).strip()
 
@@ -114,6 +115,14 @@ class WakeDetector:
         """(acordou?, resto do pedido, transcrição inteira)."""
         text = self.transcribe(audio, max_s)
         ok, rest = match(text, self.words)
+        vp = self.voiceprint
+        if ok and vp is not None and vp.score(audio) >= vp.accept:
+            # não soa como o jeito do Mestre dizer o nome: confere de novo sem a dica, que faz o
+            # Whisper ouvir "Minerva" em "mineração", "minha"…
+            plain = self.transcribe(audio, max_s, hint=False)
+            ok = match(plain, self.words)[0]
+            if not ok:
+                text = plain
         return ok, rest, text
 
 

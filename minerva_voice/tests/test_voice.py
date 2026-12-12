@@ -362,3 +362,68 @@ def test_minerva_card_is_never_taken_as_the_masters_window():
     assert not _real({})
     assert not _real({'window_id': 1, 'title': 'Minerva', 'app_id': 'python3'})
     assert _real({'window_id': 2, 'title': 'Google AI Studio', 'app_id': 'FFPWA-01'})
+
+
+def test_voiceprint_tells_the_master_name_apart_from_lookalikes():
+    """Moldes sintéticos: o "nome" é uma sequência de tons; as parecidas mudam o fim."""
+    import numpy as np
+    from minerva_voice.voiceprint import VoicePrint
+
+    rate = 16000
+    rng = np.random.default_rng(0)
+
+    def word(freqs, speed=1.0):
+        parts = [np.sin(2 * np.pi * f * np.arange(int(rate * 0.18 * speed)) / rate) for f in freqs]
+        return (np.concatenate(parts) * 0.4 + rng.normal(0, 0.01, sum(map(len, parts)))).astype(np.float32)
+
+    name = [300, 520, 410, 650]
+    names = [word(name, s) for s in (0.9, 0.95, 1.0, 1.05, 1.1, 1.15)]
+    others = [word([300, 520, 900, 200]), word([700, 250, 410, 650])]
+    vp = VoicePrint(names, others)
+    assert vp.score(word(name, 1.02)) < vp.accept
+    assert vp.score(word([300, 520, 900, 200], 1.02)) >= vp.accept
+    assert vp.instant < vp.accept
+
+
+def test_wake_check_asks_again_without_the_hint_when_the_voice_does_not_match():
+    from minerva_voice.wake import WakeDetector
+    import numpy as np
+
+    det = WakeDetector()
+    calls = []
+
+    def fake_transcribe(audio, max_s=2.4, hint=True):
+        calls.append(hint)
+        return 'Minerva' if hint else 'Minha'
+
+    det.transcribe = fake_transcribe
+    det.voiceprint = type('VP', (), {'accept': 1.0, 'score': lambda self, a: 5.0})()
+    ok, _, heard = det.check(np.zeros(16000, np.float32))
+    assert not ok and heard == 'Minha' and calls == [True, False]
+    det.voiceprint = type('VP', (), {'accept': 1.0, 'score': lambda self, a: 0.5})()
+    calls.clear()
+    assert det.check(np.zeros(16000, np.float32))[0] and calls == [True]
+
+
+def test_wake_loop_starts_with_a_fresh_spotter():
+    """Depois de uma ativação, o Vosk volta zerado: a 1ª fala seguinte também é ouvida."""
+    import asyncio
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    class Spot:
+        resets = 0
+
+        def reset(self):
+            Spot.resets += 1
+
+    async def go():
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True))
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.spotter = Spot()
+        d.vad = lambda frame: 0.0
+        d.mic.queue.put_nowait(None)
+        await d._wake_loop()
+
+    asyncio.run(go())
+    assert Spot.resets >= 1

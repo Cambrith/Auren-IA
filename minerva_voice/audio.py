@@ -45,6 +45,7 @@ class MicStream:
     def __init__(self, source: str = '') -> None:
         self.proc: asyncio.subprocess.Process | None = None
         self.source = source
+        self.stalled = False  # a última leitura parou por falta de áudio (não por fechar)
 
     @property
     def open(self) -> bool:
@@ -90,12 +91,20 @@ class MicStream:
             stderr=asyncio.subprocess.DEVNULL,
         )
 
+    STALL_S = 4.0  # o microfone entrega um quadro a cada 32 ms: 4 s sem nada = travado
+
     async def read(self) -> np.ndarray | None:
-        """Próximo quadro (float32 -1..1) ou None se o stream fechou."""
+        """Próximo quadro (float32 -1..1) ou None se o stream fechou ou travou.
+
+        Depois de suspender e voltar, ou de trocar de fone, o parecord pode seguir vivo sem
+        entregar nada: sem este limite a escuta ficaria esperando para sempre (ativa, mas surda)."""
         if not self.open or self.proc.stdout is None:
             return None
         try:
-            raw = await self.proc.stdout.readexactly(FRAME * 2)
+            raw = await asyncio.wait_for(self.proc.stdout.readexactly(FRAME * 2), self.STALL_S)
+        except asyncio.TimeoutError:
+            self.stalled = True
+            return None
         except (asyncio.IncompleteReadError, ConnectionError):
             return None
         return np.frombuffer(raw, dtype='<i2').astype(np.float32) / 32768.0

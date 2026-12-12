@@ -1247,8 +1247,11 @@ class Hud(QWidget):
     def _toggle_mic(self) -> None:
         if self.state in ('idle', 'off'):
             self._cmd({'cmd': 'standby' if self.wake else 'listen'})
+        elif self.wake and self.state != 'standby':
+            # no meio da conversa: encerra e volta a esperar o nome (não deixa a Minerva surda)
+            self._cmd({'cmd': 'standby'})
         else:
-            self._cmd({'cmd': 'pause'})
+            self._cmd({'cmd': 'pause'})  # silenciar de vez é só a partir da espera, de propósito
 
     def _hide_input(self) -> None:
         if self.input.isVisible() and not self.input.text():

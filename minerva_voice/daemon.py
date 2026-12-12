@@ -29,6 +29,7 @@ from minerva_voice.config import Settings
 from minerva_voice.stt import Transcriber
 from minerva_voice.telemetry import Telemetry
 from minerva_voice.vad import Segmenter, SileroVAD
+from minerva_voice.voiceprint import VoicePrint
 from minerva_voice.wake import MAX_WAKE_AUDIO_S, FastSpotter, WakeDetector, chime, is_off_command
 from minerva_voice.wake import match as wake_match
 
@@ -64,6 +65,8 @@ class VoiceDaemon:
         self.computer = ComputerUse()  # a tela do Mestre (computer-use-linux), aberta na 1ª vez que usar
         self.last_activity = time.monotonic()  # última fala/resposta (para voltar à espera)
         self._mic_fails = 0
+        self._mic_retry = False  # esperando para reabrir o microfone (o vigia não se mete)
+        self._waking = False  # ouviu o nome e está abrindo a conversa (o vigia não se mete)
         self.server: asyncio.base_events.Server | None = None
         self.stopping = asyncio.Event()
 
@@ -147,7 +150,8 @@ class VoiceDaemon:
             asyncio.ensure_future(self.computer.note_focus())  # chamada pelo atalho: anota a janela em uso
         if cmd == 'toggle':
             if self.state == 'listening':
-                await self.pause()
+                # encerra a conversa; com palavra de ativação, volta a esperar o nome (nunca fica surda)
+                await (self.standby() if self.s.wake else self.pause())
             elif self.state in BUSY:
                 await self.interrupt()
             else:
@@ -245,6 +249,9 @@ class VoiceDaemon:
             self.detector = WakeDetector(self.s.wake_model, self.s.wake_words)
             await asyncio.to_thread(self.detector.warm)
             self.spotter = await asyncio.to_thread(FastSpotter.create)
+            self.detector.voiceprint = await asyncio.to_thread(VoicePrint.load)
+            if self.detector.voiceprint is not None:
+                self.log('info', f'Perfil de voz do Mestre: {len(self.detector.voiceprint.templates)} gravações do nome.')
             self.log('info', 'Palavra de ativação: Vosk (tempo real) + Whisper' if self.spotter
                      else 'Palavra de ativação: Whisper (Vosk não instalado)')
         if gen != self._listen_gen:
@@ -252,7 +259,24 @@ class VoiceDaemon:
         self.vad.reset()
         await self.mic.start()
         self.wake_task = asyncio.create_task(self._wake_loop())
+        self.wake_task.add_done_callback(self._wake_ended)
         self.set_state('standby')
+
+    def _wake_ended(self, task: asyncio.Task) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            self.log('error', f'A escuta do nome parou com erro: {task.exception()!r}')
+
+    async def _health_loop(self) -> None:
+        """Vigia: com palavra de ativação, a escuta do nome tem de estar rodando sempre que a
+        Minerva está em espera. Se ela parou (erro, microfone travado), religa sozinha."""
+        while True:
+            await asyncio.sleep(2)
+            task = self.wake_task
+            if (self.s.wake and self.state == 'standby' and not self._mic_retry and not self._waking
+                    and (task is None or task.done())):
+                self.log('error', 'A escuta do nome tinha parado: religando.')
+                with contextlib.suppress(Exception):
+                    await self.standby()
 
     async def _stop_wake(self) -> None:
         task, self.wake_task = self.wake_task, None
@@ -275,7 +299,11 @@ class VoiceDaemon:
         suspect = False  # nesta fala, o Vosk deu sinal (ou não há Vosk): o Whisper pode conferir
         checks = 0  # conferências do Whisper nesta fala (com o Vosk, no máximo 2: poupa processador)
         spotter = self.spotter
+        if spotter is not None:
+            spotter.reset()  # a fala da última ativação não pode "gastar" o aviso da próxima
         early: tuple[str, float] | None = None  # (resto já ouvido, segundos conferidos) depois do nome
+        voice: asyncio.Task | None = None  # comparação com o perfil de voz do Mestre (orbe na hora)
+        voiced = 0  # comparações já feitas nesta fala (aos 0,9 s e aos 1,3 s: o nome pode estar acabando)
 
         def start_probe(audio: np.ndarray) -> asyncio.Task:
             return asyncio.ensure_future(asyncio.to_thread(self.detector.check, audio))
@@ -286,17 +314,25 @@ class VoiceDaemon:
                 if probe is not None:
                     probe.cancel()
                 if self.wake_task is asyncio.current_task():  # o microfone caiu sozinho: tenta de novo
+                    self._mic_retry = True  # antes de tudo: o vigia não religa em paralelo
                     self.wake_task = None
                     await self.mic.stop()
                     self._mic_fails += 1
                     wait = min(30, 3 * self._mic_fails)
-                    if self._mic_fails == 1:
+                    stalled, self.mic.stalled = self.mic.stalled, False
+                    if stalled:
+                        self.log('info', 'O microfone parou de mandar áudio (suspensão ou troca de aparelho?): reabrindo.')
+                        wait = 0.5 if self._mic_fails == 1 else wait
+                    elif self._mic_fails == 1:
                         self.log('error', 'Microfone indisponível; a Minerva tenta de novo sozinha.')
                         self.emit({'t': 'mic', 'ok': False})
                     gen = self._listen_gen
                     await asyncio.sleep(wait)
-                    if gen == self._listen_gen and self.wake_task is None:
-                        asyncio.ensure_future(self.standby())
+                    try:
+                        if gen == self._listen_gen and self.wake_task is None:
+                            await self.standby()
+                    finally:
+                        self._mic_retry = False
                 return
             if self._mic_fails:
                 self.log('info', 'Microfone de volta.')
@@ -312,6 +348,20 @@ class VoiceDaemon:
                 elif hint == 'weak':
                     suspect = True
                     rush_at = seg.speech_s + 0.4  # o Vosk avisa no meio do nome ("Mine…"): deixa terminar
+
+            vp = self.detector.voiceprint if self.detector else None
+            if (early is None and vp is not None and suspect and voice is None and voiced < 2
+                    and seg.speech_s >= (0.9, 1.3)[voiced]):
+                # o Vosk desconfiou: compara o começo com o jeito do Mestre dizer o nome (~40 ms)
+                voiced += 1
+                voice = asyncio.ensure_future(asyncio.to_thread(vp.score, seg.partial(1.5)))
+            if early is None and voice is not None and voice.done():
+                score = voice.result() if not voice.cancelled() and voice.exception() is None else 99.0
+                voice = None
+                if score < vp.instant:
+                    early = (None, seg.speech_s)  # é ele: o pedido vem do STT no fim da fala
+                    self._announce_wake(f'Minerva (sua voz, {score:.2f})')
+                    seg.max_utterance_s = 30
 
             if early is None and probe is not None and probe.done():
                 ok, rest, heard = probe.result() if not probe.cancelled() else (False, '', '')
@@ -339,6 +389,7 @@ class VoiceDaemon:
             dur = len(utterance) / MIC_RATE
             rush_at = None
             was_suspect, suspect = suspect, False
+            voiced, voice = 0, None
             done_checks, checks = checks, 0
             if spotter is not None:
                 spotter.reset()
@@ -363,6 +414,7 @@ class VoiceDaemon:
                 seg.max_utterance_s = 8
                 continue
             rest, seen_s = early
+            self._waking = True  # até a conversa abrir, o vigia não religa a escuta
             self.wake_task = None
             # o que veio depois do nome ainda não foi conferido? manda a fala inteira para o STT
             more_audio = rest is None or dur > seen_s + 0.3
@@ -384,6 +436,12 @@ class VoiceDaemon:
         O Whisper local só confirma o nome; o pedido é transcrito de novo pelo STT principal
         (Groq large-v3-turbo), bem mais preciso para nomes de apps e sites.
         """
+        try:
+            await self._attend(request, audio, announced)
+        finally:
+            self._waking = False
+
+    async def _attend(self, request: str, audio: np.ndarray | None, announced: bool) -> None:
         if not announced:
             self.emit({'t': 'wake', 'request': request})
             asyncio.ensure_future(self.player.play(chime(), 24000))
@@ -493,6 +551,7 @@ class VoiceDaemon:
             asyncio.create_task(self._watchdog()),
             asyncio.create_task(self._prepare()),
             asyncio.create_task(self._idle_loop()),
+            asyncio.create_task(self._health_loop()),
         ]
         try:
             await self.stopping.wait()
