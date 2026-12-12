@@ -5,8 +5,8 @@ import { VOICE_BINS } from '$lib/stores/jarvisVoice';
 // A página só desenha; microfone, VAD, STT e TTS vivem no pipeline, que existe
 // apenas enquanto este WebSocket estiver aberto.
 
-export type VoiceState = 'off' | 'starting' | 'idle' | 'listening' | 'thinking' | 'tool_call' | 'speaking';
-export type VoiceView = 'orb' | 'agents' | 'approvals';
+export type VoiceState = 'off' | 'starting' | 'idle' | 'standby' | 'listening' | 'thinking' | 'tool_call' | 'speaking';
+export type VoiceView = 'orb' | 'agents';
 
 export interface VoiceLine {
 	role: 'user' | 'assistant';
@@ -74,6 +74,7 @@ const ORB_STATE: Record<VoiceState, string> = {
 	off: 'idle',
 	starting: 'thinking',
 	idle: 'idle',
+	standby: 'idle',
 	listening: 'listening',
 	thinking: 'thinking',
 	tool_call: 'tool_call',
@@ -243,6 +244,7 @@ export const voiceStateLabel = (state: VoiceState, detail = ''): string =>
 		off: 'Desligado',
 		starting: 'Iniciando…',
 		idle: 'Pausado',
+		standby: 'Em espera: diga "Minerva"',
 		listening: 'Ouvindo',
 		thinking: detail || 'Pensando…',
 		tool_call: detail ? `Usando ${detail}` : 'Usando ferramenta',

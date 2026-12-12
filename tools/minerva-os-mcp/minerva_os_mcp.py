@@ -4,10 +4,9 @@
 Só biblioteca padrão (JSON-RPC 2.0 em linhas, como o cliente MCP do OpenJarvis fala).
 Ferramentas:
   media_control     Spotify/mídia via playerctl (tocar, pausar, próxima, volume, abrir URI)
-  ui_switch_view    troca a visualização do HUD do Modo Voz (orb, agents, approvals)
+  ui_switch_view    troca a visualização do HUD do Modo Voz (orb, agents)
   system_telemetry  CPU, memória e carga lidas de /proc
-  approval_queue    pede aprovação do Mestre antes de ações sensíveis; NÃO aprova nada
-                    (aprovar é exclusivo de um clique humano no HUD)
+  open_url, open_web_search, volume, lock_screen  ações do computador (minerva_voice/actions.py)
 Registro no OpenJarvis: ver tools/minerva-os-mcp/README.md.
 """
 
@@ -26,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 SERVER_INFO = {'name': 'minerva-os-mcp', 'version': '0.1.0'}
-VIEWS = ('orb', 'agents', 'approvals')
+VIEWS = ('orb', 'agents')
 _SPOTIFY_URI = re.compile(r'^(spotify:[a-z]+:[A-Za-z0-9]+|https://open\.spotify\.com/[a-z]+/[A-Za-z0-9]+(\?\S*)?)$')
 
 TOOLS = [
@@ -53,7 +52,7 @@ TOOLS = [
     },
     {
         'name': 'ui_switch_view',
-        'description': 'Troca a visualização do HUD do Modo Voz: orb (orbe), agents (registro) ou approvals (aprovações).',
+        'description': 'Troca a visualização do HUD do Modo Voz: orb (orbe) ou agents (registro).',
         'inputSchema': {
             'type': 'object',
             'properties': {'view': {'type': 'string', 'enum': list(VIEWS)}},
@@ -64,26 +63,6 @@ TOOLS = [
         'name': 'system_telemetry',
         'description': 'Uso de CPU, memória e carga do computador (lido de /proc).',
         'inputSchema': {'type': 'object', 'properties': {}},
-    },
-    {
-        'name': 'approval_queue',
-        'description': (
-            'Obrigatório antes de enviar mensagens, e-mails ou qualquer ação sensível em nome do Mestre. '
-            'action=request cria o pedido (kind, summary, payload) e mostra no HUD; action=status consulta '
-            'pelo id; action=list lista pendentes. Só prossiga com a ação quando status for "approved". '
-            'Esta ferramenta não aprova nada: quem aprova é o Mestre, clicando no HUD.'
-        ),
-        'inputSchema': {
-            'type': 'object',
-            'properties': {
-                'action': {'type': 'string', 'enum': ['request', 'status', 'list']},
-                'kind': {'type': 'string', 'description': 'Tipo: email, message, purchase, other…'},
-                'summary': {'type': 'string', 'description': 'O que será feito, em uma frase, para o Mestre ler.'},
-                'payload': {'type': 'object', 'description': 'Detalhes (destinatário, texto…).'},
-                'id': {'type': 'string'},
-            },
-            'required': ['action'],
-        },
     },
 ]
 
@@ -176,63 +155,32 @@ def system_telemetry(_args: dict) -> str:
     return json.dumps(t.sample(), ensure_ascii=False)
 
 
-# -- approval_queue -----------------------------------------------------------------------
-def _store():
-    try:
-        from openjarvis.tools.approval_store import ApprovalStore
-    except ImportError as exc:
-        raise ToolError('Fila de aprovações do OpenJarvis indisponível (rode com o venv do jarvis).') from exc
-    return ApprovalStore()
+# -- ações do computador (mesma lógica do Modo Voz: minerva_voice/actions.py) ------------------
+from minerva_voice import actions as _actions  # noqa: E402
+
+_ACTION_TOOLS = ('open_url', 'open_web_search', 'volume', 'lock_screen')
+TOOLS += [
+    {'name': d['name'], 'description': d['description'], 'inputSchema': _actions.json_schema(d)}
+    for d in _actions.TOOL_DECLARATIONS
+    if d['name'] in _ACTION_TOOLS
+]
 
 
-def approval_queue(args: dict) -> str:
-    action = args.get('action')
-    store = _store()
-    try:
-        if action == 'request':
-            summary = str(args.get('summary') or '').strip()
-            kind = re.sub(r'[^\w-]', '', str(args.get('kind') or 'other'))[:32] or 'other'
-            if not summary:
-                raise ToolError('summary é obrigatório: descreva a ação para o Mestre.')
-            payload = args.get('payload') if isinstance(args.get('payload'), dict) else {}
-            item = store.queue_action(
-                action_type=kind,
-                description=summary[:500],
-                payload=payload,
-                permission_key=f'minerva.{kind}',
-                tier='high',
-                ttl_hours=12,
-            )
-            send_to_voice({'cmd': 'view', 'view': 'approvals'})
-            return json.dumps({
-                'id': item.id,
-                'status': item.status,
-                'next': 'Diga ao Mestre que o pedido está no HUD (Aprovações) e aguarde. '
-                        'Só execute depois que approval_queue status retornar "approved".',
-            }, ensure_ascii=False)
-        if action == 'status':
-            item = store.get_action(str(args.get('id') or ''))
-            if item is None:
-                raise ToolError('Pedido não encontrado.')
-            return json.dumps({'id': item.id, 'status': item.status}, ensure_ascii=False)
-        if action == 'list':
-            store.expire_stale()
-            return json.dumps([
-                {'id': a.id, 'kind': a.action_type, 'summary': a.description, 'status': a.status}
-                for a in store.list_pending()
-            ], ensure_ascii=False)
-        raise ToolError(f'Ação desconhecida: {action}')
-    finally:
-        close = getattr(store, 'close', None)
-        if callable(close):
-            close()
+def _action_handler(name: str):
+    def run(args: dict) -> str:
+        result = _actions.run_tool(name, args)
+        if result.startswith('Erro:'):
+            raise ToolError(result[6:])
+        return result
+
+    return run
 
 
 HANDLERS = {
     'media_control': media_control,
     'ui_switch_view': ui_switch_view,
     'system_telemetry': system_telemetry,
-    'approval_queue': approval_queue,
+    **{name: _action_handler(name) for name in _ACTION_TOOLS},
 }
 
 

@@ -4,7 +4,6 @@
 
 	import JarvisOrb from '$lib/components/chat/MessageInput/JarvisOrb.svelte';
 	import AgentLog from '$lib/components/voice/AgentLog.svelte';
-	import ApprovalQueue from '$lib/components/voice/ApprovalQueue.svelte';
 	import {
 		VoiceLink,
 		voiceOrb,
@@ -25,8 +24,7 @@
 
 	const VIEWS: { id: VoiceView; label: string }[] = [
 		{ id: 'orb', label: 'Orbe' },
-		{ id: 'agents', label: 'Agentes' },
-		{ id: 'approvals', label: 'Aprovações' }
+		{ id: 'agents', label: 'Agentes' }
 	];
 
 	const setView = (view: VoiceView) => {
@@ -124,12 +122,8 @@
 	</header>
 
 	{#if s.view !== 'orb'}
-		<section class="panel" aria-label={s.view === 'agents' ? 'Agentes' : 'Aprovações'}>
-			{#if s.view === 'agents'}
-				<AgentLog logs={s.logs} />
-			{:else}
-				<ApprovalQueue active={s.view === 'approvals'} />
-			{/if}
+		<section class="panel" aria-label="Agentes">
+			<AgentLog logs={s.logs} />
 		</section>
 	{/if}
 
