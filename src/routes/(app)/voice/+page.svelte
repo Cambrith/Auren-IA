@@ -20,7 +20,6 @@
 	const ORB_FPS = { idle: 12, listening: 30, thinking: 30, tool_call: 30, speaking: 45 };
 
 	let typed = '';
-	let showVoices = false;
 
 	const VIEWS: { id: VoiceView; label: string }[] = [
 		{ id: 'orb', label: 'Orbe' },
@@ -30,12 +29,6 @@
 	const setView = (view: VoiceView) => {
 		voiceSession.update((s) => ({ ...s, view }));
 		link.send({ cmd: 'view', view });
-	};
-
-	const setVoice = (voiceId: string) => {
-		showVoices = false;
-		voiceSession.update((s) => ({ ...s, voice: voiceId }));
-		link.send({ cmd: 'voice', voice: voiceId });
 	};
 
 	const toggle = () => link.send({ cmd: 'toggle' });
@@ -59,8 +52,7 @@
 			return;
 		}
 		if (event.key === 'Escape') {
-			if (showVoices) showVoices = false;
-			else void leave();
+			void leave();
 		} else if (event.key === ' ') {
 			event.preventDefault();
 			toggle();
@@ -85,7 +77,6 @@
 	$: s = $voiceSession;
 	$: lastUser = [...s.transcript].reverse().find((l) => l.role === 'user')?.text ?? '';
 	$: lastReply = s.partial || ([...s.transcript].reverse().find((l) => l.role === 'assistant')?.text ?? '');
-	$: activeVoiceObj = s.voices.find((v) => v.id === s.voice) ?? s.voices[0] ?? null;
 </script>
 
 <svelte:head>
@@ -125,11 +116,6 @@
 		<section class="panel" aria-label="Agentes">
 			<AgentLog logs={s.logs} />
 		</section>
-	{/if}
-
-	{#if showVoices}
-		<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-		<div class="voice-backdrop" on:click={() => (showVoices = false)}></div>
 	{/if}
 
 	<footer class="dock">
@@ -185,52 +171,6 @@
 				{/if}
 			</form>
 
-			{#if s.voices.length > 0}
-				<div class="voice-menu-anchor">
-					{#if showVoices}
-						<div class="voice-menu" role="listbox" aria-label="Escolher voz da Minerva">
-							<div class="voice-menu-header">Voz da Minerva</div>
-							<div class="voice-menu-list">
-								{#each s.voices as v}
-									<button
-										type="button"
-										role="option"
-										aria-selected={v.id === s.voice}
-										class="voice-option"
-										class:selected={v.id === s.voice}
-										on:click={() => setVoice(v.id)}
-									>
-										<div class="voice-option-top">
-											<span class="voice-option-name">{v.label}</span>
-											{#if v.id === s.voice}
-												<svg class="voice-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-													<path d="M3.5 8.5 6.5 11.5 12.5 4.5" />
-												</svg>
-											{/if}
-										</div>
-										<span class="voice-option-desc">{v.detail}</span>
-									</button>
-								{/each}
-							</div>
-						</div>
-					{/if}
-
-					<button
-						type="button"
-						class="voice-trigger"
-						class:open={showVoices}
-						on:click={() => (showVoices = !showVoices)}
-						aria-expanded={showVoices}
-						aria-label="Selecionar voz da Minerva"
-						title="Trocar voz da Minerva"
-					>
-						<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-							<path d="M8 2.5v11M5 5v6M11 5v6M2.5 7v2M13.5 7v2" />
-						</svg>
-						<span>{activeVoiceObj?.label ?? 'Voz'}</span>
-					</button>
-				</div>
-			{/if}
 		</div>
 	</footer>
 </div>
@@ -363,11 +303,6 @@
 		background: rgb(8 13 23 / 0.76);
 		border: 1px solid rgb(148 163 184 / 0.14);
 		backdrop-filter: blur(10px);
-	}
-	.voice-backdrop {
-		position: fixed;
-		inset: 0;
-		z-index: 15;
 	}
 	.dock {
 		position: absolute;
@@ -523,106 +458,5 @@
 	.send-btn svg {
 		width: 14px;
 		height: 14px;
-	}
-	.voice-menu-anchor {
-		position: relative;
-		flex-shrink: 0;
-	}
-	.voice-trigger {
-		height: 40px;
-		display: inline-flex;
-		align-items: center;
-		gap: 0.45rem;
-		padding: 0 0.85rem;
-		border-radius: 13px;
-		font-size: 12.5px;
-		font-weight: 500;
-		color: rgb(226 232 240);
-		background: rgb(15 23 42 / 0.76);
-		border: 1px solid rgb(148 163 184 / 0.16);
-		backdrop-filter: blur(12px);
-		transition: border-color 0.15s, background 0.15s;
-	}
-	.voice-trigger:hover,
-	.voice-trigger.open {
-		border-color: rgb(56 189 248 / 0.45);
-		background: rgb(15 23 42 / 0.92);
-	}
-	.voice-trigger svg {
-		width: 14px;
-		height: 14px;
-		color: #7dd3fc;
-	}
-	.voice-menu {
-		position: absolute;
-		right: 0;
-		bottom: calc(100% + 0.6rem);
-		width: 18.5rem;
-		border-radius: 16px;
-		background: rgb(9 15 28 / 0.94);
-		border: 1px solid rgb(148 163 184 / 0.18);
-		backdrop-filter: blur(18px);
-		box-shadow: 0 20px 44px rgb(0 0 0 / 0.55);
-		overflow: hidden;
-	}
-	.voice-menu-header {
-		padding: 0.7rem 0.95rem 0.55rem;
-		font-size: 11px;
-		font-weight: 600;
-		letter-spacing: 0.08em;
-		text-transform: uppercase;
-		color: rgb(148 163 184 / 0.85);
-		border-bottom: 1px solid rgb(148 163 184 / 0.1);
-	}
-	.voice-menu-list {
-		max-height: 17.5rem;
-		overflow-y: auto;
-		padding: 0.35rem;
-		display: flex;
-		flex-direction: column;
-		gap: 0.15rem;
-		scrollbar-width: thin;
-		scrollbar-color: rgb(148 163 184 / 0.25) transparent;
-	}
-	.voice-option {
-		width: 100%;
-		text-align: left;
-		padding: 0.55rem 0.7rem;
-		border-radius: 10px;
-		display: flex;
-		flex-direction: column;
-		gap: 0.15rem;
-		transition: background 0.12s;
-	}
-	.voice-option:hover {
-		background: rgb(148 163 184 / 0.1);
-	}
-	.voice-option.selected {
-		background: rgb(56 189 248 / 0.14);
-	}
-	.voice-option-top {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 0.5rem;
-	}
-	.voice-option-name {
-		font-size: 13px;
-		font-weight: 500;
-		color: rgb(241 245 249);
-	}
-	.voice-option.selected .voice-option-name {
-		color: #bae6fd;
-	}
-	.voice-check {
-		width: 14px;
-		height: 14px;
-		color: #38bdf8;
-		flex-shrink: 0;
-	}
-	.voice-option-desc {
-		font-size: 11.5px;
-		line-height: 1.35;
-		color: rgb(148 163 184 / 0.85);
 	}
 </style>

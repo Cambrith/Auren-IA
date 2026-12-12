@@ -1,4 +1,4 @@
-"""Motor experimental: Gemini Live (áudio nativo, fala → fala por WebSocket).
+"""Motor da conversa: Gemini Live (áudio nativo, fala → fala por WebSocket).
 
 O microfone vai direto para o Gemini, que detecta o fim da fala, responde em áudio
 e chama ferramentas locais (`actions.TOOL_DECLARATIONS`). Pedidos que precisam da

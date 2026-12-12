@@ -1,4 +1,4 @@
-"""Testes do pipeline sem hardware: microfone, VAD, LLM e TTS falsos.
+"""Testes do pipeline sem hardware: microfone, VAD e Gemini Live falsos.
 
   python -m pytest minerva_voice/tests -q      (com o venv do Minerva-Assistente)
 """
@@ -17,7 +17,6 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'scripts'))
 
 from minerva_voice.audio import FRAME, analyze  # noqa: E402
-from minerva_voice.brain import SentenceSplitter, speakable  # noqa: E402
 from minerva_voice.config import Settings  # noqa: E402
 from minerva_voice.daemon import VoiceDaemon  # noqa: E402
 from minerva_voice.vad import Segmenter  # noqa: E402
@@ -41,19 +40,6 @@ def test_segmenter_drops_clicks_shorter_than_min_speech():
     out = [seg.push(frame, p) for p in [0.9, 0.9] + [0.0] * 15]
     assert all(u is None for u in out)
     assert not seg.in_speech
-
-
-def test_sentence_splitter_streams_sentences_and_merges_short_ones():
-    sp = SentenceSplitter(min_chars=20)
-    got = []
-    for chunk in ['Claro, Mestre. ', 'Abri o Spotify e coloquei ', 'a sua playlist. Mais algo?']:
-        got += sp.feed(chunk)
-    got += sp.flush()
-    assert got == ['Claro, Mestre. Abri o Spotify e coloquei a sua playlist.', 'Mais algo?']
-
-
-def test_speakable_strips_markdown_and_links():
-    assert speakable('**Pronto!** Veja [o site](https://x.y) em `código`.') == 'Pronto! Veja o site em código.'
 
 
 def test_analyze_silence_and_tone():
@@ -128,20 +114,6 @@ class FakeVAD:
 class FakeBrain:
     briefing = ''
 
-    def __init__(self, reply='Olá, Mestre. Tudo certo por aqui, pode falar.', tool=None):
-        self.reply, self.tool = reply, tool
-        self.asked = []
-
-    async def ask(self, text):
-        self.asked.append(text)
-        if self.tool:
-            yield {'type': 'tool', 'name': self.tool}
-        for word in self.reply.split(' '):
-            yield {'type': 'delta', 'text': word + ' '}
-
-    def remember(self, text, reply):
-        pass
-
     async def warm(self):
         pass
 
@@ -152,29 +124,15 @@ class FakeBrain:
         return True
 
 
-class FakeTTS:
-    backend = 'fake'
+def make_daemon(key='teste'):
+    d = VoiceDaemon(Settings(gemini_api_key=key), vad=FakeVAD())
+    d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
 
-    def warm(self):
-        pass
+    async def fake_live():  # sessão do Gemini Live falsa: só abre o microfone e escuta
+        await d.mic.start()
+        d.set_state('listening')
 
-    async def synthesize(self, text):
-        return np.ones(240, dtype=np.float32) * 0.1, 24000
-
-    async def stream(self, text, stop=None):
-        yield await self.synthesize(text)
-
-
-class FakeSTT:
-    backend = 'fake'
-
-    async def transcribe(self, audio):
-        return 'que horas são'
-
-
-def make_daemon(**brain_kw):
-    d = VoiceDaemon(Settings(silence_ms=96, min_speech_ms=64, quick_actions=False), vad=FakeVAD())
-    d.mic, d.player, d.brain, d.tts, d.stt = FakeMic(), FakePlayer(), FakeBrain(**brain_kw), FakeTTS(), FakeSTT()
+    d._listen_live = fake_live
     states = []
     original = d.set_state
 
@@ -213,45 +171,12 @@ def test_toggle_pauses_and_resumes_releasing_the_mic():
     run(go())
 
 
-def test_spoken_turn_goes_listening_thinking_speaking_listening():
+def test_without_google_key_it_says_so_instead_of_listening():
     async def go():
-        d, states = make_daemon()
+        d, _ = make_daemon(key='')
         await d.listen()
-        speech = np.full(FRAME, 0.9, dtype=np.float32)
-        silence = np.zeros(FRAME, dtype=np.float32)
-        for frame in [speech] * 4 + [silence] * 6:
-            d.mic.queue.put_nowait(frame)
-        await wait_for(lambda: len(d.transcript) == 2 and d.state == 'listening')
-        assert d.brain.asked == ['que horas são']
-        assert states[:4] == ['listening', 'thinking', 'speaking', 'listening']
-        assert d.player.played, 'deveria ter falado'
-        assert d.mic.open and d.mic.starts == 2  # microfone fechado no turno e reaberto depois
-        await d.stop_mic()
-
-    run(go())
-
-
-def test_tool_call_state_is_reported():
-    async def go():
-        d, states = make_daemon(tool='media_control')
-        await d.command({'cmd': 'text', 'text': 'toca música'})
-        await wait_for(lambda: d.state == 'listening' and len(d.transcript) == 2)
-        assert 'tool_call' in states
-        await d.stop_mic()
-
-    run(go())
-
-
-def test_toggle_while_speaking_interrupts_and_listens_again():
-    async def go():
-        d, states = make_daemon()
-        d.player = FakePlayer(delay=5)  # fala "longa"
-        await d.command({'cmd': 'text', 'text': 'conte uma história'})
-        await wait_for(lambda: d.state == 'speaking')
-        await d.command({'cmd': 'toggle'})
-        assert d.state == 'listening' and d.mic.open
-        assert d.turn_task is None
-        await d.stop_mic()
+        assert d.state == 'idle' and not d.mic.open
+        assert any('chave do Google' in l['msg'] for l in d.logs)
 
     run(go())
 
@@ -278,54 +203,7 @@ def test_invalid_commands_are_ignored(payload):
     run(go())
 
 
-def test_deliberate_mic_stop_is_not_reported_as_failure():
-    async def go():
-        d, _ = make_daemon()
-        await d.listen()
-        await d.command({'cmd': 'text', 'text': 'oi'})
-        await wait_for(lambda: d.state == 'listening' and len(d.transcript) == 2)
-        assert not [l for l in d.logs if l['level'] == 'error']
-        await d.stop_mic()
-
-    run(go())
-
-
-def test_agent_tool_events_drive_tool_call_state_only_during_a_turn():
-    async def go():
-        d, states = make_daemon()
-        d._on_agent_event({'type': 'tool_call_start', 'data': {'tool': 'media_control'}})
-        assert d.state == 'starting'  # fora de turno: ignorado
-        d.turn_task = asyncio.get_running_loop().create_future()
-        d.state = 'thinking'
-        d._on_agent_event({'type': 'tool_call_start', 'data': {'tool': 'media_control'}})
-        assert (d.state, d.detail) == ('tool_call', 'media_control')
-        d._on_agent_event({'type': 'tool_call_end', 'data': {'tool': 'media_control', 'success': True, 'latency': 0.12}})
-        assert d.state == 'thinking'
-        assert any('media_control: ok em 120 ms' in l['msg'] for l in d.logs)
-        d.turn_task.cancel()
-
-    run(go())
-
-
-def test_quick_action_runs_without_asking_the_brain(monkeypatch):
-    from minerva_voice import actions
-
-    monkeypatch.setattr(actions, 'quick_intent', lambda text: 'Abrindo Firefox.' if 'firefox' in text else None)
-
-    async def go():
-        d, states = make_daemon()
-        d.s.quick_actions = True
-        await d.command({'cmd': 'text', 'text': 'abre o firefox'})
-        await wait_for(lambda: d.state == 'listening' and len(d.transcript) == 2)
-        assert d.brain.asked == []
-        assert d.transcript[-1]['text'] == 'Abrindo Firefox.'
-        assert d.player.played
-        await d.stop_mic()
-
-    run(go())
-
-
-def test_open_intents_are_recognised(monkeypatch):
+def test_open_app_finds_apps_by_name_and_keyword(monkeypatch):
     from minerva_voice import actions
 
     launched = []
@@ -335,13 +213,12 @@ def test_open_intents_are_recognised(monkeypatch):
                         keywords=['navegador', 'internet'])]
     monkeypatch.setattr(actions, 'list_apps', lambda: fake)
     monkeypatch.setattr(actions, '_default_browser', lambda: 'firefox.desktop')
-    assert actions.quick_intent('Minerva, abre o Firefox') == 'Abrindo Firefox.'
-    assert actions.quick_intent('abre o terminal') == 'Abrindo Konsole.'
-    assert actions.quick_intent('abre o navegador') == 'Abrindo Firefox.'
-    assert actions.quick_intent('abre o youtube') == 'Abrindo Youtube.'
-    assert actions.quick_intent('qual a previsão do tempo') is None
-    assert actions.quick_intent('abre o firefox e pesquisa gatos') is None
-    assert [a[0] for a in launched] == ['gtk-launch', 'gtk-launch', 'gtk-launch', 'xdg-open']
+    assert actions.open_app('Firefox') == 'Abrindo Firefox.'
+    assert actions.open_app('terminal') == 'Abrindo Konsole.'
+    assert actions.open_app('navegador') == 'Abrindo Firefox.'
+    with pytest.raises(actions.ActionError):
+        actions.open_app('previsão do tempo')
+    assert [a[0] for a in launched] == ['gtk-launch', 'gtk-launch', 'gtk-launch']
 
 
 def test_wake_word_needs_the_name_at_the_start():

@@ -1,7 +1,6 @@
 """Ações rápidas no computador: abrir apps e sites, mídia, volume e bloquear a tela.
 
-Usado em três lugares, com a mesma lógica:
-  * atalho de intenção do Modo Voz (`quick_intent`): "abre o Firefox" roda na hora, sem LLM;
+Usado em dois lugares, com a mesma lógica:
   * ferramentas do Gemini Live (`TOOL_DECLARATIONS` / `run_tool`);
   * servidor MCP `minerva-os` (o cérebro do OpenJarvis também pode chamar).
 
@@ -368,74 +367,6 @@ def run_command(command: str, timeout: float = 60) -> str:
     return f'código {res.returncode}\n{out}' if out else f'código {res.returncode} (sem saída)'
 
 
-# -- intenção rápida (sem LLM) ---------------------------------------------------------------------
-
-_WAKE = r'^(?:ok\s+|ei\s+|oi\s+)?(?:minerva\s*)?'
-_OPEN = re.compile(
-    _WAKE + r'(?:por favor\s+)?(?:abr[ae]|abrir|abra|inici[ae]|iniciar|execut[ae]|executar|lanc[ae]|liga|ligue)'
-    r'\s+(?:pra mim\s+|para mim\s+)?(.+?)(?:\s+(?:pra mim|para mim|por favor))?$'
-)
-_SEARCH = re.compile(_WAKE + r'(?:pesquis[ae]|procur[ae]|busc[ae]|googl[ae])\s+(?:por\s+|sobre\s+|no google\s+)?(.+)$')
-_MEDIA = [
-    (re.compile(_WAKE + r'(?:pausa|pause|pausar|para|pare)\s+(?:a\s+)?(?:musica|som|video|spotify)$'), 'pause'),
-    (re.compile(_WAKE + r'(?:toca|toque|tocar|continua|continue|volta a tocar|play)(?:\s+(?:a\s+)?(?:musica|som|spotify))?$'), 'play'),
-    (re.compile(_WAKE + r'(?:proxima|pula|pule|passa|avanca)(?:\s+(?:a\s+)?(?:musica|faixa))?$'), 'next'),
-    (re.compile(_WAKE + r'(?:volta|anterior|musica anterior|faixa anterior)(?:\s+(?:a\s+)?(?:musica|faixa))?$'), 'previous'),
-]
-_VOL_UP = re.compile(_WAKE + r'(?:aumenta|aumente|sobe|suba)\s+(?:o\s+)?(?:volume|som)(?:\s+(?:em\s+)?(\d{1,3}))?')
-_VOL_DOWN = re.compile(_WAKE + r'(?:abaixa|abaixe|diminui|diminua|baixa|baixe)\s+(?:o\s+)?(?:volume|som)(?:\s+(?:em\s+)?(\d{1,3}))?')
-_VOL_SET = re.compile(_WAKE + r'(?:coloca|coloque|poe|ponha|deixa|deixe)\s+(?:o\s+)?volume\s+(?:em|no|a)\s+(\d{1,3})')
-_MUTE = re.compile(_WAKE + r'(?:muta|mute|silencia|silencie|tira o som|desliga o som)$')
-_UNMUTE = re.compile(_WAKE + r'(?:desmuta|desmute|liga o som|volta o som)$')
-_LOCK = re.compile(_WAKE + r'(?:bloqueia|bloqueie|trava|trave)\s+(?:a\s+)?(?:tela|computador|pc)$')
-
-
-def quick_intent(text: str) -> str | None:
-    """Executa comandos simples na hora e devolve a frase a falar; None = não é comando simples.
-
-    Só age quando tem certeza (app achado com nota alta, site conhecido…). Qualquer dúvida
-    vai para o cérebro normal, que tem as mesmas ferramentas.
-    """
-    q = norm(text).strip(' .!?')
-    if not q or len(q) > 90:
-        return None
-    try:
-        for rx, action in _MEDIA:
-            if rx.match(q):
-                return media(action)
-        if m := _VOL_SET.match(q):
-            return volume('set', int(m.group(1)))
-        if m := _VOL_UP.match(q):
-            return volume('up', int(m.group(1)) if m.group(1) else None)
-        if m := _VOL_DOWN.match(q):
-            return volume('down', int(m.group(1)) if m.group(1) else None)
-        if _MUTE.match(q):
-            return volume('mute')
-        if _UNMUTE.match(q):
-            return volume('unmute')
-        if _LOCK.match(q):
-            return lock_screen()
-        if m := _SEARCH.match(q):
-            return web_search(m.group(1))
-        if m := _OPEN.match(q):
-            target = m.group(1).strip()
-            if ' e ' in f' {target} ' or len(target.split()) > 5:
-                return None  # pedido composto: deixa o cérebro planejar
-            site = resolve_site(target)
-            app, score = find_app(target)
-            if app is not None and score >= 0.85:
-                return open_app(target)
-            if site:
-                return open_url(site)
-            if app is not None and score >= 0.78:
-                return open_app(target)
-    except ActionError as exc:
-        return str(exc)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return None
-
-
 # -- ferramentas (Gemini Live e MCP) -----------------------------------------------------------------
 
 TOOL_DECLARATIONS = [
@@ -541,4 +472,4 @@ def json_schema(decl: dict) -> dict:
     return conv(decl.get('parameters') or {'type': 'OBJECT', 'properties': {}})
 
 
-__all__ = ['quick_intent', 'run_tool', 'TOOL_DECLARATIONS', 'find_app', 'list_apps', 'json_schema']
+__all__ = ['run_tool', 'TOOL_DECLARATIONS', 'find_app', 'list_apps', 'json_schema']

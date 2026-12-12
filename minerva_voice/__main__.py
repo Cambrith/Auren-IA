@@ -10,7 +10,7 @@ from minerva_voice.daemon import VoiceDaemon
 def main() -> None:
     logging.basicConfig(level=logging.WARNING, format='%(levelname)s %(name)s: %(message)s')
     settings = load_settings()
-    print(f'Minerva Voz: STT={settings.stt} TTS={settings.tts} socket={settings.socket_path}', flush=True)
+    print(f'Minerva Voz: Gemini Live ({settings.live_model}, voz {settings.live_voice}) socket={settings.socket_path}', flush=True)
     asyncio.run(VoiceDaemon(settings).run())
 
 

@@ -535,8 +535,6 @@ class Hud(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
 
         self.state = 'offline'
-        self.engine = 'local'
-        self.engines: list[dict] = []
         self.wake = False
         self.want_listen = False
         self.started_unit_at = 0.0
@@ -584,18 +582,6 @@ class Hud(QWidget):
 
         self.options = QFrame()
         self.options.setStyleSheet('QFrame{background:transparent;}')
-        seg = QFrame()
-        seg.setObjectName('seg')
-        seg.setStyleSheet('#seg{background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.07); border-radius:12px;}')
-        seg_l = QHBoxLayout(seg)
-        seg_l.setContentsMargins(3, 3, 3, 3)
-        seg_l.setSpacing(2)
-        self.opt_natural = self._pill('Voz natural', checkable=True, tip='Mais expressiva; usa a internet')
-        self.opt_private = self._pill('Voz privada', checkable=True, tip='Roda só no seu computador')
-        self.opt_natural.clicked.connect(lambda: self._choose_engine('gemini'))
-        self.opt_private.clicked.connect(lambda: self._choose_engine('local'))
-        seg_l.addWidget(self.opt_natural)
-        seg_l.addWidget(self.opt_private)
         self.opt_copy = self._pill('Copiar')
         self.opt_copy.clicked.connect(self._copy)
         self.opt_full = self._pill('Abrir Minerva')
@@ -603,7 +589,6 @@ class Hud(QWidget):
         opt_l = QHBoxLayout(self.options)
         opt_l.setContentsMargins(0, 0, 0, 0)
         opt_l.setSpacing(6)
-        opt_l.addWidget(seg)
         opt_l.addStretch(1)
         opt_l.addWidget(self.opt_copy)
         opt_l.addWidget(self.opt_full)
@@ -747,6 +732,9 @@ class Hud(QWidget):
         self.move(anchor.x() - w + 1, anchor.y() - h + 1)
         self._placing = False
         # só o orbe e o cartão recebem cliques; o resto deixa passar para as janelas de baixo
+        if getattr(self, 'tucked', False) and not show:
+            self.setMask(QRegion(0, 0, 1, 1))  # escondido: os cliques passam direto
+            return
         region = QRegion(self.orb.geometry().adjusted(6, 6, -6, -6), QRegion.RegionType.Ellipse)
         if show:
             region += QRegion(self.bubble.geometry().adjusted(-4, -4, 4, 8))
@@ -798,6 +786,10 @@ class Hud(QWidget):
 
     # -- mouse: clique no orbe atende; arrastar move ---------------------------------------
     def mousePressEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.RightButton and self.orb.geometry().contains(ev.position().toPoint()):
+            self.tuck()  # botão direito: some do canto (volta pelo atalho ou dizendo "Minerva")
+            ev.accept()
+            return
         if ev.button() == Qt.MouseButton.LeftButton:
             self.press_at = ev.position().toPoint()
             ev.accept()
@@ -850,11 +842,6 @@ class Hud(QWidget):
         )
         return b
 
-    def _choose_engine(self, engine: str) -> None:
-        if engine != self.engine:
-            self._cmd({'cmd': 'engine', 'engine': engine})
-        self._refresh_options()
-
     # -- ciclo ----------------------------------------------------------------------------------
     def summon(self) -> None:
         """Atalho ou clique no orbe."""
@@ -864,6 +851,7 @@ class Hud(QWidget):
         if self.state == 'listening':
             self.dismiss()
             return
+        self._untuck()
         self._follow_user()
         self.reply = ''
         self.user.hide()
@@ -875,6 +863,41 @@ class Hud(QWidget):
         else:
             self.want_listen = True
             self._try_connect()
+
+    def above_fullscreen(self) -> None:
+        """Põe a janela na camada de avisos críticos do KWin, acima de jogos e vídeos em tela cheia.
+
+        O KWin só lê o tipo da janela quando ela aparece; por isso a janela é escondida e mostrada
+        de novo depois de trocar o tipo.
+        """
+        wid = str(int(self.winId()))
+        try:
+            subprocess.run(['xdotool', 'windowunmap', '--sync', wid], timeout=2, check=False)
+            subprocess.run(
+                ['xprop', '-id', wid, '-f', '_NET_WM_WINDOW_TYPE', '32a', '-set',
+                 '_NET_WM_WINDOW_TYPE', '_KDE_NET_WM_WINDOW_TYPE_CRITICAL_NOTIFICATION'],
+                timeout=2, check=False,
+            )
+            subprocess.run(['xdotool', 'windowmap', '--sync', wid], timeout=2, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass  # sem xdotool/xprop: continua como janela "sempre no topo"
+        self._relayout()
+
+    def tuck(self) -> None:
+        """Tira o orbe da tela; ela continua esperando pelo nome e pelo atalho."""
+        if self.bubble.isVisible():
+            self.dismiss()
+        self.tucked = True
+        self.orb.hide()
+        self.orb.timer.stop()
+        self._relayout()
+
+    def _untuck(self) -> None:
+        if getattr(self, 'tucked', False):
+            self.tucked = False
+            self.orb.show()
+            self.orb.timer.start()
+            self._relayout()
 
     def open_text(self) -> None:
         """Clique no orbe: abre o cartão já com o campo de texto (sem depender do microfone)."""
@@ -949,7 +972,6 @@ class Hud(QWidget):
         t = ev.get('t')
         if t == 'snapshot':
             self.wake = bool(ev.get('wake'))
-            self._set_engine(ev.get('engine', 'local'), ev.get('engines') or self.engines)
             self._set_state(ev.get('state', 'idle'))
             if self.want_listen:
                 self.want_listen = False
@@ -959,6 +981,7 @@ class Hud(QWidget):
         elif t == 'wake':
             self.reply = ''
             self.user.hide()
+            self._untuck()
             self._follow_user()
             self.answer.setText('Pode falar, Mestre.')
             self._hide_input()
@@ -991,10 +1014,8 @@ class Hud(QWidget):
         elif t == 'reply_done':
             self.reply = ev.get('text', self.reply)
             self._show_answer(self.reply)
-        elif t == 'engine':
-            self._set_engine(ev.get('engine', 'local'), self.engines)
         elif t == 'error':
-            self._show_answer('Desculpe, Mestre, não consegui agora. Pode repetir?')
+            self._show_answer(ev.get('msg') or 'Desculpe, Mestre, não consegui agora. Pode repetir?')
 
     def _set_state(self, state: str) -> None:
         if not state:
@@ -1016,12 +1037,6 @@ class Hud(QWidget):
             self._unfold()
         elif prev in ACTIVE and self.bubble.isVisible():
             self.fade.start(6000)  # deixa a última resposta à vista por alguns segundos
-
-    def _set_engine(self, engine: str, engines: list[dict]) -> None:
-        self.engine = engine
-        self.engines = engines
-        if self.options.isVisible():
-            self._refresh_options()
 
     # -- ações ----------------------------------------------------------------------------------
     def _toggle_mic(self) -> None:
@@ -1059,10 +1074,6 @@ class Hud(QWidget):
         self._unfold()
 
     def _refresh_options(self) -> None:
-        gem_ok = any(e.get('id') == 'gemini' and e.get('available') for e in self.engines)
-        self.opt_natural.setEnabled(gem_ok)
-        self.opt_natural.setChecked(self.engine == 'gemini')
-        self.opt_private.setChecked(self.engine == 'local')
         self.opt_copy.setEnabled(bool(self.reply.strip()))
 
     def _copy(self) -> None:
@@ -1118,6 +1129,7 @@ def main() -> int:
 
     server.newConnection.connect(on_conn)
     hud.show()
+    QTimer.singleShot(300, hud.above_fullscreen)
     if '--background' not in sys.argv:
         hud.summon()
     return app.exec()

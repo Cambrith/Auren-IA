@@ -22,65 +22,6 @@ _SENTENCE_END = re.compile(r'(?<=[.!?…:;])\s+|\n+')
 _MARKDOWN = re.compile(r'[*_`#>|]+')
 
 
-def speakable(text: str) -> str:
-    text = _MARKDOWN.sub('', text)
-    text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', text)  # links → só o texto
-    text = re.sub(r'https?://\S+', '', text)
-    return re.sub(r'\s+', ' ', text).strip()
-
-
-class SentenceSplitter:
-    """Recebe pedaços de texto e entrega frases completas para a voz começar cedo."""
-
-    def __init__(self, min_chars: int = 24, first_min_chars: int = 12) -> None:
-        self.buf = ''
-        self.min_chars = min_chars
-        self.first_min_chars = first_min_chars
-        self.emitted = False
-
-    def _early_clause(self) -> str | None:
-        """Antes da 1ª frase sair, corta na primeira vírgula/dois-pontos: a voz começa antes."""
-        for m in re.finditer(r'[,;:—] ', self.buf):
-            if m.start() >= self.first_min_chars:
-                head = self.buf[: m.end()].strip()
-                self.buf = self.buf[m.end() :]
-                return head
-        return None
-
-    def feed(self, delta: str) -> list[str]:
-        out = self._feed(delta)
-        if out:
-            self.emitted = True
-        return out
-
-    def _feed(self, delta: str) -> list[str]:
-        self.buf += delta
-        out: list[str] = []
-        if not self.emitted and not _SENTENCE_END.search(self.buf):
-            clause = self._early_clause()
-            if clause:
-                return [clause]
-        while True:
-            m = _SENTENCE_END.search(self.buf)
-            if not m:
-                break
-            head, tail = self.buf[: m.start()].strip(), self.buf[m.end() :]
-            if len(head) < self.min_chars and not self.buf[m.start() :].lstrip(' ').startswith('\n'):
-                # Frase curta demais ("Claro, Mestre.") junta com a próxima: espera mais texto.
-                nxt = _SENTENCE_END.search(self.buf, m.end())
-                if not nxt:
-                    break
-                head, tail = self.buf[: nxt.start()].strip(), self.buf[nxt.end() :]
-            if head:
-                out.append(head)
-            self.buf = tail
-        return out
-
-    def flush(self) -> list[str]:
-        rest, self.buf = self.buf.strip(), ''
-        return [rest] if rest else []
-
-
 class Brain:
     def __init__(self, settings: Settings) -> None:
         self.s = settings
@@ -114,10 +55,6 @@ class Brain:
             return resp.status_code == 200
         except httpx.HTTPError:
             return False
-
-    def remember(self, text: str, reply: str) -> None:
-        """Registra um turno resolvido sem o LLM (ação rápida), para o contexto seguir coerente."""
-        self.history += [{'role': 'user', 'content': text}, {'role': 'assistant', 'content': reply}]
 
     async def warm(self) -> None:
         """Pedido mínimo descartável: o OpenJarvis carrega agente e conexões antes da 1ª pergunta."""

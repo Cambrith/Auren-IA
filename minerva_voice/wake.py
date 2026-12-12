@@ -30,24 +30,35 @@ def _norm(text: str) -> list[str]:
     return re.findall(r"[a-z]+", text)
 
 
-def _is_name(word: str, words: tuple[str, ...]) -> bool:
+def _is_name(word: str, words: tuple[str, ...], cutoff: float = 0.84) -> bool:
     if word in _KNOWN or any(word == w for w in words):
         return True
     if word.startswith('a') and word[1:] in _KNOWN:  # "Aminerva" (artigo grudado)
         return True
-    return any(difflib.SequenceMatcher(None, word, w).ratio() >= 0.84 for w in words)
+    return any(difflib.SequenceMatcher(None, word, w).ratio() >= cutoff for w in words)
+
+
+def _lead_ok(tokens: list[str]) -> bool:
+    """O que vem antes do nome só pode ser chamamento curto ("ei", "ok", "oi"…), do jeito que o
+    Whisper escreve: "Em Minerva", "Vem Minerva", "O que é Minerva" (= "Ok Minerva")."""
+    return all(t in _LEADING or len(t) <= 3 for t in tokens)
 
 
 def match(text: str, words: tuple[str, ...] = ('minerva',)) -> tuple[bool, str]:
     """(acordou?, resto da frase). O nome precisa vir no começo: "Minerva…", "Ei, Minerva…"."""
     tokens = _norm(text)
-    for i, tok in enumerate(tokens[:3]):
+    raw = re.split(r'\s+', text.strip())
+    for i, tok in enumerate(tokens[:4]):
+        if not _lead_ok(tokens[:i]):
+            break
+        span = 0
         if _is_name(tok, words):
-            if any(t not in _LEADING for t in tokens[:i]):
-                return False, ''
+            span = 1
+        elif i + 1 < len(tokens) and _is_name(tok + tokens[i + 1], words, 0.8):
+            span = 2  # nome partido em duas palavras: "Mi nerva", "Me enerva"
+        if span:
             # recupera o resto com a pontuação original, a partir da palavra seguinte ao nome
-            raw = re.split(r'\s+', text.strip())
-            rest = ' '.join(raw[i + 1:]).lstrip(' ,.!?;:-') if len(raw) > i + 1 else ''
+            rest = ' '.join(raw[i + span:]).lstrip(' ,.!?;:-') if len(raw) > i + span else ''
             return True, rest.strip()
     return False, ''
 
