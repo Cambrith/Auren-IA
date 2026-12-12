@@ -11,6 +11,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import time
 import os
 from pathlib import Path
 
@@ -70,6 +71,7 @@ class ComputerUse:
         self._id = 0
         self._snapshot: str | None = None  # árvore da última olhada (os números dos elementos vêm dela)
         self._names: dict[int, str] = {}  # número → nome do elemento, para dizer onde clicou
+        self._last_click: tuple = (None, 0.0)  # (o quê, quando): evita o mesmo clique repetido sem querer
         self._target: dict = {}  # janela em foco na última olhada (o OCR e os cliques por texto leem só ela)
 
     async def _start(self) -> None:
@@ -240,6 +242,11 @@ class ComputerUse:
     async def click(self, element: int | None = None, text: str = '', x: float | None = None,
                     y: float | None = None, button: str = 'left', double: bool = False,
                     occurrence: int | None = None) -> str:
+        key = (element, text, x, y, button, double, occurrence)
+        now = time.monotonic()
+        if self._last_click[0] == key and now - self._last_click[1] < 3:
+            return 'Esse clique acabou de ser feito; não repeti. Para clique duplo, use duplo.'
+        self._last_click = (key, now)
         args: dict = {'button': button} if button and button != 'left' else {}
         if double:
             args['click_count'] = 2
