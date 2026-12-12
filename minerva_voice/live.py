@@ -258,6 +258,7 @@ class GeminiLive:
         self.reply_text = ''
         self._finalize: asyncio.TimerHandle | None = None
         self._off_task: asyncio.Task | None = None
+        self._tool_task: asyncio.Task | None = None  # ferramenta em andamento (roda fora do laço de leitura)
         self._images: list[str] = []  # capturas da última ferramenta, a anexar na resposta
         self._looked = self._acted = self._nudged = False  # olhou a tela / agiu nela / já foi cobrada
         self._seg = 0  # trecho da fala: muda quando o resultado de uma ferramenta volta ao Gemini
@@ -340,6 +341,8 @@ class GeminiLive:
                     await self._on_message(json.loads(raw))
             finally:
                 sender.cancel()
+                if self._tool_task is not None:
+                    self._tool_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await sender
                 await self._end_playback(cancel=True)
@@ -368,7 +371,26 @@ class GeminiLive:
     # -- mensagens do servidor ------------------------------------------------------------
     async def _on_message(self, msg: dict) -> None:
         if 'toolCall' in msg:
-            await self._tools(msg['toolCall'].get('functionCalls') or [])
+            # a ferramenta roda à parte: o resto da fala de antes dela (que ainda pode estar chegando)
+            # continua sendo lido e tocado. Antes, uma olhada de 10 s calava a frase no meio.
+            calls, prev = msg['toolCall'].get('functionCalls') or [], self._tool_task
+
+            async def run() -> None:
+                if prev is not None:
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        await prev
+                try:
+                    await self._tools(calls)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.d.log('error', f'Ferramenta falhou: {exc!r}')
+
+            self._tool_task = asyncio.create_task(run())
+            return
+        if 'toolCallCancellation' in msg and self._tool_task is not None:
+            self._tool_task.cancel()  # o Mestre interrompeu: a resposta dessa ferramenta não vale mais
+            self._tool_task = None
             return
         if 'goAway' in msg:
             self.d.log('warn', 'Gemini Live vai encerrar a sessão em breve (limite de tempo).')
@@ -529,6 +551,8 @@ class GeminiLive:
             self._reply_entry['text'] = reply
         lead = len(self.reply_text) - len(self.reply_text.lstrip())
         self.d.emit({'t': 'reply_done', 'text': reply, 'breaks': [b - lead for b in self._breaks if b > lead]})
+        if self._tool_task is not None and not self._tool_task.done():
+            return  # a ferramenta ainda está rodando: cobrar agora atropelaria a resposta dela
         asked = (self._user_entry or {}).get('text', '')
         if not self._looked and not self._nudged and _SCREEN_ASK.search(asked):
             # pedido sobre a tela respondido sem olhar agora (com uma olhada antiga, ou de cabeça)
@@ -571,6 +595,8 @@ class GeminiLive:
             elif name == 'desligar_minerva':
                 result = 'Encerrando. Diga só "Tá bem, encerrando." e nada mais.'
                 self._off_task = asyncio.create_task(self._off_after_reply())
+            elif name == 'open_app' and (front := await self._bring_front(str(args.get('name') or ''))):
+                result = front
             else:
                 result = await asyncio.to_thread(actions.run_tool, name, args)
             self.d.log('info', f'Ferramenta {name}: {result[:80]} ({int((time.monotonic() - t) * 1000)} ms)')
@@ -617,6 +643,17 @@ class GeminiLive:
         if name == 'janelas':
             return await c.focus(str(a['focar'])) if a.get('focar') else await c.windows()
         return 'Ferramenta desconhecida.'
+
+    async def _bring_front(self, name: str) -> str:
+        """App já aberto: traz a janela dele para a frente em vez de abrir outra (cada "abra"
+        criava uma janela nova do mesmo app, e ela se perdia entre as cópias)."""
+        app, score = await asyncio.to_thread(actions.find_app, name)
+        if app is None or score < 0.72 or not app.wm_class:
+            return ''
+        res, _ = await self.d.computer.call('activate_window', {'wm_class': app.wm_class})
+        if res.startswith('Erro') or '"ok":false' in res.replace(' ', ''):
+            return ''
+        return f'{app.name} já estava aberto: trouxe a janela para a frente.'
 
     async def _computer(self, tool: str, raw) -> str:
         if not tool:

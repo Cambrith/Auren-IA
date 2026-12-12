@@ -13,6 +13,7 @@ import contextlib
 import json
 import time
 import os
+import signal
 from pathlib import Path
 
 _LOCAL = Path.home() / '.local/share/computer-use-linux-cambrith'
@@ -70,6 +71,12 @@ def _outcome(res: str, ok: str) -> str:
     return ok
 
 
+def _head(text: str) -> str:
+    """As primeiras palavras do texto (o que dá para achar na tela por OCR)."""
+    words = text.split()
+    return ' '.join(words[:4])[:40]
+
+
 def available() -> bool:
     return os.access(BIN, os.X_OK)
 
@@ -84,7 +91,9 @@ class ComputerUse:
         self._id = 0
         self._snapshot: str | None = None  # árvore da última olhada (os números dos elementos vêm dela)
         self._names: dict[int, str] = {}  # número → nome do elemento, para dizer onde clicou
-        self._last_click: tuple = (None, 0.0)  # (o quê, quando): evita o mesmo clique repetido sem querer
+        self._roles: dict[int, tuple[str, str]] = {}  # número → (papel, nome), para reachá-lo noutra leitura
+        self._last_click: tuple = (None, 0.0)
+        self._point: tuple[int, int] | None = None  # onde foi o último clique (para conferir ali perto)  # (o quê, quando): evita o mesmo clique repetido sem querer
         self._target: dict = {}
         self._shown = False  # o contorno e o cursor da Minerva podem estar na tela
         self._last_window: dict = {}  # última janela real em uso pelo Mestre (não o cartão da Minerva)  # janela em foco na última olhada (o OCR e os cliques por texto leem só ela)
@@ -94,6 +103,9 @@ class ComputerUse:
             **os.environ,
             'COMPUTER_USE_LINUX_AGENT_NAME': 'Minerva',
             'COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP': '1',
+            # o OCR abre vários tesseract de uma vez; com várias threads cada, a máquina inteira
+            # engasgava (carga 35 em 8 núcleos) e a voz da Minerva picotava junto
+            'OMP_THREAD_LIMIT': '1',
         }
         if os.access(INDICATOR, os.X_OK):
             env['COMPUTER_USE_LINUX_INDICATOR_BIN'] = INDICATOR
@@ -105,7 +117,11 @@ class ComputerUse:
             stderr=asyncio.subprocess.DEVNULL,
             env=env,
             limit=64 << 20,  # capturas de tela vêm inteiras numa linha
+            start_new_session=True,  # grupo próprio: fechar o servidor fecha os OCRs dele junto
         )
+        with contextlib.suppress(OSError):
+            # prioridade baixa (vale para os tesseract que ele abrir): a voz vem antes da olhada
+            os.setpriority(os.PRIO_PROCESS, self.proc.pid, 10)
         self._reader = asyncio.create_task(self._read_loop(self.proc))
         await self._rpc('initialize', {
             'protocolVersion': '2025-06-18',
@@ -210,17 +226,19 @@ class ComputerUse:
                     'Não suponha: descreva só o que a imagem mostra, ou olhe uma janela específica com '
                     f'ver_tela(janela=…). Janelas abertas:\n{rows}'), images[-1:]
         # elementos e texto (OCR) ao mesmo tempo: a olhada leva o tempo da mais lenta, não a soma.
-        # 400 nós bastam para a parte visível e cortam a leitura da árvore de ~8 s para ~3 s no Chrome
+        # Sem limite de nós além do padrão: com 400, campos do fim da página (como o prompt do
+        # AI Studio) ficavam de fora e ela não os achava
         tree_raw, ocr_raw = await asyncio.gather(
             self.call('get_app_state', {
                 **target, 'interactive_only': True, 'tree_detail': 'minimal',
-                'max_tree_bytes': 32000, 'include_screenshot': False, 'max_nodes': 400,
+                'max_tree_bytes': 32000, 'include_screenshot': False,
             }, limit=None),
             self.call('find_text', {**target, 'max_results': 150}, limit=None),
         )
         tree = _json(tree_raw)
         self._snapshot = tree.get('snapshot_id')
         self._names = {}
+        self._roles = {}
         lines = []
         for node in tree.get('accessibility_tree') or []:
             line = self._describe(node)
@@ -299,6 +317,7 @@ class ComputerUse:
             return f'  texto: {text[:90]}' if len(text) > 2 else ''
         label = name or text
         self._names[idx] = label[:60]
+        self._roles[idx] = (role, name)
         kind = _ROLES.get(role, role)
         states = [_STATES[x] for x in node.get('states') or [] if x in _STATES]
         value = node.get('value')
@@ -321,11 +340,21 @@ class ComputerUse:
                 return 'Olhe a tela (ver_tela) antes de clicar por número.'
             ref = {'element_index': int(element), 'snapshot_id': self._snapshot}
             res, _ = await self.call('click', {**args, **ref})
-            if res.startswith('Erro') and not args:
-                # alguns apps (Firefox no Wayland) não deixam converter a posição do elemento em
-                # coordenada de tela: aciona o próprio elemento pela acessibilidade (pressionar/ativar)
-                res, _ = await self.call('perform_action', ref)
             where = self._names.get(int(element), f'elemento {element}')
+            if res.startswith('Erro'):
+                # o plugin não sabe em que janela o elemento está (ex.: dois apps do mesmo processo,
+                # como PWAs do Firefox): clica de verdade no centro do elemento, pela posição dele
+                point = await self._element_point(int(element))
+                if point:
+                    self._point = point
+                    res, _ = await self.call('click', {**args, 'x': point[0], 'y': point[1]})
+                    return _outcome(res, f'Cliquei em "{where}" (no ponto {point[0]},{point[1]}).')
+                if args:
+                    return _outcome(res, '')
+                # último recurso: acionar pela acessibilidade, o que não põe o cursor no lugar
+                res, _ = await self.call('perform_action', ref)
+                return _outcome(res, f'Acionei "{where}" pela acessibilidade (sem clique de verdade; '
+                                     'confira com ver_tela se funcionou).')
         elif text:
             point, why = await self._locate(text, occurrence)
             if not point:
@@ -340,22 +369,85 @@ class ComputerUse:
         return _outcome(res, f'Cliquei em "{where}".')
 
     async def type(self, text: str, element: int | None = None, submit: str = '', replace: bool = False) -> str:
+        """Digita e CONFERE se o texto apareceu na tela; só então envia. Se a digitação não chegou ao
+        campo, preenche o campo direto pela acessibilidade. Nunca diz que digitou sem ver o texto."""
         steps = []
+        clicked = False
+        self._point = None
         if element is not None:
             msg = await self.click(element)
-            if not msg.startswith('Cliquei'):
-                return msg
-            steps.append(msg)
-        if replace:
-            await self.call('press_key', {'key': 'ctrl+a'})
-        res, _ = await self.call('type_text', {'text': text})
-        out = _outcome(res, f'Digitei "{text[:60]}".')
-        if not out.startswith('Digitei'):
-            return out
-        steps.append(out)
+            clicked = msg.startswith('Cliquei')
+            if clicked:
+                steps.append(msg)
+        shown = False
+        if element is None or clicked:
+            if replace:
+                await self.call('press_key', {'key': 'ctrl+a'})
+            res, _ = await self.call('type_text', {'text': text})
+            out = _outcome(res, '')
+            if out:
+                return out
+            shown = await self._shows(text)
+        if not shown and element is not None:
+            filled = await self._fill(int(element), text)
+            if not filled:
+                return (' '.join(steps) + ' Não consegui pôr o texto no campo: ele não apareceu na tela. '
+                        'Olhe de novo (ver_tela) e tente outro caminho; não diga que digitou.').strip()
+            steps.append(f'Preenchi o campo com "{text[:60]}" (conferido).')
+            if submit:  # o cursor ainda não está no campo: clica no texto que acabou de entrar
+                point, _ = await self._locate(_head(text), None)
+                if not point:
+                    return ' '.join(steps) + ' Não consegui pôr o cursor no campo para enviar: clique no botão de enviar.'
+                await self.call('click', {'x': point[0], 'y': point[1]})
+                await self.call('press_key', {'key': 'End'})
+        elif not shown:
+            return ('Digitei, mas o texto não apareceu na tela (o cursor não devia estar num campo). '
+                    'Clique no campo certo e tente de novo; não diga que digitou.')
+        else:
+            steps.append(f'Digitei "{text[:60]}" (conferido na tela).')
         if submit:
             steps.append(await self.key(submit))
+            steps.append('Confira com ver_tela se foi enviado antes de dizer que foi.')
         return ' '.join(steps)
+
+    async def _shows(self, text: str) -> bool:
+        """O começo do texto aparece agora? Com o ponto do clique conhecido, lê só a faixa em volta
+        do campo (~2 s); senão, a janela inteira (~8 s)."""
+        await asyncio.sleep(0.3)
+        where = ({'region': {'x': 0, 'y': max(0, self._point[1] - 200), 'width': 4000, 'height': 400}}
+                 if self._point else self._target)
+        found = _json(await self.call('find_text', {**where, 'query': _head(text)}, limit=None))
+        return bool(found.get('matches'))  # não achou: quem chamou preenche pela acessibilidade
+
+    async def _fill(self, element: int, text: str) -> bool:
+        """Escreve no campo direto pela acessibilidade (o plugin confere o conteúdo)."""
+        ref = {'element_index': element, 'snapshot_id': self._snapshot}
+        res, _ = await self.call('set_value', {**ref, 'value': text})
+        return not _outcome(res, '')
+
+    async def _element_point(self, element: int) -> tuple[int, int] | None:
+        """Centro do elemento em pixels da tela, lido da própria olhada (get_tree_page não lê a tela
+        de novo, então os números continuam valendo). A acessibilidade dá a posição dentro da janela."""
+        if not self._snapshot:
+            return None
+
+        async def page(**kw) -> list[dict]:
+            data = _json(await self.call('get_tree_page', {
+                'snapshot_id': self._snapshot, 'tree_detail': 'compact', 'interactive_only': False, **kw,
+            }, limit=None))
+            return data.get('nodes') or []
+
+        node = next((n for n in await page(within=element) if n.get('index') == element), None)
+        b = (node or {}).get('bounds') or {}
+        if not b.get('width') or not b.get('height'):
+            return None
+        frame = next((n for n in await page(role='frame') if n.get('bounds')), {})
+        fb = frame.get('bounds') or {}
+        wins = _json(await self.call('list_windows', {}, limit=None)).get('windows') or []
+        wid = self._target.get('window_id')
+        wb = next((w.get('bounds') or {} for w in wins if wid and w.get('window_id') == wid), {})
+        ox, oy = wb.get('x', 0) - fb.get('x', 0), wb.get('y', 0) - fb.get('y', 0)
+        return round(ox + b['x'] + b['width'] / 2), round(oy + b['y'] + b['height'] / 2)
 
     async def key(self, key: str) -> str:
         res, _ = await self.call('press_key', {'key': key})
@@ -397,6 +489,8 @@ class ComputerUse:
         if reader is not None:
             reader.cancel()
         if proc and proc.returncode is None:
+            with contextlib.suppress(Exception):
+                os.killpg(proc.pid, signal.SIGKILL)  # o servidor e os tesseract que ele deixou rodando
             with contextlib.suppress(Exception):
                 proc.kill()
                 await proc.wait()

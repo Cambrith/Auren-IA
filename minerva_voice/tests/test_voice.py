@@ -436,3 +436,28 @@ def test_wake_loop_starts_with_a_fresh_spotter():
 
     asyncio.run(go())
     assert Spot.resets >= 1
+
+
+def test_no_screen_nudge_while_a_tool_is_still_running():
+    """Com a ferramenta rodando à parte, a cobrança "olhe a tela" espera ela terminar."""
+    import asyncio
+    from minerva_voice.live import GeminiLive
+
+    async def go():
+        d, _ = make_daemon()
+        live = GeminiLive(d, 'models/x', 'Kore', 'k', False)
+        sent = []
+
+        async def fake_send(msg):
+            sent.append(msg)
+
+        live._send = fake_send
+        live._user_entry = {'role': 'user', 'text': 'olha a minha tela'}
+        live.reply_text = 'Vou olhar a tela.'
+        live._tool_task = asyncio.ensure_future(asyncio.sleep(5))
+        live._flush_reply()
+        await asyncio.sleep(0)
+        assert sent == []  # nada de cobrança no meio da olhada
+        live._tool_task.cancel()
+
+    run(go())
