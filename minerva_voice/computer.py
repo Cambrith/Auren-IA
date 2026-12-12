@@ -44,6 +44,14 @@ def _json(result: tuple[str, list]) -> dict:
         return {}
 
 
+def _real(w: dict) -> bool:
+    """Janela de verdade do Mestre (não vazia e não o cartão/orbe da Minerva)."""
+    if not w or not w.get('window_id'):
+        return False
+    name = f'{w.get("title", "")} {w.get("app_id", "")} {w.get("wm_class", "")}'.lower()
+    return not (w.get('title') == 'Minerva' or 'minerva_hud' in name)
+
+
 def _fold(text: str) -> str:
     """minúsculas e sem acento, para comparar como o OCR compara"""
     import unicodedata
@@ -72,7 +80,8 @@ class ComputerUse:
         self._snapshot: str | None = None  # árvore da última olhada (os números dos elementos vêm dela)
         self._names: dict[int, str] = {}  # número → nome do elemento, para dizer onde clicou
         self._last_click: tuple = (None, 0.0)  # (o quê, quando): evita o mesmo clique repetido sem querer
-        self._target: dict = {}  # janela em foco na última olhada (o OCR e os cliques por texto leem só ela)
+        self._target: dict = {}
+        self._last_window: dict = {}  # última janela real em uso pelo Mestre (não o cartão da Minerva)  # janela em foco na última olhada (o OCR e os cliques por texto leem só ela)
 
     async def _start(self) -> None:
         env = {
@@ -151,11 +160,29 @@ class ComputerUse:
                 return msg, []
             await asyncio.sleep(0.3)
         w = _json(await self.call('focused_window', {}, limit=None)).get('focused_window') or {}
+        open_windows = _json(await self.call('list_windows', {}, limit=None)).get('windows') or []
+        note = ''
+        if _real(w):
+            self._last_window = w
+        else:
+            # o foco está no próprio cartão da Minerva (o compositor responde "nenhuma janela"):
+            # vale a última janela que o Mestre usava, se ela ainda estiver aberta
+            ids = {x.get('window_id') for x in open_windows}
+            if self._last_window.get('window_id') in ids and not window:
+                w = self._last_window
+                note = ' (o cartão da Minerva estava com o foco; esta é a janela que o Mestre usava por último)'
+            else:
+                w = {}
         # a grade traz rótulos em pixels reais da tela: x,y lidos dela vão direto para clicar
         _, images = await self.call('screenshot', {'max_width': 1600, 'grid': True}, limit=None)
         target = {'window_id': w['window_id']} if w.get('window_id') else (
             {'wm_class': w['wm_class']} if w.get('wm_class') else {})
         self._target = target
+        if not target:
+            rows = '\n'.join(f'- "{x.get("title", "")}" ({x.get("app_id", "")})' for x in open_windows) or '(nenhuma)'
+            return ('Não sei qual janela o Mestre está usando agora (o foco está no cartão da Minerva). '
+                    'Não suponha: descreva só o que a imagem mostra, ou olhe uma janela específica com '
+                    f'ver_tela(janela=…). Janelas abertas:\n{rows}'), images[-1:]
         tree = _json(await self.call('get_app_state', {
             **target, 'interactive_only': True, 'tree_detail': 'minimal',
             'max_tree_bytes': 32000, 'include_screenshot': False,
@@ -167,7 +194,8 @@ class ComputerUse:
             line = self._describe(node)
             if line:
                 lines.append(line)
-        head = f'Janela em foco: "{w.get("title", "?")}" ({w.get("app_id", "?")}).'
+        head = (f'Olhada feita agora ({time.strftime("%H:%M:%S")}); vale só para este momento. '
+                f'Janela em foco: "{w.get("title", "?")}" ({w.get("app_id", "?")}){note}.')
         body = '\n'.join(lines) or '(esta janela não expõe elementos: clique pelo texto ou por x,y da grade)'
         if len(body) > 8000:
             body = body[:8000] + '\n… (lista cortada; role a tela ou foque outra parte)'
@@ -179,6 +207,12 @@ class ComputerUse:
         text = '\n'.join(seen)[:5000]
         return (head + '\nElementos (use o número em clicar e digitar):\n' + body
                 + '\nTexto na janela (OCR, centro x,y em pixels da tela):\n' + (text or '(nenhum)')), images[-1:]
+
+    async def note_focus(self) -> None:
+        """Anota a janela que o Mestre está usando (na hora em que a chama, antes do cartão abrir)."""
+        w = _json(await self.call('focused_window', {}, limit=None)).get('focused_window') or {}
+        if _real(w):
+            self._last_window = w
 
     async def zoom(self, x: int, y: int, width: int = 400, height: int = 250) -> tuple[str, list[bytes]]:
         """Imagem ampliada de um trecho da tela, com grade fina em pixels reais, para mirar com exatidão."""

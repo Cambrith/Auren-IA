@@ -177,6 +177,9 @@ ASK_MINERVA = {
 
 
 _ANNOUNCED = re.compile(r'\b(cliqu|clican|clicar|digit|escrev|apert|selecion|abrind|vou )', re.I)
+_SCREEN_ASK = re.compile(
+    r'\b(tela|janelas?|olh[ae]|olhar|v[eê] (o que|a|o|se|qual|quant)|l[eê] (o|a|pra|para)|ler |'
+    r'aparec|mostrando|em foco|aberto|abertas?|na minha frente|o que tem)', re.I)
 _SCREEN = {'ver_tela', 'clicar', 'digitar', 'apertar_tecla', 'rolar', 'janelas', 'ampliar'}
 
 
@@ -277,7 +280,7 @@ class GeminiLive:
             'na tela: 1) ver_tela (com janela= o app, se não estiver em foco); 2) ache na lista o número do '
             'campo ou botão certo; 3) digitar/clicar com esse número (sem número, clicar com o texto exato '
             'que o OCR leu; ícone sem texto: ampliar e clicar x,y pela grade); 4) ver_tela de novo para conferir. '
-            'Ver a tela não faz nada nela: depois do ver_tela, chame de fato clicar/digitar na mesma vez, sem esperar o Mestre. Só diga que clicou, digitou ou fez algo depois de a ferramenta responder que fez ''("Cliquei…", "Digitei…"); se ela der erro, diga o erro e tente de outro jeito. Nunca chute onde fica um campo: leia a lista. A tela muda: para dizer o que está nela agora, chame ver_tela de novo em vez de usar uma olhada antiga. Antes de uma tarefa na tela, diga em poucas '
+            'Ver a tela não faz nada nela: depois do ver_tela, chame de fato clicar/digitar na mesma vez, sem esperar o Mestre. Só diga que clicou, digitou ou fez algo depois de a ferramenta responder que fez ''("Cliquei…", "Digitei…"); se ela der erro, diga o erro e tente de outro jeito. Nunca chute onde fica um campo: leia a lista. A tela muda: toda pergunta sobre a tela (o que tem, qual janela, ler algo, "olha de novo") pede um ver_tela novo, mesmo que você tenha olhado há pouco; nunca responda com uma olhada antiga nem invente o nome de uma janela ou app que não esteja no resultado. Antes de uma tarefa na tela, diga em poucas '
             'palavras o que vai fazer; no fim, diga o que fez e o resultado. Widgets, painéis e papel de '
             'parede do Plasma: plasma_script.'
         )
@@ -523,7 +526,17 @@ class GeminiLive:
             self._reply_entry['text'] = reply
         lead = len(self.reply_text) - len(self.reply_text.lstrip())
         self.d.emit({'t': 'reply_done', 'text': reply, 'breaks': [b - lead for b in self._breaks if b > lead]})
-        if self._looked and not self._acted and not self._nudged and _ANNOUNCED.search(reply):
+        asked = (self._user_entry or {}).get('text', '')
+        if not self._looked and not self._nudged and _SCREEN_ASK.search(asked):
+            # pedido sobre a tela respondido sem olhar agora (com uma olhada antiga, ou de cabeça)
+            self._nudged = True
+            self.d.log('info', 'Pedido sobre a tela sem olhada nova: pedindo para olhar')
+            asyncio.ensure_future(self._send({'clientContent': {'turns': [{'role': 'user', 'parts': [{'text': (
+                '(Aviso do sistema, não do Mestre: o pedido era sobre a tela, mas você respondeu sem olhar '
+                'agora, e a tela muda. Chame ver_tela agora. Se o que vir for diferente do que disse, '
+                'corrija em uma frase; se for igual, confirme em uma frase. Nunca invente nomes de janelas.)')}]}],
+                'turnComplete': True}}))
+        elif self._looked and not self._acted and not self._nudged and _ANNOUNCED.search(reply):
             # anunciou (ou disse que fez) uma ação na tela, mas a vez acabou sem chamar a ferramenta
             self._nudged = True
             self.d.log('info', 'Ação anunciada sem ferramenta: pedindo para executar')
@@ -545,7 +558,7 @@ class GeminiLive:
                 result = await self._ask_minerva(str(args.get('request') or ''))
             elif name in _SCREEN:
                 result = await self._screen(name, args)
-                if name in ('ver_tela', 'ampliar'):
+                if name in ('ver_tela', 'ampliar', 'janelas'):
                     self._looked = True
                 elif name != 'janelas':
                     self._acted = True

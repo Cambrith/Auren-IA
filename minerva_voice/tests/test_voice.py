@@ -345,3 +345,20 @@ def test_player_starts_as_soon_as_the_reserve_fills(monkeypatch):
     t0 = _t.monotonic()
     asyncio.run(player.play_stream(gemini()))
     assert out[0][0] - t0 < 0.3  # começou com a reserva (0,3 s de áudio chega em ~0,06 s)
+
+
+def test_screen_questions_require_a_fresh_look():
+    from minerva_voice.live import _SCREEN_ASK
+
+    for asked in ('Olha a tela de novo e me diz o título', 'qual janela está em foco?', 'o que tem na minha tela'):
+        assert _SCREEN_ASK.search(asked), asked
+    for asked in ('Que horas são?', 'Me conta sobre Saturno', 'abre a calculadora'):
+        assert not _SCREEN_ASK.search(asked), asked
+
+
+def test_minerva_card_is_never_taken_as_the_masters_window():
+    from minerva_voice.computer import _real
+
+    assert not _real({})
+    assert not _real({'window_id': 1, 'title': 'Minerva', 'app_id': 'python3'})
+    assert _real({'window_id': 2, 'title': 'Google AI Studio', 'app_id': 'FFPWA-01'})

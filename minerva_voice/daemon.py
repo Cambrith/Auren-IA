@@ -143,6 +143,8 @@ class VoiceDaemon:
 
     async def command(self, msg: dict) -> None:
         cmd = msg.get('cmd')
+        if cmd in ('toggle', 'listen'):
+            asyncio.ensure_future(self.computer.note_focus())  # chamada pelo atalho: anota a janela em uso
         if cmd == 'toggle':
             if self.state == 'listening':
                 await self.pause()
@@ -374,6 +376,7 @@ class VoiceDaemon:
         self.log('info', f'Ativada por voz: "{heard}"')
         self.emit({'t': 'wake', 'request': ''})
         asyncio.ensure_future(self.player.play(chime(), 24000))
+        asyncio.ensure_future(self.computer.note_focus())  # a janela que o Mestre usava ao chamar
 
     async def wake(self, request: str = '', audio: np.ndarray | None = None, announced: bool = False) -> None:
         """Atende depois do nome (o resto da frase vira o pedido).
