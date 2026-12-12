@@ -24,6 +24,7 @@ import numpy as np
 from minerva_voice import actions
 from minerva_voice.audio import MIC_RATE, MicStream, Player
 from minerva_voice.brain import Brain
+from minerva_voice.computer import ComputerUse
 from minerva_voice.config import Settings
 from minerva_voice.stt import Transcriber
 from minerva_voice.telemetry import Telemetry
@@ -60,6 +61,7 @@ class VoiceDaemon:
         self.wake_task: asyncio.Task | None = None  # escuta local da palavra de ativação
         self.detector: WakeDetector | None = None
         self.spotter: FastSpotter | None = None
+        self.computer = ComputerUse()  # a tela do Mestre (computer-use-linux), aberta na 1ª vez que usar
         self.last_activity = time.monotonic()  # última fala/resposta (para voltar à espera)
         self._mic_fails = 0
         self.server: asyncio.base_events.Server | None = None

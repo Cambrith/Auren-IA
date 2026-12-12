@@ -45,6 +45,31 @@ LIVE_SYSTEM = (
     'despeça-se em poucas palavras (isso não é desligar o computador).'
 )
 
+COMPUTER = {
+    'name': 'usar_computador',
+    'description': (
+        'Usa a tela do computador como uma pessoa: ver, ler, clicar, digitar, teclas, janelas. '
+        'ferramenta = uma do computer-use-linux; argumentos = JSON. Principais: '
+        'screenshot {} (você recebe a imagem da tela; o resultado traz scale), '
+        'click {"x":..,"y":..} em pixels de captura (pixel da imagem dividido por scale; '
+        'button "right", click_count 2), '
+        'find_text {"query":"Salvar","click":true} (clica em texto visível; sem query lê a tela toda), '
+        'type_text {"text":"..."} (clique no campo antes), press_key {"key":"ctrl+l"}, '
+        'scroll {"direction":"down","x":..,"y":..}, list_windows {}, activate_window {"title":".."}, '
+        'move_window, resize_window, clipboard {"action":"get"}, watch_screen {"mode":"settle"}, '
+        'run_batch {"actions":[{"tool":"click","arguments":{..}}, ..]}. '
+        'Toda ação aceita "screenshot_after": true para ver o resultado.'
+    ),
+    'parameters': {
+        'type': 'OBJECT',
+        'properties': {
+            'ferramenta': {'type': 'STRING', 'description': 'Nome da ferramenta (ex.: screenshot, click, type_text)'},
+            'argumentos': {'type': 'STRING', 'description': 'Argumentos em JSON (ex.: {"x": 100, "y": 200})'},
+        },
+        'required': ['ferramenta'],
+    },
+}
+
 SWITCH_OFF = {
     'name': 'desligar_minerva',
     'description': (
@@ -66,6 +91,13 @@ ASK_MINERVA = {
         'required': ['request'],
     },
 }
+
+
+def _safe(fn) -> str:
+    try:
+        return fn()
+    except Exception:
+        return '(não consegui listar agora)'
 
 
 def _pcm16(frame: np.ndarray) -> bytes:
@@ -90,6 +122,7 @@ class GeminiLive:
         self.reply_text = ''
         self._finalize: asyncio.TimerHandle | None = None
         self._off_task: asyncio.Task | None = None
+        self._images: list[str] = []  # capturas da última ferramenta, a anexar na resposta
         self._reply_entry: dict | None = None  # entrada da resposta atual no histórico (cresce no lugar)
         self._user_entry: dict | None = None
         self._responding = False  # já saiu algo (texto, áudio ou ferramenta) neste turno
@@ -100,6 +133,11 @@ class GeminiLive:
             f'\n\nAgora é {actions.now_text()} (relógio do computador do Mestre). '
             'Você não tem relógio próprio: para dizer hora ou data, chame get_datetime; nunca use UTC nem adivinhe.'
             + '\n\nSobre o Mestre:\n' + actions.owner_text()
+            + '\n\nAplicativos instalados (para open_app, use o nome exato daqui): ' + _safe(actions.app_names)
+            + '\n\nUsar o computador: prefira o caminho direto (open_app, open_url, run_command, atalhos com '
+            'usar_computador press_key). Quando precisar ver ou mexer na tela, use usar_computador: tire um '
+            'screenshot, aja (click/type_text/press_key) e confira com outro screenshot. Widgets, painéis e '
+            'papel de parede do Plasma: plasma_script.'
         )
         if self.d.brain.briefing:
             system += '\n\nBriefing de hoje (use se for útil):\n' + self.d.brain.briefing[:4000]
@@ -111,7 +149,7 @@ class GeminiLive:
                 'model': self.model,
                 'generationConfig': gen,
                 'systemInstruction': {'parts': [{'text': system}]},
-                'tools': [{'functionDeclarations': [*actions.TOOL_DECLARATIONS, ASK_MINERVA, SWITCH_OFF]}],
+                'tools': [{'functionDeclarations': [*actions.TOOL_DECLARATIONS, ASK_MINERVA, COMPUTER, SWITCH_OFF]}],
                 'inputAudioTranscription': {},
                 'outputAudioTranscription': {},
                 'contextWindowCompression': {'slidingWindow': {}},
@@ -322,15 +360,34 @@ class GeminiLive:
             t = time.monotonic()
             if name == 'ask_minerva':
                 result = await self._ask_minerva(str(args.get('request') or ''))
+            elif name == 'usar_computador':
+                result = await self._computer(str(args.get('ferramenta') or ''), args.get('argumentos'))
             elif name == 'desligar_minerva':
                 result = 'Desligando assim que você terminar de falar.'
                 self._off_task = asyncio.create_task(self._off_after_reply())
             else:
                 result = await asyncio.to_thread(actions.run_tool, name, args)
             self.d.log('info', f'Ferramenta {name}: {result[:80]} ({int((time.monotonic() - t) * 1000)} ms)')
-            responses.append({'id': call.get('id'), 'name': name, 'response': {'result': result}})
+            resp = {'id': call.get('id'), 'name': name, 'response': {'result': result}}
+            if self._images:
+                resp['parts'] = [{'inlineData': {'mimeType': 'image/jpeg', 'data': d}} for d in self._images]
+                self._images = []
+            responses.append(resp)
         await self._send({'toolResponse': {'functionResponses': responses}})
         self.d.set_state('thinking')
+
+    async def _computer(self, tool: str, raw) -> str:
+        if not tool:
+            return 'Diga qual ferramenta usar.'
+        try:
+            args = raw if isinstance(raw, dict) else json.loads(raw) if raw else {}
+        except ValueError:
+            return 'Os argumentos precisam ser um JSON válido.'
+        text, images = await self.d.computer.call(tool, args)
+        if images:  # a imagem vai dentro da resposta da ferramenta (resposta multimodal)
+            self._images = [base64.b64encode(images[-1]).decode()]
+            text += '\n(A imagem da tela vai anexa a esta resposta: descreva só o que vê nela.)'
+        return text
 
     async def _off_after_reply(self) -> None:
         """Deixa a despedida terminar (até ~10 s) e então desliga a Minerva."""

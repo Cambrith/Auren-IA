@@ -186,6 +186,22 @@ def find_app(query: str) -> tuple[App | None, float]:
     return best, min(score, 1.0)
 
 
+def app_names() -> str:
+    """Os aplicativos instalados, por nome, para a Minerva já saber o que existe."""
+    return ', '.join(sorted({a.name for a in list_apps() if a.name}, key=str.lower))
+
+
+def plasma_script(script: str) -> str:
+    if not script.strip():
+        raise ActionError('Script vazio.')
+    out = subprocess.run(
+        ['qdbus6', 'org.kde.plasmashell', '/PlasmaShell', 'org.kde.PlasmaShell.evaluateScript', script],
+        capture_output=True, text=True, timeout=20,
+    )
+    text = (out.stdout + out.stderr).strip()
+    return text[:4000] or 'Feito.'
+
+
 def open_app(name: str) -> str:
     app, score = find_app(name)
     if app is None or score < 0.72:
@@ -425,6 +441,23 @@ TOOL_DECLARATIONS = [
         },
     },
     {
+        'name': 'plasma_script',
+        'description': (
+            'Roda um script da área de trabalho do KDE Plasma (JavaScript do plasmashell) e devolve o que ele '
+            'imprimir com print(). Use para widgets, painéis e papel de parede. API: desktops() (uma por tela; '
+            'd.screen, d.widgets(), d.addWidget(tipo, x, y, w, h), d.wallpaperPlugin, d.currentConfigGroup, '
+            'd.writeConfig(chave, valor)), panels() (p.location, p.widgets(), p.addWidget(tipo), p.height), '
+            'widget: w.type, w.id, w.geometry, w.remove(), w.currentConfigGroup = [...], w.writeConfig(k, v), '
+            'w.reloadConfig(); knownWidgetTypes() lista os tipos instalados. Cada print() não quebra linha: '
+            'use print(texto + "\\n"). Ex.: desktops()[0].addWidget("org.kde.plasma.analogclock").'
+        ),
+        'parameters': {
+            'type': 'OBJECT',
+            'properties': {'script': {'type': 'STRING', 'description': 'Script JavaScript do plasmashell'}},
+            'required': ['script'],
+        },
+    },
+    {
         'name': 'lock_screen',
         'description': 'Bloqueia a tela do computador.',
         'parameters': {'type': 'OBJECT', 'properties': {}},
@@ -435,6 +468,8 @@ TOOL_DECLARATIONS = [
 def run_tool(name: str, args: dict) -> str:
     """Executa uma ferramenta e devolve o texto do resultado (erros viram texto, nunca exceção)."""
     try:
+        if name == 'plasma_script':
+            return plasma_script(str(args.get('script') or ''))
         if name == 'open_app':
             return open_app(str(args.get('name') or ''))
         if name == 'open_url':
