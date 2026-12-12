@@ -50,6 +50,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -522,7 +523,8 @@ class Panel(QFrame):
 CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'minerva' / 'hud.json'
 ACTIVE = ('listening', 'thinking', 'tool_call', 'speaking')
 MAX_STEPS = 4  # passos da tarefa à vista no cartão
-CAPTION = 260  # fala longa: mostra só o final, como uma legenda
+CAPTION = 260  # fala longa: enquanto ela fala, mostra só o final, como uma legenda
+FULL_MAX_H = 260  # resposta inteira depois da fala: acima disso, rola dentro do cartão
 
 _GLUED = re.compile(r'([.!?…])(?=[A-ZÁÉÍÓÚÂÊÔÃÕÀÇ])')  # "prompt.Agora" → "prompt. Agora"
 _SENTENCE = re.compile(r'(?<=[.!?…])\s+')
@@ -618,6 +620,8 @@ class Hud(QWidget):
         self.want_listen = False
         self.started_unit_at = 0.0
         self.reply = ''  # fala dela no turno, como chega do serviço
+        self._seg_mode = False  # o serviço manda o número do trecho em cada pedaço da fala
+        self._last_seg: int | None = None
         self.breaks: list[int] = []  # onde, dentro de self.reply, ela parou para usar uma ferramenta
         self.steps: list[str] = []  # passos da tarefa atual ("Olhando…", "Clicando em…")
         self.buf = b''
@@ -650,6 +654,19 @@ class Hud(QWidget):
         self.answer.setWordWrap(True)
         self.answer.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.answer.setStyleSheet(f"color:{TEXT}; font-family:'{FONT}'; font-size:16px; font-weight:400;")
+        # a resposta fica numa área com rolagem discreta: legenda enquanto ela fala, inteira depois
+        self.answer_box = QScrollArea()
+        self.answer_box.setWidget(self.answer)
+        self.answer_box.setWidgetResizable(True)
+        self.answer_box.setFrameShape(QFrame.Shape.NoFrame)
+        self.answer_box.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.answer_box.setStyleSheet(
+            "QScrollArea{background:transparent;} QScrollArea > QWidget > QWidget{background:transparent;}"
+            "QScrollBar:vertical{background:transparent; width:6px; margin:0;}"
+            "QScrollBar::handle:vertical{background:rgba(255,255,255,0.18); border-radius:3px; min-height:24px;}"
+            "QScrollBar::add-line, QScrollBar::sub-line{height:0;} QScrollBar::add-page, QScrollBar::sub-page{background:none;}"
+        )
+        self.answer.setStyleSheet(self.answer.styleSheet() + 'background:transparent;')
 
         self.input = QLineEdit()
         self.input.setPlaceholderText('Escreva para a Minerva…')
@@ -701,7 +718,7 @@ class Hud(QWidget):
         inner.addLayout(head)
         inner.addWidget(self.user)
         inner.addWidget(self.steps_lbl)
-        inner.addWidget(self.answer)
+        inner.addWidget(self.answer_box)
         inner.addWidget(self.input)
         inner.addWidget(self.options)
         inner.addLayout(bottom)
@@ -807,6 +824,7 @@ class Hud(QWidget):
         show = self.bubble.isVisible()
         bh = 0
         if show:
+            self._fit_answer()  # a área da resposta acompanha o texto (até a altura máxima)
             self.bubble.layout().activate()
             bh = self.bubble.layout().totalHeightForWidth(self.BUBBLE_W) if self.bubble.layout().hasHeightForWidth() else self.bubble.sizeHint().height()
             bh = max(bh, self.bubble.minimumSizeHint().height())
@@ -1060,9 +1078,22 @@ class Hud(QWidget):
     def _new_turn(self) -> None:
         """Pedido novo: some o que foi dito e feito no pedido anterior."""
         self.reply, self.breaks, self.steps = '', [], []
+        self._last_seg = None
         self.user.hide()
         self.steps_lbl.hide()
-        self.answer.show()
+        self._answer_visible(True)
+
+    def _answer_visible(self, on: bool) -> None:
+        self.answer.setVisible(on)
+        self.answer_box.setVisible(on)
+
+    def _fit_answer(self) -> None:
+        """Altura da área da resposta: o texto todo, até FULL_MAX_H (dali em diante, rola)."""
+        width = self.BUBBLE_W - 32 - 8
+        h = self.answer.heightForWidth(width)
+        if h <= 0:
+            h = self.answer.sizeHint().height()
+        self.answer_box.setFixedHeight(min(h, FULL_MAX_H) + 2)
 
     def _speech(self) -> list[str]:
         return speech_parts(self.reply, self.breaks)
@@ -1070,7 +1101,7 @@ class Hud(QWidget):
     def _show_answer(self, text: str) -> None:
         """Recado dela (erro, aviso), fora da fala."""
         self.answer.setText(text.strip() or '…')
-        self.answer.show()
+        self._answer_visible(True)
         if self.bubble.isVisible():
             self._relayout()
 
@@ -1095,19 +1126,21 @@ class Hud(QWidget):
             self.steps_lbl.hide()
         parts = self._speech()
         if parts:
-            self.answer.setText(caption(parts))
-            self.answer.show()
+            done = self.state not in ('speaking', 'thinking', 'tool_call')
+            # falando: legenda curta do que ela diz agora; terminou: a resposta inteira, em parágrafos
+            self.answer.setText('\n\n'.join(parts) if done else caption(parts))
+            self._answer_visible(True)
         elif self.steps:
-            self.answer.hide()  # ainda sem fala: os passos já dizem o que ela está fazendo
+            self._answer_visible(False)  # ainda sem fala: os passos já dizem o que ela está fazendo
         else:
             self.answer.setText('…')
-            self.answer.show()
+            self._answer_visible(True)
         if self.bubble.isVisible():
             self._relayout()
 
     def _add_step(self, detail: str) -> None:
         detail = ' '.join(detail.split()).rstrip('….').strip()
-        if len(self.reply) and (not self.breaks or self.breaks[-1] != len(self.reply)):
+        if not self._seg_mode and len(self.reply) and (not self.breaks or self.breaks[-1] != len(self.reply)):
             self.breaks.append(len(self.reply))  # a fala de depois da ferramenta é outro trecho
         if detail and (not self.steps or self.steps[-1] != detail):
             self.steps.append(detail)
@@ -1157,15 +1190,21 @@ class Hud(QWidget):
             self._render()
         elif t == 'reply_start':
             self.reply, self.breaks, self.steps = '', [], []
+            self._last_seg = None
             self._render()
         elif t == 'reply':
             self.reply += ev.get('delta', '')
+            if 'breaks' in ev:  # o serviço diz onde começa cada trecho (fim de frase depois da ferramenta)
+                self._seg_mode = True
+                self.breaks = [b for b in ev['breaks'] if 0 < b <= len(self.reply)]
             self._render()
         elif t == 'reply_done':
             text = ev.get('text') or ''
             if text.strip() != self.reply.strip():  # o serviço manda a fala inteira: vale a dele
                 self.reply = text
                 self.breaks = [b for b in self.breaks if b < len(text)]
+            if 'breaks' in ev:
+                self.reply, self.breaks = text, list(ev['breaks'])
             self._render()
         elif t == 'error':
             self._show_answer(ev.get('msg') or 'Desculpe, Mestre, não consegui agora. Pode repetir?')
@@ -1174,6 +1213,8 @@ class Hud(QWidget):
         if not state:
             return
         prev, self.state = self.state, state
+        if prev in ('speaking', 'thinking', 'tool_call') and state not in ('speaking', 'thinking', 'tool_call') and self.reply:
+            QTimer.singleShot(0, self._render)  # terminou de falar: mostra a resposta inteira
         self.status.setText(STATE_TEXT.get(state, ''))
         self.orb.set_state(state)
         self.wave.set_state(state)
@@ -1199,7 +1240,8 @@ class Hud(QWidget):
             else:
                 self._fold()
         elif prev in ACTIVE and self.bubble.isVisible():
-            self.fade.start(6000)  # deixa a última resposta à vista por alguns segundos
+            # deixa a última resposta à vista: mais tempo para ler uma resposta longa (até 20 s)
+            self.fade.start(int(min(20000, 6000 + 25 * len(self.reply))))
 
     # -- ações ----------------------------------------------------------------------------------
     def _toggle_mic(self) -> None:

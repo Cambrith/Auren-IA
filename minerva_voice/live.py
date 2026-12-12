@@ -16,6 +16,8 @@ import asyncio
 import base64
 import contextlib
 import json
+import os
+from pathlib import Path
 import re
 import time
 from typing import Awaitable, Callable
@@ -255,6 +257,10 @@ class GeminiLive:
         self._off_task: asyncio.Task | None = None
         self._images: list[str] = []  # capturas da última ferramenta, a anexar na resposta
         self._looked = self._acted = self._nudged = False  # olhou a tela / agiu nela / já foi cobrada
+        self._seg = 0  # trecho da fala: muda quando o resultado de uma ferramenta volta ao Gemini
+        self._seg_break = False
+        self._seg_pending = False
+        self._breaks: list[int] = []  # onde, na fala desta resposta, começa cada trecho novo
         self._used_tool = False  # este pedido já chamou ferramenta: a fala seguinte continua a mesma resposta
         self._reply_entry: dict | None = None  # entrada da resposta atual no histórico (cresce no lugar)
         self._user_entry: dict | None = None
@@ -288,7 +294,10 @@ class GeminiLive:
                 'tools': [{'functionDeclarations': [*actions.TOOL_DECLARATIONS, ASK_MINERVA, *SCREEN_TOOLS, COMPUTER, SWITCH_OFF]}],
                 'inputAudioTranscription': {},
                 'outputAudioTranscription': {},
-                'contextWindowCompression': {'slidingWindow': {}},
+                # cada olhada na tela soma ~2.700 tokens; contexto grande deixa a voz nativa instável
+                # e a resposta lenta: acima de 32 mil, o Gemini descarta o mais antigo até 16 mil
+                # (as instruções do sistema ficam sempre)
+                'contextWindowCompression': {'triggerTokens': 32000, 'slidingWindow': {'targetTokens': 16000}},
                 'realtimeInputConfig': {
                     'automaticActivityDetection': {
                         'endOfSpeechSensitivity': 'END_SENSITIVITY_HIGH',
@@ -360,6 +369,9 @@ class GeminiLive:
             return
         if 'goAway' in msg:
             self.d.log('warn', 'Gemini Live vai encerrar a sessão em breve (limite de tempo).')
+        if (um := msg.get('usageMetadata')) and um.get('totalTokenCount'):
+            self.tokens = int(um['totalTokenCount'])  # tamanho do contexto da sessão (diagnóstico)
+            self.d.log('debug', f'Contexto da sessão: {self.tokens} tokens')
         sc = msg.get('serverContent')
         if not sc:
             return
@@ -371,8 +383,20 @@ class GeminiLive:
             late = not self._responding and self._finalize is not None and not self.user_text.strip()
             if not late:
                 self._begin_reply()
-            self.reply_text += tr['text']
-            self.d.emit({'t': 'reply', 'delta': tr['text']})
+            text = tr['text']
+            if self._seg_break:
+                # voltou da ferramenta, mas o fim da frase de antes ainda pode estar chegando:
+                # o trecho novo começa no primeiro fim de frase daqui em diante
+                if not self.reply_text.strip():
+                    self._seg_break = False
+                elif self.reply_text.rstrip()[-1:] in '.!?…':
+                    self._breaks.append(len(self.reply_text))
+                    self._seg_break = False
+                elif m := re.search(r'[.!?…]', text):
+                    self._breaks.append(len(self.reply_text) + m.end())
+                    self._seg_break = False
+            self.reply_text += text
+            self.d.emit({'t': 'reply', 'delta': text, 'seg': self._seg, 'breaks': list(self._breaks)})
             if self._finalize is not None:
                 # a transcrição costuma chegar depois do fim do turno: completa a mesma resposta
                 self._finalize.cancel()
@@ -392,6 +416,12 @@ class GeminiLive:
                 await self._finish_turn()
 
     def _queue_audio(self, pcm: np.ndarray) -> None:
+        if self._seg_pending:
+            self._seg_pending = False
+            self._seg += 1
+            self._seg_break = True
+        if os.environ.get('MINERVA_AUDIO_DEBUG'):  # diagnóstico: quando cada pedaço chegou
+            self._arrivals = getattr(self, '_arrivals', []) + [(time.monotonic(), pcm.size)]
         if self.out_q is None:
             self._begin_reply()
             self.out_q = asyncio.Queue()
@@ -413,6 +443,12 @@ class GeminiLive:
         try:
             await self.d.player.play_stream(chunks(), on_start=started)
         finally:
+            pl = self.d.player
+            if (dbg := os.environ.get('MINERVA_AUDIO_DEBUG')) and getattr(self, '_arrivals', None):
+                Path(dbg, f'chegadas-{int(time.time())}.json').write_text(json.dumps(self._arrivals))
+                self._arrivals = []
+            if getattr(pl, 'gap_s', 0) > 0.02 or getattr(pl, 'lag_max', 0) > 0.05:  # só o que dá para ouvir
+                self.d.log('info', f'Áudio: {pl.gaps} buracos ({int(pl.gap_s * 1000)} ms), maior atraso do laço {int(pl.lag_max * 1000)} ms')
             self.speaking = False
             if self.d.state == 'speaking':
                 self.d.set_state('listening')
@@ -452,7 +488,7 @@ class GeminiLive:
         if self._finalize is not None:
             self._finalize.cancel()
             self._flush_reply()
-        self._reply_entry, self.reply_text = None, ''
+        self._reply_entry, self.reply_text, self._breaks = None, '', []
         text, self.user_text = self.user_text.strip(), ''
         self._user_entry = None
         if text:
@@ -485,7 +521,8 @@ class GeminiLive:
             self.d.transcript.append(self._reply_entry)
         else:
             self._reply_entry['text'] = reply
-        self.d.emit({'t': 'reply_done', 'text': reply})
+        lead = len(self.reply_text) - len(self.reply_text.lstrip())
+        self.d.emit({'t': 'reply_done', 'text': reply, 'breaks': [b - lead for b in self._breaks if b > lead]})
         if self._looked and not self._acted and not self._nudged and _ANNOUNCED.search(reply):
             # anunciou (ou disse que fez) uma ação na tela, mas a vez acabou sem chamar a ferramenta
             self._nudged = True
@@ -526,6 +563,9 @@ class GeminiLive:
                 resp['parts'] = [{'inlineData': {'mimeType': 'image/jpeg', 'data': d}} for d in self._images]
                 self._images = []
             responses.append(resp)
+        # a fala que vier depois disto é outro trecho; o marco é o primeiro áudio novo, porque a
+        # transcrição do que ela disse antes da ferramenta pode chegar só agora, atrasada
+        self._seg_pending = True
         await self._send({'toolResponse': {'functionResponses': responses}})
         self.d.set_state('thinking')
 

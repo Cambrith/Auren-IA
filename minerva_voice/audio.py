@@ -7,7 +7,9 @@ o que dá a garantia de "microfone desligado" fora da escuta.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
+import os
 import time
 from typing import Callable
 
@@ -107,7 +109,10 @@ class Player:
     """Toca PCM float32 mono no dispositivo padrão, publicando o volume em tempo real."""
 
     CHUNK_S = 0.02
-    AHEAD_S = 0.12  # quanto o envio fica à frente do som (latência do paplay)
+    AHEAD_S = 0.2  # quanto o envio fica à frente do som: aguenta o programa travar um pouco
+    PREBUFFER_S = 0.3  # reserva antes de começar a falar
+    MAX_BUFFER_S = 1.2  # reserva máxima depois de a rede atrasar
+    FADE_S = 0.01  # fade-out/in nas pausas forçadas (sem estalo)
 
     def __init__(self, on_level: Callable[[float, list[float]], None]) -> None:
         self.on_level = on_level
@@ -142,45 +147,150 @@ class Player:
         await self.play_stream(one())
 
     async def play_stream(self, chunks, on_start: Callable[[], None] | None = None) -> None:
-        """Toca pedaços (float32, taxa) à medida que chegam, sem buracos entre eles.
+        """Toca pedaços (float32, taxa) à medida que chegam, com um buffer contra a variação da rede.
 
-        Mantém uma linha do tempo única: se o gerador atrasar (buffer vazio), ela é
-        empurrada para a frente em vez de acumular atraso. Cancelável a qualquer momento.
+        O Gemini manda o áudio quase no ritmo do tempo real e às vezes para por meio segundo. Tocar
+        cada pedaço assim que chega faz a voz picotar (buraco no PipeWire = estalo). Aqui:
+        - começa a tocar com uma reserva pequena (PREBUFFER_S), para a primeira fala sair rápido;
+        - se a reserva acabar mesmo assim, termina com um fade-out curto (pausa limpa, sem estalo),
+          dobra a reserva (até MAX_BUFFER_S) e volta com fade-in quando ela se refizer;
+        - o envio fica AHEAD_S à frente do som; o volume do orbe sai sincronizado com o som.
+        Cancelável a qualquer momento (interrupção corta na hora).
         """
-        start: float | None = None
+        loop = asyncio.get_running_loop()
+        queue: collections.deque[tuple[np.ndarray, int]] = collections.deque()
+        st = {'done': False, 'secs': 0.0}
+        arrived = asyncio.Event()
+
+        async def pump():
+            try:
+                async for audio, rate in chunks:
+                    if audio.size:
+                        queue.append((np.asarray(audio, dtype=np.float32), rate))
+                        st['secs'] += audio.size / rate
+                        arrived.set()
+            finally:
+                st['done'] = True
+                arrived.set()
+
+        async def wait_arrival(timeout: float) -> None:
+            """Espera o próximo pedaço (cede a vez ao leitor do Gemini; nunca gira em falso)."""
+            if st['done']:
+                return
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(arrived.wait(), timeout)
+            arrived.clear()
+
+        feeder = asyncio.create_task(pump())
+        self.gaps, self.gap_s, self.lag_max = 0, 0.0, 0.0  # diagnóstico da última fala
+        dbg = os.environ.get('MINERVA_AUDIO_DEBUG')
+        rec: list[np.ndarray] | None = [] if dbg else None
+        target = self.PREBUFFER_S
+        start: float | None = None  # relógio do som: start + sent = quando o último byte enviado toca
         sent = 0.0
-        async for audio, rate in chunks:
-            if audio.size == 0:
-                continue
-            if self.proc is None or self.proc.returncode is not None or self.rate != rate:
-                if start is not None:  # troca de taxa no meio: espera o que já foi enviado
-                    rest = sent - (time.monotonic() - start)
-                    if rest > 0:
-                        await asyncio.sleep(rest)
-                await self._ensure(rate)
-                start, sent = None, 0.0
-            assert self.proc is not None and self.proc.stdin is not None
-            step = max(1, int(rate * self.CHUNK_S))
-            for i in range(0, audio.size, step):
-                chunk = np.ascontiguousarray(audio[i : i + step], dtype=np.float32)
-                now = time.monotonic()
-                if start is None:
-                    start = now
-                    if on_start:
-                        on_start()
-                elif sent < now - start:  # faltou áudio: o som parou, recomeça a contagem daqui
-                    start = now - sent
-                self.proc.stdin.write(chunk.tobytes())
-                await self.proc.stdin.drain()
-                sent += chunk.size / rate
-                ahead = sent - (time.monotonic() - start)
-                if ahead > self.AHEAD_S:
-                    await asyncio.sleep(ahead - self.AHEAD_S)
-                self.on_level(*analyze(chunk, rate))
-        if start is not None:
-            rest = sent - (time.monotonic() - start)
-            if rest > 0:
-                await asyncio.sleep(rest)
+        tail: np.ndarray | None = None  # últimos ms guardados para um fade-out limpo se faltar áudio
+        fade_in = False
+        stalled_at: float | None = None
+        rate = 0
+        try:
+            while True:
+                if start is None or stalled_at is not None:
+                    # junta a reserva antes de (re)começar; espera no máximo 1,5 s
+                    t0 = time.monotonic()
+                    while not st['done'] and st['secs'] < target and time.monotonic() - t0 < 1.5:
+                        await wait_arrival(0.1)
+                    if not queue:
+                        break
+                    if stalled_at is not None:
+                        self.gap_s += time.monotonic() - stalled_at
+                        stalled_at, fade_in = None, True
+                        start = time.monotonic() - sent  # recomeça a linha do tempo daqui
+                if not queue:
+                    if st['done']:
+                        break
+                    lead = sent - (time.monotonic() - start) if start is not None else 0.0
+                    if lead > self.FADE_S * 2:
+                        await wait_arrival(lead - self.FADE_S * 2)
+                        continue
+                    # vai faltar áudio: fecha a frase com fade-out em vez de cortar no meio da onda
+                    if tail is not None:
+                        await self._write(tail * np.linspace(1.0, 0.0, tail.size, dtype=np.float32), rate)
+                        sent += tail.size / rate
+                        tail = None
+                    self.gaps += 1
+                    stalled_at = time.monotonic()
+                    target = min(self.MAX_BUFFER_S, max(target * 2, 0.5))
+                    continue
+                audio, r = queue.popleft()
+                st['secs'] -= audio.size / r
+                if rec is not None:
+                    rec.append(audio)
+                if self.proc is None or self.proc.returncode is not None or self.rate != r:
+                    if start is not None:  # troca de taxa: espera tocar o que já foi enviado
+                        rest = sent - (time.monotonic() - start)
+                        if rest > 0:
+                            await asyncio.sleep(rest)
+                    await self._ensure(r)
+                    start, sent, tail = None, 0.0, None
+                rate = r
+                if tail is not None:
+                    audio = np.concatenate([tail, audio])
+                    tail = None
+                if fade_in:
+                    n = min(audio.size, int(rate * self.FADE_S))
+                    audio = audio.copy()
+                    audio[:n] *= np.linspace(0.0, 1.0, n, dtype=np.float32)
+                    fade_in = False
+                keep = int(rate * self.FADE_S)
+                if not queue and not st['done'] and audio.size > keep * 2:
+                    audio, tail = audio[:-keep], audio[-keep:].copy()
+                step = max(1, int(rate * self.CHUNK_S))
+                for i in range(0, audio.size, step):
+                    chunk = np.ascontiguousarray(audio[i : i + step], dtype=np.float32)
+                    now = time.monotonic()
+                    if start is None:
+                        start = now
+                        if on_start:
+                            on_start()
+                    elif sent < now - start - 0.005:  # o laço atrasou e o som esvaziou
+                        self.gaps += 1
+                        self.gap_s += (now - start) - sent
+                        start = now - sent
+                    await self._write(chunk, rate)
+                    sent += chunk.size / rate
+                    ahead = sent - (time.monotonic() - start)
+                    level = analyze(chunk, rate)
+                    loop.call_later(max(0.0, ahead - chunk.size / rate), self.on_level, *level)
+                    if ahead > self.AHEAD_S:
+                        want = ahead - self.AHEAD_S
+                        t_sleep = time.monotonic()
+                        await asyncio.sleep(want)
+                        self.lag_max = max(self.lag_max, time.monotonic() - t_sleep - want)
+            if tail is not None and rate:
+                await self._write(tail, rate)
+                sent += tail.size / rate
+            if start is not None:
+                rest = sent - (time.monotonic() - start)
+                if rest > 0:
+                    await asyncio.sleep(rest)
+        finally:
+            feeder.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await feeder
+        if rec:
+            import wave
+
+            pcm = (np.clip(np.concatenate(rec), -1, 1) * 32767).astype('<i2')
+            with wave.open(f'{dbg}/fala-{int(time.time())}.wav', 'wb') as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(self.rate or 24000)
+                w.writeframes(pcm.tobytes())
+
+    async def _write(self, chunk: np.ndarray, rate: int) -> None:
+        assert self.proc is not None and self.proc.stdin is not None
+        self.proc.stdin.write(np.ascontiguousarray(chunk, dtype=np.float32).tobytes())
+        await self.proc.stdin.drain()
 
     async def stop(self) -> None:
         proc, self.proc = self.proc, None

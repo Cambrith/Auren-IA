@@ -266,3 +266,82 @@ def test_minerva_desligue_switches_off_until_called_again():
         assert d.state == 'listening' and d.mic.open
 
     run(go())
+
+
+def _fake_player(monkeypatch):
+    """Player sem paplay: registra o que seria tocado e quando."""
+    import time as _t
+    from minerva_voice.audio import Player
+
+    player = Player(lambda *a: None)
+    out: list = []
+
+    async def ensure(rate):
+        player.rate, player.proc = rate, type('P', (), {'returncode': None})()
+
+    async def write(chunk, rate):
+        out.append((_t.monotonic(), chunk.copy()))
+
+    monkeypatch.setattr(player, '_ensure', ensure)
+    monkeypatch.setattr(player, '_write', write)
+    return player, out
+
+
+def test_player_smooths_network_jitter_without_choppy_gaps(monkeypatch):
+    import asyncio
+    import numpy as np
+
+    player, out = _fake_player(monkeypatch)
+    rate = 24000
+    tone = np.sin(np.arange(rate * 3) * 2 * np.pi * 220 / rate).astype(np.float32) * 0.5
+
+    async def gemini():  # pedaços de 280 ms quase em tempo real, com uma parada de 0,35 s
+        step = int(rate * 0.28)
+        for k, i in enumerate(range(0, tone.size, step)):
+            yield tone[i : i + step], rate
+            await asyncio.sleep(0.27 if k != 3 else 0.62)
+
+    asyncio.run(player.play_stream(gemini()))
+    played = np.concatenate([c for _, c in out])
+    assert played.size == tone.size  # nada perdido nem duplicado
+    assert player.gaps <= 1  # no máximo uma pausa limpa, em vez de vários cortes
+    # nenhum salto brusco entre amostras: sem estalo nas emendas nem nas pausas
+    assert np.abs(np.diff(played)).max() < 0.1
+
+
+def test_player_steady_stream_has_no_pause(monkeypatch):
+    import asyncio
+    import numpy as np
+
+    player, out = _fake_player(monkeypatch)
+    rate = 24000
+    tone = np.sin(np.arange(rate * 2) * 2 * np.pi * 330 / rate).astype(np.float32) * 0.5
+
+    async def gemini():  # chega um pouco mais rápido que o tempo real, como na maior parte das falas
+        step = int(rate * 0.25)
+        for i in range(0, tone.size, step):
+            yield tone[i : i + step], rate
+            await asyncio.sleep(0.2)
+
+    asyncio.run(player.play_stream(gemini()))
+    assert player.gaps == 0
+    assert np.concatenate([c for _, c in out]).size == tone.size
+
+
+def test_player_starts_as_soon_as_the_reserve_fills(monkeypatch):
+    """Juntar a reserva não pode travar quem entrega o áudio (antes travava 1,5 s)."""
+    import asyncio
+    import time as _t
+    import numpy as np
+
+    player, out = _fake_player(monkeypatch)
+    rate = 24000
+
+    async def gemini():
+        for _ in range(8):
+            yield np.zeros(int(rate * 0.1), np.float32), rate
+            await asyncio.sleep(0.02)
+
+    t0 = _t.monotonic()
+    asyncio.run(player.play_stream(gemini()))
+    assert out[0][0] - t0 < 0.3  # começou com a reserva (0,3 s de áudio chega em ~0,06 s)
