@@ -21,7 +21,17 @@ from minerva_voice.audio import MIC_RATE
 # Variações que o Whisper costuma escrever para "Minerva".
 _KNOWN = {'minerva', 'minerba', 'menerva', 'minerv', 'minerval', 'minelva', 'miniva'}
 _LEADING = {'ei', 'ey', 'hey', 'oi', 'ok', 'okay', 'o', 'a', 'e', 'alo', 'ola'}
-MAX_WAKE_AUDIO_S = 8.0  # falas longas (TV, conversa) só têm o começo analisado
+MAX_WAKE_AUDIO_S = 2.4  # o nome vem no começo: só os primeiros segundos de cada fala são analisados
+_OFF = re.compile(
+    r'^(?:(?:pode|por favor|agora|voce|vai)\s+)*'
+    r'(?:desliga|desligue|desligar|desligada|desativa|desative|desativar|dorme|durma|dormir)'
+    r'(?:\s+(?:se|voce|agora|por favor|ai|minerva|a escuta))*$'
+)
+
+
+def is_off_command(text: str) -> bool:
+    """'Minerva, desligue' (só isso): para de ouvir o nome. 'Desliga o computador' não conta."""
+    return bool(_OFF.match(' '.join(_norm(text))))
 
 
 def _norm(text: str) -> list[str]:
@@ -69,7 +79,7 @@ class WakeDetector:
     def __init__(self, model: str = 'base', words: tuple[str, ...] = ('minerva',), threads: int = 0) -> None:
         self.model_name = model
         self.words = tuple(w.lower() for w in words)
-        self.threads = threads or 8
+        self.threads = threads or 4  # mais threads disputam o processador com o resto e ficam mais lentas
         self._model = None
         self._lock = threading.Lock()
 
@@ -82,9 +92,9 @@ class WakeDetector:
                     self.model_name, device='cpu', compute_type='int8_float32', cpu_threads=self.threads
                 )
 
-    def transcribe(self, audio: np.ndarray) -> str:
+    def transcribe(self, audio: np.ndarray, max_s: float = MAX_WAKE_AUDIO_S) -> str:
         self.warm()
-        audio = audio[: int(MAX_WAKE_AUDIO_S * MIC_RATE)].astype(np.float32)
+        audio = audio[: int(max_s * MIC_RATE)].astype(np.float32)
         with self._lock:
             segments, _ = self._model.transcribe(
                 audio,
@@ -97,17 +107,19 @@ class WakeDetector:
             )
             return ' '.join(s.text for s in segments).strip()
 
-    def check(self, audio: np.ndarray) -> tuple[bool, str, str]:
+    def check(self, audio: np.ndarray, max_s: float = MAX_WAKE_AUDIO_S) -> tuple[bool, str, str]:
         """(acordou?, resto do pedido, transcrição inteira)."""
-        text = self.transcribe(audio)
+        text = self.transcribe(audio, max_s)
         ok, rest = match(text, self.words)
         return ok, rest, text
 
 
-def chime(rate: int = 24000) -> np.ndarray:
-    """Dois tons suaves e curtos (ré → lá), para o Mestre saber que ela ouviu."""
+def chime(rate: int = 24000, down: bool = False) -> np.ndarray:
+    """Dois tons suaves e curtos (ré → lá), para o Mestre saber que ela ouviu; `down` (lá → ré)
+    avisa que ela desligou."""
     out = []
-    for freq, dur in ((587.33, 0.09), (880.0, 0.14)):
+    tones = ((587.33, 0.09), (880.0, 0.14))
+    for freq, dur in (((880.0, 0.09), (587.33, 0.16)) if down else tones):
         t = np.arange(int(rate * dur)) / rate
         env = np.minimum(1.0, t / 0.012) * np.exp(-t * 9.0)
         tone = np.sin(2 * math.pi * freq * t) + 0.25 * np.sin(4 * math.pi * freq * t)

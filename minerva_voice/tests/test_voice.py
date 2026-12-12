@@ -233,3 +233,36 @@ def test_wake_word_needs_the_name_at_the_start():
     assert match('Minha mãe chegou cedo hoje.')[0] is False
     assert match('Eu estava falando da Minerva ontem')[0] is False
     assert match('')[0] is False
+
+
+def test_off_command_only_for_minerva_itself():
+    from minerva_voice.wake import is_off_command
+
+    for text in ('desligue.', 'Desliga.', 'pode desligar', 'desligue-se', 'Desative, por favor.', 'vai dormir'):
+        assert is_off_command(text), text
+    for text in ('desliga o computador', 'desligue a luz', 'que horas são?', ''):
+        assert not is_off_command(text), text
+
+
+def test_segmenter_exposes_the_speech_in_progress():
+    import numpy as np
+    from minerva_voice.vad import FRAME, Segmenter
+
+    seg = Segmenter(threshold=0.5, silence_ms=300)
+    for _ in range(40):
+        seg.push(np.ones(FRAME, np.float32), 0.9)
+    assert seg.in_speech and 1.2 < seg.speech_s < 1.6
+    assert len(seg.partial(0.5)) <= int(0.5 * 16000) + FRAME
+
+
+def test_minerva_desligue_switches_off_until_called_again():
+    async def go():
+        d, states = make_daemon()
+        d.s.wake = True
+        await d.mic.start()
+        await d.wake('desligue.')
+        assert d.state == 'off' and not d.mic.open
+        await d.command({'cmd': 'listen'})  # o atalho chama de novo
+        assert d.state == 'listening' and d.mic.open
+
+    run(go())

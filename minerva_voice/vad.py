@@ -68,6 +68,16 @@ class Segmenter:
     def frame_ms(self) -> float:
         return FRAME / MIC_RATE * 1000
 
+    @property
+    def speech_s(self) -> float:
+        """Duração da fala em andamento (com o pré-rolo), em segundos; 0 fora de fala."""
+        return len(self._frames) * self.frame_ms / 1000 if self.in_speech else 0.0
+
+    def partial(self, max_s: float) -> np.ndarray:
+        """Os primeiros `max_s` segundos da fala em andamento."""
+        n = int(max_s * 1000 / self.frame_ms)
+        return np.concatenate(self._frames[:n]) if self._frames else np.zeros(0, np.float32)
+
     def reset(self) -> None:
         self._frames, self._preroll = [], []
         self._speech_frames = self._silent_frames = 0

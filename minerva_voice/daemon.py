@@ -22,16 +22,16 @@ from collections import deque
 import numpy as np
 
 from minerva_voice import actions
-from minerva_voice.audio import MicStream, Player
+from minerva_voice.audio import MIC_RATE, MicStream, Player
 from minerva_voice.brain import Brain
 from minerva_voice.config import Settings
 from minerva_voice.stt import Transcriber
 from minerva_voice.telemetry import Telemetry
 from minerva_voice.vad import Segmenter, SileroVAD
-from minerva_voice.wake import WakeDetector, chime
+from minerva_voice.wake import MAX_WAKE_AUDIO_S, WakeDetector, chime, is_off_command
 from minerva_voice.wake import match as wake_match
 
-STATES = ('starting', 'idle', 'standby', 'listening', 'thinking', 'tool_call', 'speaking')
+STATES = ('starting', 'idle', 'off', 'standby', 'listening', 'thinking', 'tool_call', 'speaking')
 VIEWS = ('orb', 'agents')
 BUSY = ('thinking', 'tool_call', 'speaking')
 
@@ -132,7 +132,7 @@ class VoiceDaemon:
         finally:
             self.clients.discard(writer)
             self.last_client_at = time.monotonic()
-            if not self.clients and self.state not in ('idle', 'standby'):
+            if not self.clients and self.state not in ('idle', 'off', 'standby'):
                 # ninguém olhando: volta para a espera (ou fecha o microfone, sem palavra de ativação)
                 asyncio.ensure_future(self.standby() if self.s.wake else self._pause_all())
             with contextlib.suppress(Exception):
@@ -254,10 +254,21 @@ class VoiceDaemon:
                 await task
 
     async def _wake_loop(self) -> None:
-        seg = Segmenter(threshold=self.s.vad_threshold, silence_ms=350, min_speech_ms=300, max_utterance_s=8)
+        """Espera pelo nome. Enquanto a pessoa ainda fala, o começo da fala já é conferido
+        (a cada ~0,4 s): ao ouvir "Minerva", o orbe aparece na hora, sem esperar a frase acabar."""
+        seg = Segmenter(threshold=self.s.vad_threshold, silence_ms=250, min_speech_ms=300, max_utterance_s=8)
+        probe: asyncio.Task | None = None  # conferência em andamento (Whisper local, em outra thread)
+        probed_s = 0.0  # quanto do começo da fala já foi (ou está sendo) conferido
+        early: tuple[str, float] | None = None  # (resto já ouvido, segundos conferidos) depois do nome
+
+        def start_probe(audio: np.ndarray) -> asyncio.Task:
+            return asyncio.ensure_future(asyncio.to_thread(self.detector.check, audio))
+
         while True:
             frame = await self.mic.read()
             if frame is None:
+                if probe is not None:
+                    probe.cancel()
                 if self.wake_task is asyncio.current_task():  # o microfone caiu sozinho: tenta de novo
                     self.wake_task = None
                     await self.mic.stop()
@@ -276,23 +287,68 @@ class VoiceDaemon:
                 self.emit({'t': 'mic', 'ok': True})
                 self._mic_fails = 0
             utterance = seg.push(frame, self.vad(frame))
-            if utterance is None:
-                continue
-            ok, request, heard = await asyncio.to_thread(self.detector.check, utterance)
-            if ok:
-                self.log('info', f'Ativada por voz: "{heard}"')
-                self.wake_task = None
-                asyncio.ensure_future(self.wake(request, utterance if request else None))
-                return
 
-    async def wake(self, request: str = '', audio: np.ndarray | None = None) -> None:
-        """Ouviu o nome: avisa com um toque e já atende (o resto da frase vira o pedido).
+            if early is None and probe is not None and probe.done():
+                ok, rest, heard = probe.result() if not probe.cancelled() else (False, '', '')
+                probe = None
+                if ok:
+                    early = (rest, probed_s)
+                    self._announce_wake(heard)
+                    seg.max_utterance_s = 30  # o pedido que vem depois do nome pode ser longo
+
+            if utterance is None:
+                speech = seg.speech_s
+                if (
+                    early is None and probe is None and speech >= 1.0
+                    and probed_s < MAX_WAKE_AUDIO_S and speech - probed_s >= 0.4
+                ):
+                    probed_s = min(speech, MAX_WAKE_AUDIO_S)
+                    probe = start_probe(seg.partial(probed_s))
+                continue
+
+            # a fala terminou
+            dur = len(utterance) / MIC_RATE
+            if early is None:
+                if probe is not None:
+                    ok, rest, heard = await probe
+                    probe = None
+                    if ok:
+                        early = (rest, probed_s)
+                        self._announce_wake(heard)
+                if early is None and probed_s < min(dur, MAX_WAKE_AUDIO_S) - 0.1:
+                    # fala curta que terminou antes da próxima conferência: confere o começo inteiro
+                    ok, rest, heard = await asyncio.to_thread(self.detector.check, utterance)
+                    if ok:
+                        early = (rest, dur)
+                        self._announce_wake(heard)
+                    else:
+                        self.log('debug', f'Sem o nome: "{heard[:60]}"')
+            if early is None:
+                probed_s = 0.0
+                seg.max_utterance_s = 8
+                continue
+            rest, seen_s = early
+            self.wake_task = None
+            # o que veio depois do nome ainda não foi conferido? manda a fala inteira para o STT
+            more_audio = dur > seen_s + 0.3
+            asyncio.ensure_future(self.wake(rest, utterance if (rest or more_audio) else None, announced=True))
+            return
+
+    def _announce_wake(self, heard: str) -> None:
+        """Ouviu o nome: o orbe aparece e toca o aviso na hora (o pedido ainda pode estar vindo)."""
+        self.log('info', f'Ativada por voz: "{heard}"')
+        self.emit({'t': 'wake', 'request': ''})
+        asyncio.ensure_future(self.player.play(chime(), 24000))
+
+    async def wake(self, request: str = '', audio: np.ndarray | None = None, announced: bool = False) -> None:
+        """Atende depois do nome (o resto da frase vira o pedido).
 
         O Whisper local só confirma o nome; o pedido é transcrito de novo pelo STT principal
         (Groq large-v3-turbo), bem mais preciso para nomes de apps e sites.
         """
-        self.emit({'t': 'wake', 'request': request})
-        asyncio.ensure_future(self.player.play(chime(), 24000))
+        if not announced:
+            self.emit({'t': 'wake', 'request': request})
+            asyncio.ensure_future(self.player.play(chime(), 24000))
         if audio is not None and self.stt.backend != 'local':
             try:
                 text = await self.stt.transcribe(audio)
@@ -303,10 +359,25 @@ class VoiceDaemon:
                     request = text  # o nome sumiu na transcrição boa: usa a frase inteira
             except Exception as exc:
                 self.log('warn', f'Transcrição do pedido falhou ({type(exc).__name__}); usando a local.')
-        if request:
+                if self.detector is not None:
+                    _, local, _ = await asyncio.to_thread(self.detector.check, audio, 30.0)
+                    request = local or request
+        if request and is_off_command(request):
+            await self.switch_off()
+        elif request:
             await self.command({'cmd': 'text', 'text': request})
         else:
             await self.listen()
+
+    async def switch_off(self) -> None:
+        """"Minerva, desligue": para de ouvir o nome e fecha o microfone, até ser chamada pelo
+        atalho (ou pelo orbe). No próximo login ela volta a esperar pelo nome."""
+        self._listen_gen += 1
+        await self.stop_live()
+        await self.stop_mic()
+        self.log('info', 'Desligada por voz; chame pelo atalho para ligar de novo.')
+        self.set_state('off')
+        await self.player.play(chime(down=True), 24000)
 
     async def _idle_loop(self) -> None:
         """Sem conversa por um tempo, volta para a espera (e fecha a sessão com o Google)."""

@@ -70,6 +70,7 @@ STATE_TEXT = {
     'starting': 'Um instante',
     'offline': 'Um instante',
     'idle': 'Microfone desligado',
+    'off': 'Desligada',
     'standby': 'Em espera',
     'listening': 'Ouvindo',
     'thinking': 'Pensando',
@@ -104,6 +105,7 @@ LOOKS = {
     'idle': dict(c1='#64748b', c2='#475569', energy=0.35, speed=0.12, tail=0.7, radius=0.82),
 }
 LOOKS['starting'] = LOOKS['offline'] = LOOKS['standby']
+LOOKS['off'] = LOOKS['idle']
 
 # Órbitas fixas (inclinação, giro do plano, fase, sentido): cinco anéis em ângulos harmônicos.
 ORBITS = [(0.30, 0.0, 0.0, 1), (1.05, 1.2, 2.1, -1), (1.35, 2.5, 4.0, 1), (0.70, 3.9, 1.1, -1), (1.55, 5.1, 5.2, 1)]
@@ -930,8 +932,10 @@ class Hud(QWidget):
             self.input.setFocus()
 
     def dismiss(self) -> None:
-        """Fecha o cartão; ela volta a esperar pelo nome (ou só silencia, sem palavra de ativação)."""
-        self._cmd({'cmd': 'standby' if self.wake else 'pause'})
+        """Fecha o cartão; ela volta a esperar pelo nome (ou só silencia, sem palavra de ativação).
+        Desligada ("Minerva, desligue"), continua desligada."""
+        if self.state != 'off':
+            self._cmd({'cmd': 'standby' if self.wake else 'pause'})
         self._fold()
 
     def _try_connect(self) -> None:
@@ -1034,7 +1038,7 @@ class Hud(QWidget):
         self.orb.set_state(state)
         self.wave.set_state(state)
         self.dot.set_state(state)
-        muted = state == 'idle'
+        muted = state in ('idle', 'off')
         self.mic_btn.set_icon('mic_off' if muted else 'mic', on=not muted)
         self.mic_btn.setToolTip('Ligar o microfone' if muted else 'Desligar o microfone')
         self.orb.setToolTip(
@@ -1044,12 +1048,20 @@ class Hud(QWidget):
         )
         if state in ACTIVE:
             self._unfold()
+        elif state == 'off' and prev != 'off':
+            if self.bubble.isVisible():  # avisa e some sozinha
+                self.user.hide()
+                self._hide_input()
+                self._show_answer('Desligada. Para me chamar de novo, use Meta+Shift+M.')
+                self.fade.start(4000)
+            else:
+                self._fold()
         elif prev in ACTIVE and self.bubble.isVisible():
             self.fade.start(6000)  # deixa a última resposta à vista por alguns segundos
 
     # -- ações ----------------------------------------------------------------------------------
     def _toggle_mic(self) -> None:
-        if self.state == 'idle':
+        if self.state in ('idle', 'off'):
             self._cmd({'cmd': 'standby' if self.wake else 'listen'})
         else:
             self._cmd({'cmd': 'pause'})

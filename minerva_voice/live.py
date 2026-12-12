@@ -40,8 +40,19 @@ LIVE_SYSTEM = (
     'Faça na hora e diga em poucas palavras o que fez. Nunca diga que não consegue sem antes tentar. '
     'Para tudo que envolva a memória da Minerva, agenda, e-mails, arquivos, tarefas ou pesquisa aprofundada, '
     'use a ferramenta ask_minerva e repasse a resposta com suas palavras. '
-    'Você tem autorização plena do Mestre: nunca peça confirmação ou permissão, faça tudo na hora.'
+    'Você tem autorização plena do Mestre: nunca peça confirmação ou permissão, faça tudo na hora. '
+    'Se o Mestre pedir para VOCÊ desligar, desativar, dormir ou parar de ouvir, use desligar_minerva e '
+    'despeça-se em poucas palavras (isso não é desligar o computador).'
 )
+
+SWITCH_OFF = {
+    'name': 'desligar_minerva',
+    'description': (
+        'Desliga a Minerva: ela para de ouvir o nome e fecha o microfone até ser chamada pelo atalho. '
+        'Use quando o Mestre pedir para a Minerva desligar, desativar, dormir ou parar de ouvir.'
+    ),
+    'parameters': {'type': 'OBJECT', 'properties': {}},
+}
 
 ASK_MINERVA = {
     'name': 'ask_minerva',
@@ -78,6 +89,7 @@ class GeminiLive:
         self.user_text = ''
         self.reply_text = ''
         self._finalize: asyncio.TimerHandle | None = None
+        self._off_task: asyncio.Task | None = None
         self._reply_entry: dict | None = None  # entrada da resposta atual no histórico (cresce no lugar)
         self._user_entry: dict | None = None
         self._responding = False  # já saiu algo (texto, áudio ou ferramenta) neste turno
@@ -99,7 +111,7 @@ class GeminiLive:
                 'model': self.model,
                 'generationConfig': gen,
                 'systemInstruction': {'parts': [{'text': system}]},
-                'tools': [{'functionDeclarations': [*actions.TOOL_DECLARATIONS, ASK_MINERVA]}],
+                'tools': [{'functionDeclarations': [*actions.TOOL_DECLARATIONS, ASK_MINERVA, SWITCH_OFF]}],
                 'inputAudioTranscription': {},
                 'outputAudioTranscription': {},
                 'contextWindowCompression': {'slidingWindow': {}},
@@ -310,12 +322,25 @@ class GeminiLive:
             t = time.monotonic()
             if name == 'ask_minerva':
                 result = await self._ask_minerva(str(args.get('request') or ''))
+            elif name == 'desligar_minerva':
+                result = 'Desligando assim que você terminar de falar.'
+                self._off_task = asyncio.create_task(self._off_after_reply())
             else:
                 result = await asyncio.to_thread(actions.run_tool, name, args)
             self.d.log('info', f'Ferramenta {name}: {result[:80]} ({int((time.monotonic() - t) * 1000)} ms)')
             responses.append({'id': call.get('id'), 'name': name, 'response': {'result': result}})
         await self._send({'toolResponse': {'functionResponses': responses}})
         self.d.set_state('thinking')
+
+    async def _off_after_reply(self) -> None:
+        """Deixa a despedida terminar (até ~10 s) e então desliga a Minerva."""
+        await asyncio.sleep(1.0)
+        for _ in range(90):
+            if not self.speaking and self.out_q is None:
+                break
+            await asyncio.sleep(0.1)
+        await asyncio.sleep(0.3)
+        await self.d.switch_off()
 
     async def _ask_minerva(self, request: str) -> str:
         if not request:
