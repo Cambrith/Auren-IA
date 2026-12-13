@@ -37,6 +37,9 @@ from minerva_voice.wake import match as wake_match
 STATES = ('starting', 'idle', 'off', 'standby', 'listening', 'thinking', 'tool_call', 'speaking')
 VIEWS = ('orb', 'agents')
 BUSY = ('thinking', 'tool_call', 'speaking')
+# depois do nome, espera o pedido acabar por no máximo isto: falando sem pausa (ou com a TV ligada),
+# a conversa abre mesmo assim, e o resto do que for dito já chega ao Gemini pelo microfone
+AFTER_NAME_S = 8.0
 
 
 class VoiceDaemon:
@@ -97,6 +100,8 @@ class VoiceDaemon:
     def set_state(self, state: str, detail: str = '') -> None:
         if state == self.state and detail == self.detail:
             return
+        if state != self.state:
+            self.log('debug', f'Estado: {self.state} → {state}')  # no journal: dá para ver quem encerrou
         self.state, self.detail = state, detail
         self.emit({'t': 'state', 'state': state, 'detail': detail, 'mic': self.mic.open})
         if state not in ('listening', 'speaking'):
@@ -144,12 +149,15 @@ class VoiceDaemon:
             self.last_client_at = time.monotonic()
             if not self.clients and self.state not in ('idle', 'off', 'standby'):
                 # ninguém olhando: volta para a espera (ou fecha o microfone, sem palavra de ativação)
+                self.log('info', f'O orbe se desconectou durante "{self.state}": de volta à espera.')
                 asyncio.ensure_future(self.standby() if self.s.wake else self._pause_all())
             with contextlib.suppress(Exception):
                 writer.close()
 
     async def command(self, msg: dict) -> None:
         cmd = msg.get('cmd')
+        if cmd in ('toggle', 'listen', 'standby', 'pause', 'interrupt'):
+            self.log('debug', f'Comando "{cmd}" recebido em "{self.state}".')
         if cmd in ('toggle', 'listen'):
             asyncio.ensure_future(self.computer.note_focus())  # chamada pelo atalho: anota a janela em uso
         if cmd == 'toggle':
@@ -354,7 +362,7 @@ class VoiceDaemon:
                 if hint == 'strong':
                     early = (None, seg.speech_s)  # o resto do pedido vem do STT, no fim da fala
                     self._announce_wake('Minerva (Vosk)')
-                    seg.max_utterance_s = 30
+                    seg.max_utterance_s = seg.speech_s + AFTER_NAME_S
                 elif hint == 'weak':
                     suspect = True
                     rush_at = seg.speech_s + 0.4  # o Vosk avisa no meio do nome ("Mine…"): deixa terminar
@@ -371,7 +379,7 @@ class VoiceDaemon:
                 if score < vp.instant:
                     early = (None, seg.speech_s)  # é ele: o pedido vem do STT no fim da fala
                     self._announce_wake(f'Minerva (sua voz, {score:.2f})')
-                    seg.max_utterance_s = 30
+                    seg.max_utterance_s = seg.speech_s + AFTER_NAME_S
 
             if early is None and probe is not None and probe.done():
                 ok, rest, heard = probe.result() if not probe.cancelled() else (False, '', '')
@@ -379,7 +387,7 @@ class VoiceDaemon:
                 if ok:
                     early = (rest, probed_s)
                     self._announce_wake(heard)
-                    seg.max_utterance_s = 30  # o pedido que vem depois do nome pode ser longo
+                    seg.max_utterance_s = seg.speech_s + AFTER_NAME_S  # o pedido depois do nome pode ser longo
 
             if utterance is None:
                 speech = seg.speech_s
@@ -400,7 +408,7 @@ class VoiceDaemon:
             rush_at = None
             was_suspect, suspect = suspect, False
             voiced, voice = 0, None
-            done_checks, checks = checks, 0
+            checks = 0
             if spotter is not None:
                 spotter.reset()
             if early is None:
@@ -410,9 +418,10 @@ class VoiceDaemon:
                     if ok:
                         early = (rest, probed_s)
                         self._announce_wake(heard)
-                if early is None and (spotter is None or (was_suspect and done_checks < 2)) \
-                        and probed_s < min(dur, MAX_WAKE_AUDIO_S) - 0.1:
-                    # fala curta que terminou antes da próxima conferência: confere o começo inteiro
+                if early is None and (spotter is None or was_suspect) \
+                        and probed_s < min(dur, MAX_WAKE_AUDIO_S) - 0.01:
+                    # as conferências do meio da fala podem ter pegado o nome pela metade ("Minha."):
+                    # no fim, confere o começo inteiro (uma vez por fala suspeita; é barato)
                     ok, rest, heard = await asyncio.to_thread(self.detector.check, utterance)
                     if ok:
                         early = (rest, dur)

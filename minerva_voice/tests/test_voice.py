@@ -541,3 +541,103 @@ def test_missing_mic_is_retried_quickly_and_reported_once():
     d, waits, restarts = asyncio.run(go())
     assert waits == [0.5, 2.0, 2.0] and len(restarts) == 3
     assert sum('Sem microfone' in l['msg'] for l in d.logs) == 1
+
+
+def test_name_cut_short_by_the_early_checks_is_confirmed_at_the_end():
+    """O Vosk desconfiou e o Whisper conferiu cedo, com o nome ainda pela metade ("Minha."):
+    no fim da fala, o Whisper confere a fala inteira antes de desistir (antes ela ficava quieta)."""
+    import asyncio
+    import numpy as np
+    from minerva_voice.audio import FRAME
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    class Spot:
+        def __init__(self):
+            self.n = 0
+
+        def reset(self):
+            pass
+
+        def push(self, frame):
+            self.n += 1
+            return 'weak' if self.n == 9 else ''  # "Mine…": talvez seja o nome
+
+    class Det:
+        voiceprint = None
+        full = 0
+
+        def check(self, audio, max_s=3.0):
+            if audio.size >= self.full:
+                return True, '', 'Minerva'
+            return False, '', 'Minha.'
+
+    async def go():
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True))
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.spotter, d.detector, d.vad = Spot(), Det(), FakeVAD()
+        frames = [0.0] * 8 + [0.9] * 40 + [0.0] * 10
+        d.detector.full = (len(frames) - 8 - 2) * FRAME  # só a fala inteira tem o nome todo
+        woke = []
+
+        async def fake_wake(request='', audio=None, announced=False):
+            woke.append(announced)
+        d.wake = fake_wake
+        await d.mic.start()
+        d.wake_task = asyncio.current_task()
+        loop = asyncio.ensure_future(d._wake_loop())
+        for p in frames:
+            d.mic.queue.put_nowait(np.full(FRAME, p, np.float32))
+            await asyncio.sleep(0.01)  # as conferências do Whisper terminam no meio da fala
+        await asyncio.wait_for(loop, 5)
+        await asyncio.sleep(0)
+        return woke
+
+    assert asyncio.run(go()) == [True]
+
+
+def test_name_heard_mid_speech_opens_without_waiting_the_speech_to_end():
+    """Ouviu "Minerva" e o Mestre (ou a TV) continua falando sem pausa: ela abre a conversa em
+    até ~8 s depois do nome, em vez de esperar a fala acabar (até 30 s, parecia que não ouviu)."""
+    import asyncio
+    import numpy as np
+    from minerva_voice.audio import FRAME, MIC_RATE
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    class Spot:
+        n = 0
+
+        def reset(self):
+            pass
+
+        def push(self, frame):
+            self.n += 1
+            return 'strong' if self.n == 20 else ''
+
+    class Det:
+        voiceprint = None
+
+        def check(self, audio, max_s=3.0):
+            return False, '', ''
+
+    async def go():
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True))
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.spotter, d.detector, d.vad = Spot(), Det(), FakeVAD()
+        d._announce_wake = lambda heard: None
+        woke = []
+
+        async def fake_wake(request='', audio=None, announced=False):
+            woke.append(len(audio) / MIC_RATE)
+        d.wake = fake_wake
+        await d.mic.start()
+        for _ in range(int(25 / (FRAME / MIC_RATE))):  # 25 s de fala sem pausa
+            d.mic.queue.put_nowait(np.full(FRAME, 0.9, np.float32))
+        d.wake_task = asyncio.current_task()
+        await asyncio.wait_for(d._wake_loop(), 5)
+        await asyncio.sleep(0)
+        return woke
+
+    woke = asyncio.run(go())
+    assert len(woke) == 1 and woke[0] < 10
