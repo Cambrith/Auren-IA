@@ -641,3 +641,382 @@ def test_name_heard_mid_speech_opens_without_waiting_the_speech_to_end():
 
     woke = asyncio.run(go())
     assert len(woke) == 1 and woke[0] < 10
+
+
+def test_fast_spotter_weak_does_not_block_strong():
+    """Um aviso 'weak' da gramática solta não pode bloquear o 'strong' da gramática rígida."""
+    import json
+    from minerva_voice.wake import FastSpotter
+
+    class FakeRec:
+        def __init__(self, seq, final=''):
+            self.seq = list(seq)
+            self.final = final
+            self.resets = 0
+
+        def AcceptWaveform(self, _pcm):
+            return False
+
+        def PartialResult(self):
+            val = self.seq.pop(0) if self.seq else ''
+            return json.dumps({'partial': val})
+
+        def Result(self):
+            return json.dumps({'text': ''})
+
+        def FinalResult(self):
+            return json.dumps({'text': self.final})
+
+        def Reset(self):
+            self.resets += 1
+
+    spot = FastSpotter.__new__(FastSpotter)
+    spot._strict = FakeRec(['', 'minerva'], final='minerva')
+    spot._loose = FakeRec(['minerva', 'minerva'], final='minerva')
+    spot._strict_fired = False
+    spot._loose_fired = False
+
+    frame = np.zeros(FRAME, dtype=np.float32)
+    assert spot.push(frame) == 'weak'
+    assert spot.push(frame) == 'strong'
+    assert spot.push(frame) == ''
+
+    # Também testa finish() no fim da fala quando o último quadro não fechou o parcial.
+    spot.reset()
+    spot._strict = FakeRec([''], final='minerva')
+    spot._loose = FakeRec(['minerva'], final='minerva')
+    assert spot.push(frame) == 'weak'
+    assert spot.finish() == 'strong'
+
+
+def test_short_noise_resets_spotter_and_silence_skips_spotter():
+    """Silêncio não alimenta o Vosk; ruído curto descartado pelo VAD zera o spotter para o próximo 'Minerva'."""
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    class Spot:
+        def __init__(self):
+            self.pushes = 0
+            self.resets = 0
+            self.fired_in_utt = False
+
+        def reset(self):
+            self.resets += 1
+            self.fired_in_utt = False
+
+        def push(self, _frame):
+            self.pushes += 1
+            if self.fired_in_utt:
+                return ''
+            self.fired_in_utt = True
+            return 'strong' if self.pushes > 6 else 'weak'
+
+        def finish(self):
+            return ''
+
+    class Det:
+        voiceprint = None
+
+        def check(self, audio, max_s=3.0):
+            return False, '', ''
+
+    async def go():
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True))
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.spotter, d.detector, d.vad = Spot(), Det(), FakeVAD()
+        woke = []
+
+        async def fake_wake(request='', audio=None, announced=False):
+            woke.append(announced)
+
+        d.wake = fake_wake
+        await d.mic.start()
+        # 20 quadros de silêncio + 3 quadros de ruído curto (< 250 ms) + 12 quadros de silêncio + fala válida + silêncio pós-nome
+        frames = [0.0] * 20 + [0.9] * 3 + [0.0] * 12 + [0.9] * 12 + [0.0] * 26
+        for p in frames:
+            d.mic.queue.put_nowait(np.full(FRAME, p, np.float32))
+        d.wake_task = asyncio.current_task()
+        await asyncio.wait_for(d._wake_loop(), 5)
+        await asyncio.sleep(0)
+        return woke, d.spotter.pushes, d.spotter.resets
+
+    woke, pushes, resets = asyncio.run(go())
+    assert woke == [True]
+    assert pushes < 30  # os 32 quadros de silêncio puro não rodaram no Vosk
+    assert resets >= 2
+
+
+def test_wake_keeps_post_name_pause_and_skips_stt_for_bare_name():
+    """Pausa curta (~400 ms) após o nome não corta o pedido; só 'Minerva' sem pedido pula o STT."""
+    from minerva_voice.audio import MIC_RATE
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    class Spot:
+        def __init__(self, fire_at):
+            self.n = 0
+            self.fire_at = fire_at
+
+        def reset(self):
+            self.n = 0
+
+        def push(self, _frame):
+            self.n += 1
+            return 'strong' if self.n == self.fire_at else ''
+
+        def finish(self):
+            return ''
+
+    class Det:
+        voiceprint = None
+
+        def check(self, audio, max_s=3.0):
+            return False, '', ''
+
+    async def run_case(frames, fire_at):
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True))
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.spotter, d.detector, d.vad = Spot(fire_at), Det(), FakeVAD()
+        d._announce_wake = lambda heard: None
+        calls = []
+
+        async def fake_wake(request='', audio=None, announced=False):
+            calls.append((request, len(audio) / MIC_RATE if audio is not None else None))
+
+        d.wake = fake_wake
+        await d.mic.start()
+        for p in frames:
+            d.mic.queue.put_nowait(np.full(FRAME, p, np.float32))
+        d.wake_task = asyncio.current_task()
+        await asyncio.wait_for(d._wake_loop(), 5)
+        await asyncio.sleep(0)
+        return calls
+
+    # 1) Só "Minerva" (~0,64 s) + silêncio: deve pular o STT (audio=None)
+    bare = run_case([0.0] * 4 + [0.9] * 20 + [0.0] * 26, fire_at=18)
+    assert asyncio.run(bare) == [('', None)]
+
+    # 2) "Minerva" + pausa natural de 416 ms (13 frames) + pedido (~0,96 s): não deve cortar no meio
+    with_pause = run_case([0.0] * 4 + [0.9] * 22 + [0.0] * 13 + [0.9] * 30 + [0.0] * 26, fire_at=20)
+    res = asyncio.run(with_pause)
+    assert len(res) == 1 and res[0][1] is not None and res[0][1] > 2.0
+
+
+def test_hotplug_event_interrupts_mic_retry_immediately():
+    """Evento de hot-plug acorda a espera de microfone na hora e reopening reabre sem sair do laço."""
+    import time as _t
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    async def go():
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True))
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.vad = FakeVAD()
+
+        async def describe():
+            return 'USB Mic'
+
+        d.mic.describe = describe
+        d.mic.stalled = False
+        restarted = []
+
+        async def fake_standby():
+            restarted.append(_t.monotonic())
+
+        d.standby = fake_standby
+        t0 = _t.monotonic()
+        d._mic_fails = 1  # próxima espera seria 2,0 s sem o evento de hot-plug
+        loop_task = asyncio.create_task(d._wake_loop())
+        d.wake_task = loop_task
+        await asyncio.sleep(0.05)
+        await d._on_audio_change()
+        await asyncio.wait_for(loop_task, 1.0)
+        assert len(restarted) == 1 and (restarted[0] - t0) < 0.6
+
+        # Agora testa reopening=True em fluxo ativo dentro do mesmo _wake_loop
+        d2 = VoiceDaemon(Settings(gemini_api_key='x', wake=True))
+        d2.mic, d2.player, d2.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d2.vad = FakeVAD()
+        d2.spotter = type('S', (), {'reset': lambda self: None, 'push': lambda self, f: 'strong', 'finish': lambda self: ''})()
+        woke = []
+
+        async def fake_wake(request='', audio=None, announced=False):
+            woke.append(True)
+
+        d2.wake = fake_wake
+        await d2.mic.start()
+        d2.mic.reopening = True
+        d2.mic.queue.put_nowait(None)  # força troca imediata
+        t_loop = asyncio.create_task(d2._wake_loop())
+        d2.wake_task = t_loop
+        await asyncio.sleep(0.1)
+        assert d2.mic.starts == 2
+        for p in [0.9] * 12 + [0.0] * 26:
+            d2.mic.queue.put_nowait(np.full(FRAME, p, np.float32))
+        await asyncio.wait_for(t_loop, 2.0)
+        await asyncio.sleep(0)
+        assert woke == [True]
+
+    asyncio.run(go())
+
+
+def test_listen_without_mic_refuses_gemini_and_stays_in_standby():
+    """Sem microfone, listen() não abre sessão Gemini e mantém o standby; starting bloqueia duplicatas."""
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    async def go():
+        d = VoiceDaemon(Settings(gemini_api_key='teste', wake=True))
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.vad = FakeVAD()
+        events = []
+        d.emit = events.append
+        opened = []
+
+        async def fake_check():
+            return False, '', 'nenhum microfone'
+
+        d.mic.check_available = fake_check
+
+        async def fake_standby():
+            d.set_state('standby')
+
+        d._standby_unlocked = fake_standby
+
+        async def fake_live():
+            opened.append(1)
+
+        d._listen_live = fake_live
+        await d.listen()
+        assert opened == []
+        assert d.state == 'standby'
+        assert any(e.get('t') == 'mic' and e.get('ok') is False for e in events)
+
+        # Modo texto (allow_no_mic=True) ainda pode abrir mesmo sem microfone
+        await d.listen(allow_no_mic=True)
+        assert opened == [1]
+
+        # Se já está em 'starting' com live_task rodando, uma segunda chamada não cria sessão paralela
+        d2, _ = make_daemon()
+        d2.set_state('starting')
+        d2.live_task = asyncio.create_task(asyncio.sleep(1.0))
+        real_listen_live = VoiceDaemon._listen_live.__get__(d2, VoiceDaemon)
+        await real_listen_live()
+        assert not d2.mic.open
+        d2.live_task.cancel()
+
+    asyncio.run(go())
+
+
+def test_live_mic_sender_recovers_on_hotplug():
+    """GeminiLive._mic_sender troca de microfone no meio da conversa quando mic.reopening=True."""
+    from minerva_voice.live import GeminiLive
+
+    async def go():
+        d, _ = make_daemon()
+        live = GeminiLive(d, 'models/x', 'Kore', 'k', False)
+        sent = []
+
+        async def fake_send(msg):
+            sent.append(msg)
+
+        live._send = fake_send
+        live.ws = object()
+        await d.mic.start()
+        d.mic.reopening = True
+        d.mic.queue.put_nowait(None)
+
+        sender = asyncio.create_task(live._mic_sender(d.mic))
+        await asyncio.sleep(0.1)
+        assert d.mic.starts == 2
+        d.mic.queue.put_nowait(np.full(FRAME, 0.1, np.float32))
+        d.mic.queue.put_nowait(np.full(FRAME, 0.1, np.float32))
+        await asyncio.sleep(0.05)
+        live.ws = None
+        d.mic.queue.put_nowait(None)
+        await asyncio.wait_for(sender, 2.0)
+        assert len(sent) == 1
+
+    asyncio.run(go())
+
+
+def test_frame_agc_boosts_quiet_speech_without_clipping():
+    """FrameAGC amplifica fala baixa (0,005 RMS) sem amplificar silêncio puro."""
+    from minerva_voice.wake import FrameAGC
+
+    agc = FrameAGC()
+    silence = np.full(FRAME, 1e-4, dtype=np.float32)
+    out_sil = agc.apply(silence)
+    assert np.max(np.abs(out_sil)) < 0.01
+    assert agc.gain == 3.0  # não subiu no silêncio
+
+    # Fala baixa (~0,005 RMS) sobe suavemente até perto de ~0,10 RMS
+    quiet = (0.007 * np.sin(2 * np.pi * 220 * np.arange(FRAME) / 16000)).astype(np.float32)
+    for _ in range(12):
+        scaled = agc.apply(quiet)
+    rms_out = float(np.sqrt(np.mean(scaled * scaled)))
+    assert 0.04 < rms_out < 0.15
+    assert np.max(np.abs(scaled)) <= 0.98
+
+
+def test_wake_loop_stays_responsive_while_whisper_verifies_previous_utterance():
+    """Uma conferência lenta do Whisper em uma fala anterior não trava o 'Minerva' da próxima."""
+    import time as _t
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    class Spot:
+        def __init__(self):
+            self.utt = 0
+            self.n = 0
+
+        def reset(self):
+            if self.n > 0:
+                self.utt += 1
+            self.n = 0
+
+        def push(self, _frame):
+            self.n += 1
+            if self.utt == 0:
+                return 'weak' if self.n == 11 else ''
+            return 'strong' if self.n == 11 else ''
+
+        def finish(self):
+            return ''
+
+    class SlowDet:
+        voiceprint = None
+
+        def check(self, audio, max_s=3.0):
+            _t.sleep(0.55)  # simula Whisper lento em thread separada
+            return False, '', 'outra coisa'
+
+    async def go():
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True))
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.spotter, d.detector, d.vad = Spot(), SlowDet(), FakeVAD()
+        woke = []
+
+        async def fake_wake(request='', audio=None, announced=False):
+            woke.append(_t.monotonic())
+
+        d.wake = fake_wake
+        await d.mic.start()
+        t_loop = asyncio.create_task(d._wake_loop())
+        d.wake_task = t_loop
+
+        # Fala 1 (dispara Whisper lento de 0,55 s)
+        for p in [0.9] * 12 + [0.0] * 10:
+            d.mic.queue.put_nowait(np.full(FRAME, p, np.float32))
+        await asyncio.sleep(0.05)
+
+        # Fala 2 logo em seguida (0,05 s depois): tem de acordar na hora, sem esperar 0,55 s
+        t0 = _t.monotonic()
+        for p in [0.9] * 12 + [0.0] * 24:
+            d.mic.queue.put_nowait(np.full(FRAME, p, np.float32))
+        await asyncio.wait_for(t_loop, 2.0)
+        await asyncio.sleep(0)
+        assert len(woke) == 1
+        assert (woke[0] - t0) < 0.35
+
+    asyncio.run(go())

@@ -57,7 +57,7 @@ class Segmenter:
     silence_ms: float = 700
     min_speech_ms: float = 250
     max_utterance_s: float = 30
-    preroll_frames: int = 8  # ~256 ms antes do início, para não cortar a 1ª sílaba
+    preroll_frames: int = 10  # ~320 ms antes do início, para não cortar a 1ª sílaba
     _frames: list = field(default_factory=list)
     _preroll: list = field(default_factory=list)
     _speech_frames: int = 0

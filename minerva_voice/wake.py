@@ -22,7 +22,10 @@ import numpy as np
 from minerva_voice.audio import MIC_RATE
 
 # Variações que o Whisper costuma escrever para "Minerva".
-_KNOWN = {'minerva', 'minerba', 'menerva', 'minerv', 'minerval', 'minelva', 'miniva'}
+_KNOWN = {
+    'minerva', 'minerba', 'menerva', 'minerv', 'minerval', 'minelva', 'miniva',
+    'mineva', 'minheva', 'minerve', 'minervas',
+}
 _LEADING = {'ei', 'ey', 'hey', 'oi', 'ok', 'okay', 'o', 'a', 'e', 'alo', 'ola'}
 MAX_WAKE_AUDIO_S = 2.4  # o nome vem no começo: só os primeiros segundos de cada fala são analisados
 _OFF = re.compile(
@@ -76,6 +79,40 @@ def match(text: str, words: tuple[str, ...] = ('minerva',)) -> tuple[bool, str]:
     return False, ''
 
 
+def _normalize_audio(audio: np.ndarray, target_peak: float = 0.5, max_gain: float = 15.0) -> np.ndarray:
+    """Amplifica falas baixas sem estourar picos e sem amplificar silêncio puro."""
+    x = np.asarray(audio, dtype=np.float32)
+    if x.size == 0:
+        return x
+    peak = float(np.max(np.abs(x)))
+    if peak < 1e-4:
+        return x
+    gain = min(max_gain, max(1.0, target_peak / peak))
+    return np.clip(x * gain, -0.98, 0.98).astype(np.float32)
+
+
+class FrameAGC:
+    """Ganho automático quadro a quadro (32 ms) para falas baixas ou distantes do microfone."""
+
+    def __init__(self, target: float = 0.10, max_gain: float = 15.0, min_rms: float = 0.0015) -> None:
+        self.target = target
+        self.max_gain = max_gain
+        self.min_rms = min_rms
+        self.gain = 3.0
+
+    def reset(self) -> None:
+        self.gain = 3.0
+
+    def apply(self, frame: np.ndarray) -> np.ndarray:
+        x = np.asarray(frame, dtype=np.float32)
+        rms = float(np.sqrt(np.mean(x * x))) if x.size else 0.0
+        if rms >= self.min_rms:
+            want = min(self.max_gain, max(1.0, self.target / rms))
+            alpha = 0.5 if want < self.gain else 0.25
+            self.gain += (want - self.gain) * alpha
+        return np.clip(x * self.gain, -0.98, 0.98).astype(np.float32)
+
+
 class WakeDetector:
     """Transcreve falas curtas no próprio computador e procura o nome da Minerva."""
 
@@ -98,7 +135,7 @@ class WakeDetector:
 
     def transcribe(self, audio: np.ndarray, max_s: float = MAX_WAKE_AUDIO_S, hint: bool = True) -> str:
         self.warm()
-        audio = audio[: int(max_s * MIC_RATE)].astype(np.float32)
+        audio = _normalize_audio(audio[: int(max_s * MIC_RATE)])
         with self._lock:
             segments, _ = self._model.transcribe(
                 audio,
@@ -111,14 +148,21 @@ class WakeDetector:
             )
             return ' '.join(s.text for s in segments).strip()
 
-    def check(self, audio: np.ndarray, max_s: float = MAX_WAKE_AUDIO_S) -> tuple[bool, str, str]:
+    def check(
+        self, audio: np.ndarray, max_s: float = MAX_WAKE_AUDIO_S, *, strict_verify: bool | None = None
+    ) -> tuple[bool, str, str]:
         """(acordou?, resto do pedido, transcrição inteira)."""
         text = self.transcribe(audio, max_s)
         ok, rest = match(text, self.words)
         vp = self.voiceprint
-        if ok and vp is not None and vp.score(audio) >= vp.accept:
-            # não soa como o jeito do Mestre dizer o nome: confere de novo sem a dica, que faz o
-            # Whisper ouvir "Minerva" em "mineração", "minha"…
+        need_plain = False
+        if ok:
+            if strict_verify is True:
+                need_plain = True
+            elif strict_verify is None and vp is not None and vp.score(audio) >= vp.accept:
+                need_plain = True
+        if need_plain:
+            # não soa como o jeito do Mestre (ou o Vosk ouviu palavra parecida): confere sem a dica
             plain = self.transcribe(audio, max_s, hint=False)
             ok = match(plain, self.words)[0]
             if not ok:
@@ -143,6 +187,7 @@ class FastSpotter:
 
     STRICT = ['minerva', 'ei', 'oi', 'ok', 'menina', 'mineração', 'minuto', 'ninguém', 'vem', 'venha', '[unk]']
     LOOSE = ['minerva', '[unk]']
+    CONFUSABLES = {'menina', 'mineração', 'minuto', 'ninguém', 'vem', 'venha'}
 
     def __init__(self, model_dir: Path = VOSK_MODEL) -> None:
         import vosk
@@ -152,7 +197,10 @@ class FastSpotter:
         self._model = vosk.Model(str(model_dir))
         self._strict = self._rec(self.STRICT)
         self._loose = self._rec(self.LOOSE)
-        self._spent = False  # já deu sinal nesta fala
+        self._agc = FrameAGC()
+        self._strict_fired = False
+        self._loose_fired = False
+        self.saw_confusable = False
 
     @classmethod
     def create(cls) -> 'FastSpotter | None':
@@ -177,26 +225,61 @@ class FastSpotter:
             return False
         return False
 
-    def _heard(self, rec, pcm: bytes) -> bool:
+    def _note_confusable(self, text: str) -> None:
+        tokens = text.split()[:3]
+        if 'minerva' not in tokens and any(t in self.CONFUSABLES for t in tokens):
+            self.saw_confusable = True
+
+    def _heard(self, rec, pcm: bytes, track_confusable: bool = False) -> bool:
         done = rec.AcceptWaveform(pcm)
         text = json.loads(rec.Result())['text'] if done else json.loads(rec.PartialResult())['partial']
+        if track_confusable:
+            self._note_confusable(text)
         return self._name_first(text)
 
     def push(self, frame: np.ndarray) -> str:
-        """'strong' (é ela), 'weak' (talvez: confira já) ou '' — no máximo um sinal por fala."""
-        pcm = (np.clip(frame, -1, 1) * 32767).astype('<i2').tobytes()
-        strong = self._heard(self._strict, pcm)
-        weak = self._heard(self._loose, pcm)
-        if self._spent or not (strong or weak):
-            return ''
-        self._spent = True
-        return 'strong' if strong else 'weak'
+        """'strong' (é ela), 'weak' (talvez: confira já) ou '' — weak nunca bloqueia strong."""
+        agc = getattr(self, '_agc', None)
+        scaled = agc.apply(frame) if agc is not None else frame
+        pcm = (np.clip(scaled, -1, 1) * 32767).astype('<i2').tobytes()
+        strong = False
+        if not self._strict_fired:
+            strong = self._heard(self._strict, pcm, track_confusable=True)
+        if strong:
+            self._strict_fired = True
+            self._loose_fired = True
+            return 'strong'
+        if not self._loose_fired and self._heard(self._loose, pcm):
+            self._loose_fired = True
+            return 'weak'
+        return ''
+
+    def finish(self) -> str:
+        """Fecha a fala atual no Kaldi para capturar o nome caso o último frame não tenha fechado."""
+        if not self._strict_fired:
+            strict_text = json.loads(self._strict.FinalResult()).get('text', '')
+            self._note_confusable(strict_text)
+            if self._name_first(strict_text):
+                self._strict_fired = True
+                self._loose_fired = True
+                return 'strong'
+        if not self._loose_fired:
+            loose_text = json.loads(self._loose.FinalResult()).get('text', '')
+            if self._name_first(loose_text):
+                self._loose_fired = True
+                return 'weak'
+        return ''
 
     def reset(self) -> None:
         """Fim da fala: a próxima começa do zero."""
         self._strict.Reset()
         self._loose.Reset()
-        self._spent = False
+        self._strict_fired = False
+        self._loose_fired = False
+        self.saw_confusable = False
+        agc = getattr(self, '_agc', None)
+        if agc is not None:
+            agc.reset()
 
 
 def chime(rate: int = 24000, down: bool = False) -> np.ndarray:

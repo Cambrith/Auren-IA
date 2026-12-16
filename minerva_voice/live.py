@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 import contextlib
 import json
 import os
@@ -321,52 +322,115 @@ class GeminiLive:
         await self._send({'clientContent': {'turns': [{'role': 'user', 'parts': [{'text': text}]}], 'turnComplete': True}})
 
     # -- laço principal ----------------------------------------------------------------
+    async def _prebuffer(self, mic, buf: deque[np.ndarray]) -> None:
+        """Guarda áudio falado durante a abertura do WebSocket para nada se perder após o nome."""
+        while True:
+            frame = await mic.read()
+            if frame is None:
+                return
+            buf.append(frame)
+
     async def run(self, mic) -> None:
         import websockets
 
         t0 = time.monotonic()
-        async with websockets.connect(
-            f'{WS_URL}?key={self.key}', open_timeout=8, max_size=None, ping_interval=20
-        ) as ws:
-            self.ws = ws
-            await ws.send(json.dumps(self._setup()))
-            first = json.loads(await asyncio.wait_for(ws.recv(), 10))
-            if 'setupComplete' not in first:
-                raise RuntimeError(f'Gemini Live recusou a sessão: {str(first)[:200]}')
-            self.d.log('info', f'Gemini Live conectado em {int((time.monotonic() - t0) * 1000)} ms ({self.model[7:]})')
-            self.d.set_state('listening')
-            sender = asyncio.create_task(self._mic_sender(mic))
-            try:
-                async for raw in ws:
-                    await self._on_message(json.loads(raw))
-            finally:
-                sender.cancel()
-                if self._tool_task is not None:
-                    self._tool_task.cancel()
+        pre_frames: deque[np.ndarray] = deque(maxlen=120)
+        pre_task = asyncio.create_task(self._prebuffer(mic, pre_frames))
+        try:
+            async with websockets.connect(
+                f'{WS_URL}?key={self.key}', open_timeout=8, max_size=None, ping_interval=20
+            ) as ws:
+                self.ws = ws
+                await ws.send(json.dumps(self._setup()))
+                first = json.loads(await asyncio.wait_for(ws.recv(), 10))
+                if 'setupComplete' not in first:
+                    raise RuntimeError(f'Gemini Live recusou a sessão: {str(first)[:200]}')
+                pre_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await sender
-                await self._end_playback(cancel=True)
-                self.ws = None
+                    await pre_task
+                self.d.log('info', f'Gemini Live conectado em {int((time.monotonic() - t0) * 1000)} ms ({self.model[7:]})')
+                self.d.set_state('listening')
+                sender = asyncio.create_task(self._mic_sender(mic, pre_frames))
+                try:
+                    async for raw in ws:
+                        await self._on_message(json.loads(raw))
+                finally:
+                    sender.cancel()
+                    if self._tool_task is not None:
+                        self._tool_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await sender
+                    await self._end_playback(cancel=True)
+                    self.ws = None
+        finally:
+            if not pre_task.done():
+                pre_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await pre_task
 
-    async def _mic_sender(self, mic) -> None:
+    async def _send_batch(self, batch: list[np.ndarray]) -> None:
+        if not batch:
+            return
+        data = base64.b64encode(_pcm16(np.concatenate(batch))).decode('ascii')
+        batch.clear()
+        await self._send({'realtimeInput': {'audio': {'data': data, 'mimeType': f'audio/pcm;rate={MIC_RATE}'}}})
+
+    async def _mic_sender(self, mic, pre_frames: deque[np.ndarray] | None = None) -> None:
         from minerva_voice.audio import analyze
 
         batch: list[np.ndarray] = []
+        if pre_frames:
+            while pre_frames:
+                batch.append(pre_frames.popleft())
+                if len(batch) >= 2:
+                    await self._send_batch(batch)
+            await self._send_batch(batch)
+
         while True:
             frame = await mic.read()
             if frame is None:
-                if self.ws is not None:  # caiu com a sessão aberta: sem microfone (não foi a Minerva que fechou)
-                    self.d.emit({'t': 'mic', 'ok': False})
-                return
+                if self.ws is None:
+                    return
+                if getattr(mic, 'reopening', False):
+                    mic.reopening = False
+                    await mic.stop()
+                    await asyncio.sleep(0.05)
+                    await mic.start()
+                    self.d.emit({'t': 'mic', 'ok': True})
+                    if hasattr(mic, 'describe'):
+                        self.d.log('info', f'Microfone trocado durante a conversa ({await mic.describe()}).')
+                    continue
+                self.d.emit({'t': 'mic', 'ok': False})
+                self.d.log('warn', 'Microfone desconectado durante a conversa; aguardando reconexão.')
+                while self.ws is not None:
+                    if hasattr(self.d, '_mic_wake_event'):
+                        self.d._mic_wake_event.clear()
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(self.d._mic_wake_event.wait(), timeout=1.5)
+                    else:
+                        await asyncio.sleep(1.5)
+                    if self.ws is None:
+                        return
+                    if hasattr(mic, 'check_available'):
+                        ok, _, desc = await mic.check_available()
+                    else:
+                        ok, desc = True, 'padrão'
+                    if ok:
+                        await mic.stop()
+                        await mic.start()
+                        self.d.emit({'t': 'mic', 'ok': True})
+                        self.d.log('info', f'Microfone reconectado durante a conversa ({desc}).')
+                        break
+                if self.ws is None:
+                    return
+                continue
             level, bins = analyze(frame, MIC_RATE)
             if self.speaking and not self.barge_in:
                 continue  # meia-via: não deixa a própria voz voltar pelo microfone
             self.d.emit({'t': 'level', 'src': 'mic', 'level': level, 'bins': bins})
             batch.append(frame)
             if len(batch) >= 2:  # ~64 ms por mensagem
-                data = base64.b64encode(_pcm16(np.concatenate(batch))).decode('ascii')
-                batch.clear()
-                await self._send({'realtimeInput': {'audio': {'data': data, 'mimeType': f'audio/pcm;rate={MIC_RATE}'}}})
+                await self._send_batch(batch)
 
     # -- mensagens do servidor ------------------------------------------------------------
     async def _on_message(self, msg: dict) -> None:

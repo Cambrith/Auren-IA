@@ -21,8 +21,9 @@ import numpy as np
 from minerva_voice.audio import MIC_RATE
 
 SAMPLES = Path.home() / '.local/share/auren/wake/amostras'
-HEAD_S = 1.6  # o nome vem no começo da fala
+HEAD_S = 1.5  # o nome vem no começo da fala
 _WIN, _HOP, _NFFT = 400, 160, 512  # 25 ms / 10 ms a 16 kHz
+_MAX_WORD_FRAMES = 95  # ~0,95 s a partir do início da voz (evita o pedido seguinte distorcer o MFCC)
 
 
 def _mel_bank(n_mels: int = 40, fmin: float = 60, fmax: float = 7600) -> np.ndarray:
@@ -50,7 +51,11 @@ def features(audio: np.ndarray) -> np.ndarray:
     x = x - x.mean()
     frames = np.lib.stride_tricks.sliding_window_view(x, _WIN)[::_HOP] * np.hamming(_WIN)
     energy = (frames ** 2).mean(1)
-    frames = frames[int(np.argmax(energy > energy.max() * 0.02)):]  # pula o silêncio do começo
+    thresh = float(np.percentile(energy, 95)) * 0.02
+    start = int(np.argmax(energy > thresh))
+    frames = frames[start : start + _MAX_WORD_FRAMES]  # pula silêncio inicial e corta fala após o nome
+    if len(frames) < 4:
+        return np.zeros((0, 26), np.float32)
     power = np.abs(np.fft.rfft(frames, _NFFT)) ** 2
     mfcc = np.log(power @ _BANK.T + 1e-8) @ _DCT.T
     mfcc = (mfcc - mfcc.mean(0)) / (mfcc.std(0) + 1e-5)

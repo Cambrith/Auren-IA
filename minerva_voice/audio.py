@@ -9,9 +9,10 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import json
 import os
 import time
-from typing import Callable
+from typing import Awaitable, Callable
 
 import numpy as np
 
@@ -19,6 +20,79 @@ MIC_RATE = 16000
 FRAME = 512  # 32 ms a 16 kHz (tamanho de janela do silero-vad)
 BINS = 16
 _LOW_HZ, _HIGH_HZ = 80.0, 7500.0
+_C_ENV = {**os.environ, 'LC_ALL': 'C'}
+_ZERO_FRAME = b'\x00' * (FRAME * 2)
+
+
+def _source_desc(src: dict) -> str:
+    return str(src.get('description') or src.get('name') or 'padrão')
+
+
+def _port_unavailable(src: dict) -> bool:
+    active = src.get('active_port')
+    if not active:
+        return False
+    for port in src.get('ports') or ():
+        if port.get('name') == active:
+            return str(port.get('availability', '')).lower() == 'not available'
+    return False
+
+
+async def list_real_sources() -> list[dict]:
+    """Fontes reais de captura no PipeWire (exclui monitores de saída)."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            'pactl', '--format=json', 'list', 'sources',
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=_C_ENV,
+        )
+        raw, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        sources = json.loads(raw or b'[]')
+    except (OSError, ValueError, asyncio.TimeoutError):
+        return []
+    out = []
+    for src in sources:
+        name = str(src.get('name') or '')
+        props = src.get('properties') or {}
+        if src.get('monitor_source') or name.endswith('.monitor') or props.get('device.class') == 'monitor':
+            continue
+        out.append(src)
+    return out
+
+
+async def resolve_source(configured: str = '') -> tuple[bool, str, str]:
+    """Resolve a fonte ativa (ok, nome_pipewire, descrição legível)."""
+    sources = await list_real_sources()
+    by_name = {str(s.get('name') or ''): s for s in sources if s.get('name')}
+    if configured:
+        src = by_name.get(configured)
+        return (True, configured, _source_desc(src)) if src is not None else (False, configured, configured)
+
+    default_name = ''
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            'pactl', 'get-default-source',
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=_C_ENV,
+        )
+        raw, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        default_name = raw.decode(errors='ignore').strip()
+    except (OSError, asyncio.TimeoutError):
+        pass
+
+    available = [s for s in sources if not _port_unavailable(s)]
+    if default_name in by_name:
+        cur = by_name[default_name]
+        if len(sources) > 1 and _port_unavailable(cur) and available:
+            pick = available[0]
+            return True, str(pick['name']), _source_desc(pick)
+        return True, default_name, _source_desc(cur)
+
+    if available:
+        pick = available[0]
+        return True, str(pick['name']), _source_desc(pick)
+    if sources:
+        pick = sources[0]
+        return True, str(pick['name']), _source_desc(pick)
+    return False, '', 'nenhum microfone'
 
 
 def analyze(samples: np.ndarray, rate: int) -> tuple[float, list[float]]:
@@ -40,42 +114,47 @@ def analyze(samples: np.ndarray, rate: int) -> tuple[float, list[float]]:
 
 
 class MicStream:
-    """Microfone padrão do PipeWire, mono 16 kHz, em quadros de FRAME amostras."""
+    """Microfone do PipeWire, mono 16 kHz, em quadros de FRAME amostras."""
+
+    STALL_S = 2.0  # o microfone entrega um quadro a cada 32 ms: 2 s sem nada = travado
+    DEAD_ZERO_S = 3.0  # 3 s seguidos de zeros absolutos = fonte possivelmente morta/desligada
+    DEAD_ZERO_FRAMES = int(DEAD_ZERO_S / (FRAME / MIC_RATE))
 
     def __init__(self, source: str = '') -> None:
         self.proc: asyncio.subprocess.Process | None = None
         self.source = source
+        self.active_source = ''
         self.stalled = False  # a última leitura parou por falta de áudio (não por fechar)
+        self.reopening = False  # pedido explícito de troca/reconexão imediata
+        self.last_error = ''
+        self._zero_frames = 0
 
     @property
     def open(self) -> bool:
         return self.proc is not None and self.proc.returncode is None
 
-    async def describe(self) -> str:
-        """Nome legível da fonte que será usada (a configurada ou a padrão do PipeWire)."""
-        name = self.source
-        try:
-            if not name:
-                proc = await asyncio.create_subprocess_exec(
-                    'pactl', 'get-default-source', stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
-                )
-                name = (await proc.communicate())[0].decode().strip()
-            proc = await asyncio.create_subprocess_exec(
-                'pactl', '--format=json', 'list', 'sources', stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
-            )
-            import json
+    async def check_available(self) -> tuple[bool, str, str]:
+        """Verifica se há microfone real utilizável no PipeWire."""
+        return await resolve_source(self.source)
 
-            for src in json.loads((await proc.communicate())[0] or b'[]'):
-                if src.get('name') == name:
-                    return src.get('description') or name
-        except (OSError, ValueError):
-            pass
-        return name or 'padrão'
+    async def describe(self) -> str:
+        """Nome legível da fonte em uso (ou da padrão do PipeWire)."""
+        if self.open and self.active_source:
+            for src in await list_real_sources():
+                if src.get('name') == self.active_source:
+                    return _source_desc(src)
+        _, _, desc = await self.check_available()
+        return desc or self.source or 'padrão'
 
     async def start(self) -> None:
         if self.open:
             return
-        device = [f'--device={self.source}'] if self.source else []
+        self.stalled = False
+        self._zero_frames = 0
+        self.last_error = ''
+        ok, target, _ = await self.check_available()
+        self.active_source = target if ok else self.source
+        device = [f'--device={self.active_source}'] if self.active_source else []
         self.proc = await asyncio.create_subprocess_exec(
             'parecord',
             *device,
@@ -88,16 +167,23 @@ class MicStream:
             '--stream-name=Minerva Voz (microfone)',
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
 
-    STALL_S = 4.0  # o microfone entrega um quadro a cada 32 ms: 4 s sem nada = travado
+    async def _capture_stderr(self) -> None:
+        if self.proc is None or self.proc.stderr is None:
+            return
+        with contextlib.suppress(Exception):
+            raw = await asyncio.wait_for(self.proc.stderr.read(512), timeout=0.1)
+            msg = raw.decode(errors='ignore').strip()
+            if msg:
+                self.last_error = msg
 
     async def read(self) -> np.ndarray | None:
-        """Próximo quadro (float32 -1..1) ou None se o stream fechou ou travou.
+        """Próximo quadro (float32 -1..1) ou None se o stream fechou, travou ou precisa trocar.
 
         Depois de suspender e voltar, ou de trocar de fone, o parecord pode seguir vivo sem
-        entregar nada: sem este limite a escuta ficaria esperando para sempre (ativa, mas surda)."""
+        entregar nada (ou preso em zeros digitais): sem este limite a escuta ficaria surda."""
         if not self.open or self.proc.stdout is None:
             return None
         try:
@@ -106,10 +192,92 @@ class MicStream:
             self.stalled = True
             return None
         except (asyncio.IncompleteReadError, ConnectionError):
+            await self._capture_stderr()
             return None
+
+        if raw == _ZERO_FRAME:
+            self._zero_frames += 1
+            if self._zero_frames >= self.DEAD_ZERO_FRAMES:
+                self._zero_frames = 0
+                sources = await list_real_sources()
+                muted = any(s.get('name') == self.active_source and s.get('mute') for s in sources)
+                ok, cur_src, _ = await self.check_available()
+                if not muted and (not ok or (cur_src and cur_src != self.active_source)):
+                    self.reopening = True
+                    return None
+        else:
+            self._zero_frames = 0
         return np.frombuffer(raw, dtype='<i2').astype(np.float32) / 32768.0
 
+    async def trigger_reopen(self) -> None:
+        """Força a leitura atual a desbloquear e reabrir na fonte certa."""
+        self.reopening = True
+        await self.stop()
+
     async def stop(self) -> None:
+        proc, self.proc = self.proc, None
+        await _terminate(proc)
+
+
+class AudioWatcher:
+    """Observa eventos de entrada/saída de fontes no PipeWire (`pactl subscribe`)."""
+
+    def __init__(self, on_change: Callable[[], Awaitable[None]], debounce_s: float = 0.15) -> None:
+        self.on_change = on_change
+        self.debounce_s = debounce_s
+        self.proc: asyncio.subprocess.Process | None = None
+        self._stopping = False
+        self._debounce: asyncio.TimerHandle | None = None
+        self._task: asyncio.Task | None = None
+
+    def _schedule(self) -> None:
+        if self._stopping:
+            return
+        if self._debounce is not None:
+            self._debounce.cancel()
+        loop = asyncio.get_running_loop()
+        self._debounce = loop.call_later(self.debounce_s, self._dispatch)
+
+    def _dispatch(self) -> None:
+        self._debounce = None
+        if not self._stopping:
+            self._task = asyncio.ensure_future(self.on_change())
+
+    async def run(self) -> None:
+        while not self._stopping:
+            try:
+                self.proc = await asyncio.create_subprocess_exec(
+                    'pactl', 'subscribe',
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    env=_C_ENV,
+                )
+                assert self.proc.stdout is not None
+                while not self._stopping:
+                    raw = await self.proc.stdout.readline()
+                    if not raw:
+                        break
+                    line = raw.decode(errors='ignore')
+                    if ' on source ' in line or ('change' in line and ' on server ' in line):
+                        self._schedule()
+            except asyncio.CancelledError:
+                raise
+            except OSError:
+                pass
+            finally:
+                proc, self.proc = self.proc, None
+                await _terminate(proc)
+            if not self._stopping:
+                await asyncio.sleep(1.0)
+
+    async def stop(self) -> None:
+        self._stopping = True
+        if self._debounce is not None:
+            self._debounce.cancel()
+            self._debounce = None
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
         proc, self.proc = self.proc, None
         await _terminate(proc)
 

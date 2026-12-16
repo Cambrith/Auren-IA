@@ -874,6 +874,7 @@ class Hud(QWidget):
             self.bubble.show()
             self.bloom.start()
         self._relayout()
+        self.raise_()
 
     def _fold(self) -> None:
         self.fade.stop()
