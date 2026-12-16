@@ -1020,3 +1020,52 @@ def test_wake_loop_stays_responsive_while_whisper_verifies_previous_utterance():
         assert (woke[0] - t0) < 0.35
 
     asyncio.run(go())
+
+
+def test_live_retries_transient_dns_error_before_giving_up(monkeypatch):
+    """Falha breve de DNS (gaierror) ao conectar tenta de novo antes de acusar erro."""
+    import json
+    import socket
+    import websockets
+    from minerva_voice.live import GeminiLive
+
+    attempts = 0
+
+    class FakeWS:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def send(self, _msg):
+            pass
+
+        async def recv(self):
+            return json.dumps({'setupComplete': {}})
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+    def fake_connect(*_a, **_kw):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise socket.gaierror(-3, 'Temporary failure in name resolution')
+        return FakeWS()
+
+    monkeypatch.setattr(websockets, 'connect', fake_connect)
+
+    async def go():
+        d, states = make_daemon()
+        live = GeminiLive(d, 'models/x', 'Kore', 'k', False)
+        await d.mic.start()
+        d.mic.queue.put_nowait(None)
+        await live.run(d.mic)
+        assert attempts == 2
+        assert 'listening' in states
+
+    asyncio.run(go())

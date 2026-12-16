@@ -240,7 +240,13 @@ class VoiceDaemon:
 
         async def failed(msg: str) -> None:
             self.log('error', f'Gemini Live falhou ({msg}).')
-            self.emit({'t': 'error', 'msg': 'O Gemini não respondeu agora. Tente de novo em instantes.'})
+            net_err = 'gaierror' in msg or 'Name resolution' in msg
+            user_msg = (
+                'Sem conexão com a internet agora. Tente de novo em instantes.'
+                if net_err
+                else 'O Gemini não respondeu agora. Tente de novo em instantes.'
+            )
+            self.emit({'t': 'error', 'msg': user_msg})
             self.live_task = None
             await self.mic.stop()
             await (self.standby() if self.s.wake else self.pause())

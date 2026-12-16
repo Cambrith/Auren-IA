@@ -336,32 +336,44 @@ class GeminiLive:
         t0 = time.monotonic()
         pre_frames: deque[np.ndarray] = deque(maxlen=120)
         pre_task = asyncio.create_task(self._prebuffer(mic, pre_frames))
+        transient = (OSError, TimeoutError, asyncio.TimeoutError, websockets.exceptions.WebSocketException)
         try:
-            async with websockets.connect(
-                f'{WS_URL}?key={self.key}', open_timeout=8, max_size=None, ping_interval=20
-            ) as ws:
-                self.ws = ws
-                await ws.send(json.dumps(self._setup()))
-                first = json.loads(await asyncio.wait_for(ws.recv(), 10))
-                if 'setupComplete' not in first:
-                    raise RuntimeError(f'Gemini Live recusou a sessão: {str(first)[:200]}')
-                pre_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await pre_task
-                self.d.log('info', f'Gemini Live conectado em {int((time.monotonic() - t0) * 1000)} ms ({self.model[7:]})')
-                self.d.set_state('listening')
-                sender = asyncio.create_task(self._mic_sender(mic, pre_frames))
+            for attempt, retry_wait in enumerate((0.5, 1.0, 0.0)):
+                connected = False
                 try:
-                    async for raw in ws:
-                        await self._on_message(json.loads(raw))
-                finally:
-                    sender.cancel()
-                    if self._tool_task is not None:
-                        self._tool_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await sender
-                    await self._end_playback(cancel=True)
+                    async with websockets.connect(
+                        f'{WS_URL}?key={self.key}', open_timeout=8, max_size=None, ping_interval=20
+                    ) as ws:
+                        self.ws = ws
+                        await ws.send(json.dumps(self._setup()))
+                        first = json.loads(await asyncio.wait_for(ws.recv(), 10))
+                        if 'setupComplete' not in first:
+                            raise RuntimeError(f'Gemini Live recusou a sessão: {str(first)[:200]}')
+                        connected = True
+                        pre_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await pre_task
+                        self.d.log('info', f'Gemini Live conectado em {int((time.monotonic() - t0) * 1000)} ms ({self.model[7:]})')
+                        self.d.set_state('listening')
+                        sender = asyncio.create_task(self._mic_sender(mic, pre_frames))
+                        try:
+                            async for raw in ws:
+                                await self._on_message(json.loads(raw))
+                        finally:
+                            sender.cancel()
+                            if self._tool_task is not None:
+                                self._tool_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await sender
+                            await self._end_playback(cancel=True)
+                            self.ws = None
+                        return
+                except transient as exc:
                     self.ws = None
+                    if connected or attempt >= 2:
+                        raise
+                    self.d.log('warn', f'Gemini Live: erro de rede temporário ({type(exc).__name__}); tentando de novo.')
+                    await asyncio.sleep(retry_wait)
         finally:
             if not pre_task.done():
                 pre_task.cancel()
