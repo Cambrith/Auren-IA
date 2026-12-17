@@ -451,9 +451,7 @@ class Player:
                 if rest > 0:
                     await asyncio.sleep(rest)
         finally:
-            feeder.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await feeder
+            await cancel_task(feeder, timeout=0.5)
         if rec:
             import wave
 
@@ -472,6 +470,21 @@ class Player:
     async def stop(self) -> None:
         proc, self.proc = self.proc, None
         await _terminate(proc)
+
+
+async def cancel_task(task: asyncio.Task | None, timeout: float = 1.5) -> None:
+    """Cancela `task` e espera encerrar sem nunca engolir o CancelledError da tarefa atual."""
+    if task is None or task.done() or task is asyncio.current_task():
+        return
+    task.cancel()
+    me = asyncio.current_task()
+    try:
+        await asyncio.wait_for(task, timeout=timeout)
+    except asyncio.CancelledError:
+        if me is not None and me.cancelling() > 0:
+            raise
+    except (asyncio.TimeoutError, Exception):
+        pass
 
 
 async def _terminate(proc: asyncio.subprocess.Process | None) -> None:

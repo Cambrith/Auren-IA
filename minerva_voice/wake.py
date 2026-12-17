@@ -30,16 +30,28 @@ _KNOWN = {
 }
 _LEADING = {'ei', 'ey', 'hey', 'oi', 'ok', 'okay', 'o', 'a', 'e', 'alo', 'ola'}
 MAX_WAKE_AUDIO_S = 2.4  # o nome vem no começo: só os primeiros segundos de cada fala são analisados
+_OFF_BLOCKED_OBJECTS = {
+    'computador', 'pc', 'sistema', 'notebook', 'maquina', 'tela', 'som', 'audio', 'musica',
+    'player', 'widget', 'app', 'aplicativo', 'programa', 'janela', 'navegador', 'firefox',
+    'chrome', 'spotify', 'whatsapp', 'chuva', 'relogio', 'pomodoro', 'luz', 'volume',
+    'microfone', 'servico', 'processo',
+}
 _OFF = re.compile(
-    r'^(?:(?:pode|por favor|agora|voce|vai)\s+)*'
-    r'(?:desliga|desligue|desligar|desligada|desativa|desative|desativar|dorme|durma|dormir)'
-    r'(?:\s+(?:se|voce|agora|por favor|ai|minerva|a escuta))*$'
+    r'^(?:(?:minerva|ei|ok|pode|por favor|agora|voce|vai|ja|se|pra|para|ta bom|tudo bem|obrigado|obrigada|valeu)\s+)*'
+    r'(?:desliga|desligue|desligar|desligada|desativa|desative|desativar|desativada|'
+    r'encerra|encerre|encerrar|dorme|durma|dormir|dispensada|tchau|ate logo|ate mais|'
+    r'para de ouvir|pare de ouvir|parar de ouvir|pode ir|pode descansar|pode fechar|fecha|feche|'
+    r'cale se|cala se|silencio)'
+    r'(?:\s+(?:se|voce|agora|por favor|ai|minerva|a escuta|a conversa|a sessao|ja|obrigado|obrigada))*$'
 )
 
 
 def is_off_command(text: str) -> bool:
-    """'Minerva, desligue' (só isso): para de ouvir o nome. 'Desliga o computador' não conta."""
-    return bool(_OFF.match(' '.join(_norm(text))))
+    """'Minerva, desligue' / 'Encerre-se' (só isso): encerra e volta à espera. Nunca desliga o PC/apps."""
+    tokens = _norm(text)
+    if not tokens or any(tok in _OFF_BLOCKED_OBJECTS for tok in tokens):
+        return False
+    return bool(_OFF.match(' '.join(tokens)))
 
 
 def _norm(text: str) -> list[str]:
@@ -297,11 +309,19 @@ class FastSpotter:
 
 
 def chime(rate: int = 24000, down: bool = False) -> np.ndarray:
-    """Dois tons suaves e curtos (ré → lá), para o Mestre saber que ela ouviu; `down` (lá → ré)
-    avisa que ela desligou."""
+    """Dois tons suaves e curtos (ré → lá), para o Mestre saber que ela ouviu; `down` toca um
+    trinado descendente suave de 3 notas para avisar claramente que ela encerrou."""
     out = []
-    tones = ((587.33, 0.09), (880.0, 0.14))
-    for freq, dur in (((880.0, 0.09), (587.33, 0.16)) if down else tones):
+    if down:
+        tones = ((880.0, 0.085), (739.99, 0.085), (587.33, 0.22))
+        for freq, dur in tones:
+            t = np.arange(int(rate * dur)) / rate
+            env = np.minimum(1.0, t / 0.010) * np.exp(-t * 6.5)
+            tone = np.sin(2 * math.pi * freq * t) + 0.22 * np.sin(4 * math.pi * freq * t)
+            out.append((tone * env * 0.26).astype(np.float32))
+        out.append(np.zeros(int(rate * 0.06), dtype=np.float32))
+        return np.concatenate(out)
+    for freq, dur in ((587.33, 0.09), (880.0, 0.14)):
         t = np.arange(int(rate * dur)) / rate
         env = np.minimum(1.0, t / 0.012) * np.exp(-t * 9.0)
         tone = np.sin(2 * math.pi * freq * t) + 0.25 * np.sin(4 * math.pi * freq * t)

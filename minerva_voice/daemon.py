@@ -23,7 +23,7 @@ from collections import deque
 import numpy as np
 
 from minerva_voice import actions
-from minerva_voice.audio import MIC_RATE, AudioWatcher, MicStream, Player, list_real_sources
+from minerva_voice.audio import MIC_RATE, AudioWatcher, MicStream, Player, cancel_task, list_real_sources
 from minerva_voice.brain import Brain
 from minerva_voice.computer import ComputerUse
 from minerva_voice.config import Settings
@@ -159,7 +159,7 @@ class VoiceDaemon:
             if not self.clients and self.state not in ('idle', 'off', 'standby'):
                 # ninguém olhando: volta para a espera (ou fecha o microfone, sem palavra de ativação)
                 self.log('info', f'O orbe se desconectou durante "{self.state}": de volta à espera.')
-                asyncio.ensure_future(self.standby() if self.s.wake else self._pause_all())
+                asyncio.ensure_future(self.standby(play_bye_chime=True) if self.s.wake else self._pause_all())
             with contextlib.suppress(Exception):
                 writer.close()
 
@@ -172,7 +172,7 @@ class VoiceDaemon:
         if cmd == 'toggle':
             if self.state == 'listening':
                 # encerra a conversa; com palavra de ativação, volta a esperar o nome (nunca fica surda)
-                await (self.standby() if self.s.wake else self.pause())
+                await (self.standby(play_bye_chime=True) if self.s.wake else self.pause())
             elif self.state in BUSY:
                 await self.interrupt()
             else:
@@ -184,7 +184,7 @@ class VoiceDaemon:
         elif cmd == 'interrupt':
             await self.interrupt()
         elif cmd == 'standby':
-            await self.standby()
+            await self.standby(play_bye_chime=True)
         elif cmd == 'text' and isinstance(msg.get('text'), str) and msg['text'].strip():
             if self.live is None or self.live.ws is None:
                 await self.listen(allow_no_mic=True)
@@ -268,10 +268,7 @@ class VoiceDaemon:
 
     async def _cancel_preconnect(self) -> None:
         task, self._preconnect_task = self._preconnect_task, None
-        if task is not None and not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+        await cancel_task(task, timeout=1.0)
         ws, self._preconnect_ws = self._preconnect_ws, None
         self._preconnect_at = 0.0
         if ws is not None:
@@ -281,11 +278,17 @@ class VoiceDaemon:
     async def stop_live(self) -> None:
         asyncio.ensure_future(self.computer.release())  # conversa encerrada: o indicador sai junto
         await self._cancel_preconnect()
+        live, self.live = self.live, None
+        if live is not None:
+            off_task = getattr(live, '_off_task', None)
+            if off_task is not None and not off_task.done() and off_task is not asyncio.current_task():
+                await cancel_task(off_task, timeout=0.5)
         task, self.live_task = self.live_task, None
-        if task and not task.done() and task is not asyncio.current_task():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+        await cancel_task(task, timeout=2.0)
+
+    async def _play_chime(self, *, down: bool = False) -> None:
+        with contextlib.suppress(asyncio.TimeoutError, Exception):
+            await asyncio.wait_for(self.player.play(chime(down=down), 24000), timeout=1.2)
 
     async def _listen_live(self) -> None:
         from minerva_voice import live as live_mod
@@ -312,9 +315,15 @@ class VoiceDaemon:
             await self.mic.stop()
             await (self.standby() if self.s.wake else self.pause())
 
+        gen = self._listen_gen
         await self.mic.start()
         self.set_state('starting', 'Conectando…')
         pre_ws = await self._take_preconnect()
+        if gen != self._listen_gen:
+            if pre_ws is not None:
+                with contextlib.suppress(Exception):
+                    await pre_ws.close()
+            return
         coro = (
             live_mod.run_live(self, self.mic, self.s, failed, pre_ws=pre_ws)
             if pre_ws is not None
@@ -364,18 +373,24 @@ class VoiceDaemon:
         self.set_state('idle')
 
     async def pause(self) -> None:
+        self._listen_gen += 1
+        if self._preconnect_task is not None and not self._preconnect_task.done():
+            self._preconnect_task.cancel()
         async with self._state_lock:
             await self._pause_unlocked()
 
     # -- espera: palavra de ativação ------------------------------------------------------
-    async def _standby_unlocked(self) -> None:
+    async def _standby_unlocked(self, *, play_bye_chime: bool = False) -> None:
         """Microfone aberto só no computador, esperando ouvir "Minerva". Nada vai para a nuvem."""
         if not self.s.wake:
             await self._pause_unlocked()
             return
         self._listen_gen += 1
         gen = self._listen_gen
+        was_active = self.state in ('listening', 'thinking', 'tool_call', 'speaking') or self.live_task is not None
         await self.stop_live()
+        if play_bye_chime and was_active:
+            await self._play_chime(down=True)
         await self.stop_mic()
         loaders = []
         need_vad = self.vad is None
@@ -414,9 +429,12 @@ class VoiceDaemon:
         self.wake_task.add_done_callback(self._wake_ended)
         self.set_state('standby')
 
-    async def standby(self) -> None:
+    async def standby(self, *, play_bye_chime: bool = False) -> None:
+        self._listen_gen += 1
+        if self._preconnect_task is not None and not self._preconnect_task.done():
+            self._preconnect_task.cancel()
         async with self._state_lock:
-            await self._standby_unlocked()
+            await self._standby_unlocked(play_bye_chime=play_bye_chime)
 
     def _wake_ended(self, task: asyncio.Task) -> None:
         if not task.cancelled() and task.exception() is not None:
@@ -450,10 +468,7 @@ class VoiceDaemon:
 
     async def _stop_wake(self) -> None:
         task, self.wake_task = self.wake_task, None
-        if task and not task.done() and task is not asyncio.current_task():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        await cancel_task(task, timeout=1.5)
 
     async def _wake_loop(self) -> None:
         """Espera pelo nome, em três camadas, sem travar a leitura do microfone:
@@ -623,13 +638,8 @@ class VoiceDaemon:
                         try:
                             await asyncio.wait({sleep_t, ev_t}, return_when=asyncio.FIRST_COMPLETED)
                         finally:
-                            for t in (sleep_t, ev_t):
-                                if not t.done():
-                                    t.cancel()
-                            with contextlib.suppress(asyncio.CancelledError, Exception):
-                                await sleep_t
-                            with contextlib.suppress(asyncio.CancelledError, Exception):
-                                await ev_t
+                            await cancel_task(sleep_t, timeout=0.5)
+                            await cancel_task(ev_t, timeout=0.5)
                         try:
                             if gen == self._listen_gen and self.wake_task is None:
                                 await self.standby()
@@ -769,10 +779,7 @@ class VoiceDaemon:
                 return
         finally:
             cancel_checks(include_bg=True)
-            if read_task is not None and not read_task.done():
-                read_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await read_task
+            await cancel_task(read_task, timeout=0.5)
 
     def _wake_failed(self, task: asyncio.Task) -> None:
         if not task.cancelled() and task.exception() is not None:
@@ -827,14 +834,20 @@ class VoiceDaemon:
             await self.listen()
 
     async def switch_off(self) -> None:
-        """"Minerva, desligue": encerra tudo na hora (conversa, sessão com o Google, cartão) e volta
-        a esperar o nome. Dizer "Minerva" de novo a chama na hora, como sempre."""
+        """"Minerva, desligue" / "Encerre-se": encerra tudo na hora (conversa, sessão com o Google, cartão)
+        e volta a esperar o nome tocando o som de encerramento. Dizer "Minerva" de novo a chama na hora."""
+        self._listen_gen += 1
+        if self._preconnect_task is not None and not self._preconnect_task.done():
+            self._preconnect_task.cancel()
         async with self._state_lock:
             await self.stop_live()
             self.log('info', 'Encerrada por voz; diga "Minerva" para chamar de novo.')
             self.emit({'t': 'bye'})
-            asyncio.ensure_future(self.player.play(chime(down=True), 24000))
-        await (self.standby() if self.s.wake else self.pause())
+            await self._play_chime(down=True)
+            if self.s.wake:
+                await self._standby_unlocked()
+            else:
+                await self._pause_unlocked()
 
     async def _idle_loop(self) -> None:
         """Sem conversa por um tempo, volta para a espera (e fecha a sessão com o Google)."""
@@ -846,7 +859,7 @@ class VoiceDaemon:
                 and time.monotonic() - self.last_activity > self.s.conversation_idle_s
             ):
                 self.log('info', 'Sem conversa: de volta à espera.')
-                await self.standby()
+                await self.standby(play_bye_chime=True)
 
     async def interrupt(self) -> None:
         async with self._state_lock:

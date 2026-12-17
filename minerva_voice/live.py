@@ -26,7 +26,8 @@ from typing import Awaitable, Callable
 import numpy as np
 
 from minerva_voice import actions
-from minerva_voice.audio import MIC_RATE
+from minerva_voice.audio import MIC_RATE, cancel_task
+from minerva_voice.wake import is_off_command
 
 WS_URL = (
     'wss://generativelanguage.googleapis.com/ws/'
@@ -45,8 +46,8 @@ LIVE_SYSTEM = (
     'Para tudo que envolva a memória da Minerva, agenda, e-mails, arquivos, tarefas ou pesquisa aprofundada, '
     'use a ferramenta ask_minerva e repasse a resposta com suas palavras. '
     'Você tem autorização plena do Mestre: nunca peça confirmação ou permissão, faça tudo na hora. '
-    'Se o Mestre pedir para VOCÊ desligar, encerrar, desativar, dormir ou parar de ouvir, use desligar_minerva '
-    'e diga só "Tá bem, encerrando." (isso não é desligar o computador).'
+    'Se o Mestre pedir para VOCÊ desligar, encerrar, encerre-se, desativar, dormir, parar de ouvir ou se despedir, '
+    'use SEMPRE a ferramenta desligar_minerva e diga só "Tá bem, encerrando." (isso não é desligar o computador).'
 )
 
 def _obj(props: dict, required: list[str] | None = None) -> dict:
@@ -158,7 +159,7 @@ SWITCH_OFF = {
     'name': 'desligar_minerva',
     'description': (
         'Encerra a conversa na hora: a Minerva some e volta a esperar o nome (chamá-la de novo é imediato). '
-        'Use quando o Mestre pedir para a Minerva desligar, encerrar, desativar, dormir ou parar de ouvir.'
+        'Use quando o Mestre pedir para a Minerva desligar, encerrar, encerre-se, desativar, dormir, parar de ouvir ou se despedir.'
     ),
     'parameters': {'type': 'OBJECT', 'properties': {}},
 }
@@ -310,6 +311,8 @@ class GeminiLive:
         self._reply_entry: dict | None = None  # entrada da resposta atual no histórico (cresce no lugar)
         self._user_entry: dict | None = None
         self._responding = False  # já saiu algo (texto, áudio ou ferramenta) neste turno
+        self._closing = False
+        self._last_user_text = ''
 
     # -- configuração -------------------------------------------------------------------
     def _setup(self) -> dict:
@@ -394,6 +397,8 @@ class GeminiLive:
             if frame is None:
                 return
             buf.append(frame)
+            if self._closing:
+                return
             level, bins = analyze(frame, MIC_RATE)
             self.d.emit({'t': 'level', 'src': 'mic', 'level': level, 'bins': bins})
 
@@ -405,11 +410,8 @@ class GeminiLive:
             async for raw in ws:
                 await self._on_message(json.loads(raw))
         finally:
-            sender.cancel()
-            if self._tool_task is not None:
-                self._tool_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await sender
+            await cancel_task(sender, timeout=1.0)
+            await cancel_task(self._tool_task, timeout=1.0)
             await self._end_playback(cancel=True)
             self.ws = None
 
@@ -425,9 +427,7 @@ class GeminiLive:
             if pre_ws is not None:
                 closed = bool(getattr(pre_ws, 'closed', False)) or getattr(pre_ws, 'close_code', None) is not None
                 if not closed:
-                    pre_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await pre_task
+                    await cancel_task(pre_task, timeout=0.5)
                     self.d.log('info', f'Gemini Live pronto na hora (pré-conectado, {self.model[7:]})')
                     try:
                         await self._serve_ws(pre_ws, mic, pre_frames)
@@ -454,9 +454,7 @@ class GeminiLive:
                         if 'setupComplete' not in first:
                             raise RuntimeError(f'Gemini Live recusou a sessão: {str(first)[:200]}')
                         connected = True
-                        pre_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await pre_task
+                        await cancel_task(pre_task, timeout=0.5)
                         self.d.log('info', f'Gemini Live conectado em {int((time.monotonic() - t0) * 1000)} ms ({self.model[7:]})')
                         await self._serve_ws(ws, mic, pre_frames)
                         return
@@ -467,10 +465,7 @@ class GeminiLive:
                     self.d.log('warn', f'Gemini Live: erro de rede temporário ({type(exc).__name__}); tentando de novo.')
                     await asyncio.sleep(retry_wait)
         finally:
-            if not pre_task.done():
-                pre_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await pre_task
+            await cancel_task(pre_task, timeout=0.5)
 
     async def _send_batch(self, batch: list[np.ndarray]) -> None:
         if not batch:
@@ -528,6 +523,8 @@ class GeminiLive:
                 if self.ws is None:
                     return
                 continue
+            if self._closing:
+                return
             level, bins = analyze(frame, MIC_RATE)
             if self.speaking and not self.barge_in:
                 continue  # meia-via: não deixa a própria voz voltar pelo microfone
@@ -545,8 +542,14 @@ class GeminiLive:
 
             async def run() -> None:
                 if prev is not None:
-                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                    me = asyncio.current_task()
+                    try:
                         await prev
+                    except asyncio.CancelledError:
+                        if me is not None and me.cancelling() > 0:
+                            raise
+                    except Exception:
+                        pass
                 try:
                     await self._tools(calls)
                 except asyncio.CancelledError:
@@ -655,9 +658,9 @@ class GeminiLive:
             q.put_nowait(None)
         if task is not None:
             if cancel:
-                task.cancel()
                 await self.d.player.stop()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await cancel_task(task, timeout=1.0)
+            else:
                 await task
         self.speaking = False
 
@@ -665,9 +668,11 @@ class GeminiLive:
         """Pedaço da transcrição da fala do Mestre (pode chegar depois que a resposta começou)."""
         if self._responding and self._user_entry is not None:
             self._user_entry['text'] = (self._user_entry['text'] + text).strip()
+            self._last_user_text = self._user_entry['text']
             self.d.emit({'t': 'transcript', 'role': 'user', 'text': self._user_entry['text'], 'update': True})
             return
         self.user_text += text
+        self._last_user_text = self.user_text.strip()
 
     def _begin_reply(self) -> None:
         """Primeira saída do turno: fecha a fala do Mestre e começa uma resposta nova."""
@@ -685,6 +690,7 @@ class GeminiLive:
             self._flush_reply()
         self._reply_entry, self.reply_text, self._breaks = None, '', []
         text, self.user_text = self.user_text.strip(), ''
+        self._last_user_text = text
         self._user_entry = None
         if text:
             self._looked = self._acted = self._nudged = self._used_tool = False  # pedido novo
@@ -692,6 +698,11 @@ class GeminiLive:
             self.d.transcript.append(self._user_entry)
             self.d.emit({'t': 'transcript', 'role': 'user', 'text': text})
         self.d.emit({'t': 'reply_start'})
+
+    def _schedule_off(self, *, wait_for_reply: bool) -> None:
+        self._closing = True
+        if self._off_task is None or self._off_task.done():
+            self._off_task = asyncio.create_task(self._off_after_reply(wait_for_reply=wait_for_reply))
 
     async def _finish_turn(self) -> None:
         self._responding = False
@@ -701,10 +712,14 @@ class GeminiLive:
         self.out_q = self.play_task = None
         if q is not None:
             q.put_nowait(None)
+        asked = (self._user_entry or {}).get('text') or self._last_user_text or self.user_text
+        if not self._closing and asked and is_off_command(asked):
+            self.d.log('info', f'Pedido de encerramento detectado ("{asked[:50]}"): encerrando.')
+            self._schedule_off(wait_for_reply=False)
         if self._finalize is not None:
             self._finalize.cancel()
         self._finalize = asyncio.get_running_loop().call_later(0.8, self._flush_reply)
-        if task is None and self.d.state != 'listening':
+        if task is None and not self._closing and self.d.state != 'listening':
             self.d.set_state('listening')
 
     def _flush_reply(self) -> None:
@@ -719,9 +734,15 @@ class GeminiLive:
             self._reply_entry['text'] = reply
         lead = len(self.reply_text) - len(self.reply_text.lstrip())
         self.d.emit({'t': 'reply_done', 'text': reply, 'breaks': [b - lead for b in self._breaks if b > lead]})
+        if self._closing:
+            return
+        asked = (self._user_entry or {}).get('text') or self._last_user_text or ''
+        if asked and is_off_command(asked):
+            self.d.log('info', f'Pedido de encerramento detectado ("{asked[:50]}"): encerrando.')
+            self._schedule_off(wait_for_reply=False)
+            return
         if self._tool_task is not None and not self._tool_task.done():
             return  # a ferramenta ainda está rodando: cobrar agora atropelaria a resposta dela
-        asked = (self._user_entry or {}).get('text', '')
         if not self._looked and not self._nudged and _SCREEN_ASK.search(asked):
             # pedido sobre a tela respondido sem olhar agora (com uma olhada antiga, ou de cabeça)
             self._nudged = True
@@ -777,7 +798,7 @@ class GeminiLive:
                     result = await self._computer(str(args.get('ferramenta') or ''), args.get('argumentos'))
                 elif name == 'desligar_minerva':
                     result = 'Encerrando. Diga só "Tá bem, encerrando." e nada mais.'
-                    self._off_task = asyncio.create_task(self._off_after_reply())
+                    self._schedule_off(wait_for_reply=True)
                 else:
                     result = await asyncio.to_thread(actions.run_tool, name, args)
                 self.d.log('info', f'Ferramenta {name}: {result[:80]} ({int((time.monotonic() - t) * 1000)} ms)')
@@ -838,18 +859,24 @@ class GeminiLive:
             text += '\n(A imagem da tela vai anexa a esta resposta: descreva só o que vê nela.)'
         return text
 
-    async def _off_after_reply(self) -> None:
+    async def _off_after_reply(self, *, wait_for_reply: bool = True) -> None:
         """Deixa a despedida curta ("Tá bem, encerrando.") tocar e encerra tudo na hora."""
-        for _ in range(25):  # até 2,5 s para a despedida começar
-            if self.speaking or self.out_q is not None:
-                break
-            await asyncio.sleep(0.1)
-        for _ in range(50):  # e até 5 s para ela acabar
-            if not self.speaking and self.out_q is None:
-                break
-            await asyncio.sleep(0.1)
-        await asyncio.sleep(0.4)  # o fim da despedida ainda está saindo da caixa de som
-        await self.d.switch_off()
+        try:
+            if wait_for_reply:
+                for _ in range(25):  # até 2,5 s para a despedida começar
+                    if self.speaking or self.out_q is not None or (self.play_task is not None and not self.play_task.done()):
+                        break
+                    await asyncio.sleep(0.1)
+            for _ in range(45):  # até 4,5 s para ela acabar
+                if not self.speaking and self.out_q is None and (self.play_task is None or self.play_task.done()):
+                    break
+                await asyncio.sleep(0.1)
+            await asyncio.sleep(0.18)  # pequeno fôlego para a última sílaba sair
+            await self.d.switch_off()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.d.log('error', f'Falha ao encerrar conversa: {exc!r}')
 
     async def _ask_minerva(self, request: str) -> str:
         if not request:

@@ -1915,3 +1915,186 @@ def test_mcp_and_live_expose_desktop_widget_tools():
         assert tname in mcp_names
         assert tname in minerva_os_mcp.HANDLERS
 
+
+def test_is_off_command_ptbr_variants_and_safety():
+    """Reconhece pedidos naturais para encerrar a Minerva sem confundir com PC/apps/widgets."""
+    from minerva_voice.wake import is_off_command
+
+    for phrase in (
+        'Encerre-se.',
+        'Pode se encerrar',
+        'Minerva, encerre-se',
+        'Desativa',
+        'Para de ouvir',
+        'Tchau, Minerva',
+        'Dispensada',
+        'Pode descansar, obrigado',
+        'Desliga a escuta por favor',
+    ):
+        assert is_off_command(phrase), f'Deveria reconhecer: {phrase!r}'
+
+    for unsafe in (
+        'Desliga o computador',
+        'Encerra o Firefox',
+        'Desativa a chuva',
+        'Para a música',
+        'Fecha a janela do WhatsApp',
+        'Desliga o som do sistema',
+    ):
+        assert not is_off_command(unsafe), f'Não deveria encerrar a Minerva para: {unsafe!r}'
+
+
+def test_live_cancelled_during_preconnect_does_not_deadlock_state_lock():
+    """Reproduz o bug das 14:34:46: standby chegando durante pre_ws não engole CancelledError nem trava o lock."""
+    from minerva_voice.live import GeminiLive
+
+    class HangingPreWS:
+        closed = False
+        close_code = None
+
+        async def close(self):
+            self.closed = True
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.sleep(10)
+            raise StopAsyncIteration
+
+    async def go():
+        d, states = make_daemon()
+        d.s.wake = True
+        # Mantém detector falso simples para standby completar rápido
+        d.vad = FakeVAD()
+        d.spotter = type('S', (), {'reset': lambda self: None, 'push': lambda self, _f: '', 'finish': lambda self: ''})()
+        d.detector = type('D', (), {'voiceprint': None, 'warm': lambda self: None, 'check': lambda self, *_a, **_kw: (False, '', '')})()
+
+        live = GeminiLive(d, 'models/x', 'Kore', 'k', False)
+        d.live = live
+        await d.mic.start()
+        d.set_state('starting', 'Conectando…')
+        d.live_task = asyncio.create_task(live.run(d.mic, pre_ws=HangingPreWS()))
+        await asyncio.sleep(0.03)
+
+        await asyncio.wait_for(d.standby(play_bye_chime=True), timeout=2.5)
+        assert not d._state_lock.locked()
+        assert d.state == 'standby'
+        assert states[-1] == 'standby'
+        await d.pause()
+
+    asyncio.run(go())
+
+
+def test_desligar_minerva_tool_closes_and_plays_down_chime():
+    """desligar_minerva emite bye, toca chime(down=True) antes de parar player e entra em standby/idle."""
+    from minerva_voice.live import GeminiLive
+    from minerva_voice.wake import chime
+
+    async def run_case(wake_enabled: bool, expected_state: str):
+        d, states = make_daemon()
+        d.s.wake = wake_enabled
+        if wake_enabled:
+            d.vad = FakeVAD()
+            d.spotter = type('S', (), {'reset': lambda self: None, 'push': lambda self, _f: '', 'finish': lambda self: ''})()
+            d.detector = type('D', (), {'voiceprint': None, 'warm': lambda self: None, 'check': lambda self, *_a, **_kw: (False, '', '')})()
+
+        live = GeminiLive(d, 'models/x', 'Kore', 'k', False)
+        live.ws = type('WS', (), {'send': lambda self, _m: asyncio.sleep(0)})()
+        d.live = live
+        events = []
+        d.emit = events.append
+        d.set_state('listening')
+
+        # Intercepta stop para garantir que chime(down=True) tocou antes do player.stop() no modo wake=False
+        orig_stop = d.player.stop
+        played_at_stop = []
+
+        async def checked_stop():
+            played_at_stop.append(list(d.player.played))
+            await orig_stop()
+
+        d.player.stop = checked_stop
+
+        await live._tools([{'id': '1', 'name': 'desligar_minerva', 'args': {}}])
+        assert live._closing is True
+        assert live._off_task is not None
+        await asyncio.wait_for(live._off_task, timeout=3.0)
+
+        assert any(ev.get('t') == 'bye' for ev in events)
+        assert d.state == expected_state
+        expected_len = chime(down=True).size
+        assert expected_len in d.player.played
+        if not wake_enabled:
+            assert played_at_stop and expected_len in played_at_stop[-1]
+        await d.pause()
+
+    asyncio.run(run_case(True, 'standby'))
+    asyncio.run(run_case(False, 'idle'))
+
+
+def test_live_off_command_fallback_when_model_forgets_tool():
+    """Reproduz o turno das 14:35:50: modelo responde 'Tá bem, encerrando.' sem tool; fallback encerra mesmo assim."""
+    from minerva_voice.live import GeminiLive
+    from minerva_voice.wake import chime
+
+    async def go():
+        d, _ = make_daemon()
+        d.s.wake = True
+        d.vad = FakeVAD()
+        d.spotter = type('S', (), {'reset': lambda self: None, 'push': lambda self, _f: '', 'finish': lambda self: ''})()
+        d.detector = type('D', (), {'voiceprint': None, 'warm': lambda self: None, 'check': lambda self, *_a, **_kw: (False, '', '')})()
+
+        live = GeminiLive(d, 'models/x', 'Kore', 'k', False)
+        live.ws = type('WS', (), {'send': lambda self, _m: asyncio.sleep(0)})()
+        d.live = live
+        events = []
+        d.emit = events.append
+        d.set_state('listening')
+
+        await live._on_message({'serverContent': {'inputTranscription': {'text': 'Encerre-se.'}}})
+        await live._on_message({'serverContent': {'outputTranscription': {'text': 'Tá bem, encerrando.'}, 'turnComplete': True}})
+        assert live._closing is True
+        assert live._off_task is not None
+        await asyncio.wait_for(live._off_task, timeout=3.0)
+
+        assert any(ev.get('t') == 'bye' for ev in events)
+        assert chime(down=True).size in d.player.played
+        assert d.state == 'standby'
+        await d.pause()
+
+    asyncio.run(go())
+
+
+def test_closing_chime_waveform_and_standby_plays_chime_from_active():
+    """chime(down=True) tem forma de onda audível/suave e standby só toca som ao encerrar conversa ativa."""
+    import numpy as np
+    from minerva_voice.wake import chime
+
+    wave = chime(down=True)
+    assert wave.dtype == np.float32
+    assert 0.35 <= wave.size / 24000 <= 0.60
+    peak = float(np.max(np.abs(wave)))
+    assert 0.18 <= peak <= 0.40
+    assert float(np.max(np.abs(wave[-600:]))) == 0.0  # cauda silenciosa para não cortar no paplay
+
+    async def go():
+        d, _ = make_daemon()
+        d.s.wake = True
+        d.vad = FakeVAD()
+        d.spotter = type('S', (), {'reset': lambda self: None, 'push': lambda self, _f: '', 'finish': lambda self: ''})()
+        d.detector = type('D', (), {'voiceprint': None, 'warm': lambda self: None, 'check': lambda self, *_a, **_kw: (False, '', '')})()
+
+        # Boot (starting -> standby) NÃO toca som de encerramento
+        await d.standby()
+        assert d.player.played == []
+
+        # Encerramento explícito saindo de listening TOCA som de encerramento
+        d.set_state('listening')
+        await d.standby(play_bye_chime=True)
+        assert chime(down=True).size in d.player.played
+        await d.pause()
+
+    asyncio.run(go())
+
+
