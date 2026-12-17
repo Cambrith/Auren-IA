@@ -232,8 +232,16 @@ def friendly(name: str, a: dict, computer=None) -> str:
         act = str(a.get('action') or '').strip().lower()
         if act in ('status', 'list'):
             return 'Vendo a música'
-        if act in ('play', 'play_track', 'play_playlist'):
-            return 'Tocando música'
+        if act in ('play', 'play_track', 'play_playlist', 'next_playlist', 'previous_playlist'):
+            return 'Trocando a playlist' if 'playlist' in act else 'Tocando música'
+        if act in ('queue_next', 'queue_add', 'queue_clear'):
+            return 'Organizando a fila de músicas'
+        if act == 'seek':
+            return 'Avançando na música'
+        if act in ('favorite', 'unfavorite'):
+            return 'Atualizando favoritas'
+        if act == 'sleep_fade':
+            return 'Diminuindo a música aos poucos'
         return 'Ajustando a música'
     if name == 'ai_agents_status':
         return f'Vendo o agente {a["agent"]}' if a.get('agent') else 'Vendo os agentes de IA'
@@ -326,9 +334,10 @@ class GeminiLive:
             '(Relógio, Clima, Player de Música, Visualizador, Letras, Equalizador, Pomodoro, Ruído Branco, '
             'Modo Foco/Não Perturbe, Sistema, Painel de Agentes de IA, Chuva, Vinheta, Grão, Luz Reativa, Cor): '
             'use desktop_widgets.\n'
-            '- Quando o Mestre pedir para tocar uma música, escolher uma playlist ou controlar a música da '
-            'área de trabalho: use sempre wallpaper_music (ele acessa a biblioteca local com as playlists '
-            'configuradas no widget da área de trabalho e o player cambrith_wallpaper).\n'
+            '- Quando o Mestre pedir para tocar uma música, escolher/alternar playlist (next_playlist/previous_playlist), '
+            'colocar na fila, avançar na música, favoritar, fazer fade-out ou controlar a música da área de trabalho: '
+            'use sempre wallpaper_music (ele tem controle total em malha fechada sobre a biblioteca local e o player '
+            'cambrith_wallpaper, e confirma o que realmente está tocando).\n'
             '- Quando o Mestre perguntar sobre os agentes de IA (Claude, Antigravity, Codex, Minerva, Cursor, '
             'Copilot…), o que cada um está fazendo, ou se algum está usando o computador (Computer Use / '
             'controlando a tela/cursor): use ai_agents_status.'

@@ -1604,54 +1604,210 @@ def test_desktop_widgets_toggle_configure_and_dnd(monkeypatch):
     assert 'Ajustes aplicados' in out_cfg
 
 
+def test_path_to_wallpaper_url_matches_js_encodeuricomponent(tmp_path):
+    """path_to_wallpaper_url preserva (, ), !, ~, *, ' como encodeURIComponent do QML."""
+    from minerva_voice.desktop_widgets import path_to_wallpaper_url
+
+    p = tmp_path / "Cartoon, Jéja - On & On (feat. Daniel Levi).mp3"
+    p.write_bytes(b'0')
+    url = path_to_wallpaper_url(p)
+    assert url.startswith('file:///')
+    assert '(feat.%20Daniel%20Levi).mp3' in url
+    assert 'Cartoon%2C%20J%C3%A9ja%20-%20On%20%26%20On' in url
+
+
 def test_wallpaper_music_library_track_and_playlist(monkeypatch, tmp_path):
-    """Biblioteca local resolve playlists e faixas, envia Playlist e playerctl open file://..."""
+    """Malha fechada: troca de playlist, fallback playUrl, LUFS de tags.json e erro em favoritas vazia."""
+    import json
+    import pytest
     from minerva_voice import actions, desktop_widgets as dw
 
     (tmp_path / 'Linkin Park').mkdir()
     (tmp_path / 'Lo-Fi').mkdir()
-    track1 = tmp_path / 'Linkin Park' / 'Linkin Park - In The End.opus'
+    track1 = tmp_path / 'Linkin Park' / 'Linkin Park - In The End (Live).opus'
     track2 = tmp_path / 'Lo-Fi' / 'Centz - Neon Noir.mp3'
     track1.write_bytes(b'0')
     track2.write_bytes(b'0')
 
-    calls: list[list[str]] = []
+    tags_file = tmp_path / 'tags.json'
+    tags_file.write_text(json.dumps({
+        str(track1.resolve()): {
+            'tags': {'title': 'In The End (Live)', 'artist': 'Linkin Park', 'album': 'Hybrid Theory'},
+            'duration': 216.5,
+            'lufs': -8.2,
+        }
+    }), encoding='utf-8')
+    fav_file = tmp_path / 'favorites.json'
+    fav_file.write_text('{}', encoding='utf-8')
+
+    monkeypatch.setattr(dw, 'TAGS_CACHE_FILE', tags_file)
+    monkeypatch.setattr(dw, 'FAVORITES_FILE', fav_file)
+    monkeypatch.setattr(dw, 'get_music_folder', lambda: tmp_path)
+
+    cfg_state = {
+        'ShowPlayer': False, 'MusicPlaylist': 'Lo-Fi', 'MprisEnabled': True,
+        'MusicVolume': 60, 'Shuffle': False, 'RepeatCount': 0, 'EqEnabled': False, 'EqPreset': 'padrao',
+    }
+    monkeypatch.setattr(dw, 'read_wallpaper_config', lambda keys=None: {k: cfg_state[k] for k in (keys or [])})
     writes: list[dict] = []
 
-    monkeypatch.setattr(dw, 'get_music_folder', lambda: tmp_path)
-    monkeypatch.setattr(dw, 'read_wallpaper_config', lambda keys=None: {
-        'ShowPlayer': False, 'MusicPlaylist': 'Lo-Fi', 'MprisEnabled': True,
-        'MusicVolume': 60, 'Shuffle': True, 'RepeatCount': 0, 'EqEnabled': False, 'EqPreset': 'padrao',
-    })
-    monkeypatch.setattr(dw, 'write_wallpaper_config', lambda u: (writes.append(dict(u)), u)[1])
+    def fake_write(u):
+        cfg_state.update(u)
+        writes.append(dict(u))
+        return u
+
+    monkeypatch.setattr(dw, 'write_wallpaper_config', fake_write)
     monkeypatch.setattr(dw.time, 'sleep', lambda _s: None)
-    monkeypatch.setattr(dw.shutil, 'which', lambda cmd: '/usr/bin/playerctl' if cmd == 'playerctl' else None)
 
-    def fake_run(cmd, **_kw):
-        calls.append(cmd)
-        if 'status' in cmd:
-            return type('R', (), {'returncode': 0, 'stdout': 'Paused\n', 'stderr': ''})()
-        return type('R', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+    player_state = {'playing': False, 'url': '', 'title': '', 'artist': '', 'current_pos': 0.0, 'dur': 0.0, 'status': 'Stopped'}
+    sent_cmds: list[tuple[str, object]] = []
 
-    monkeypatch.setattr(dw.subprocess, 'run', fake_run)
+    def fake_http(path, payload=None, timeout=1.5):
+        if path == '/health':
+            return {'ok': True}
+        if path == '/state':
+            return {'ok': True, 'state': dict(player_state)}
+        if path == '/command':
+            cmd, arg = payload['cmd'], payload.get('arg')
+            sent_cmds.append((cmd, arg))
+            if cmd == 'playFromPlaylist':
+                # Simula 1a tentativa ainda sem carregar playlist (força fallback playUrl!)
+                pass
+            elif cmd == 'playUrl' and isinstance(arg, dict):
+                player_state.update({
+                    'playing': True, 'url': arg['url'], 'title': arg['name'], 'artist': '', 'status': 'Playing',
+                })
+            elif cmd == 'pause':
+                player_state['playing'] = False
+                player_state['status'] = 'Paused'
+            return {'ok': True, 'cmd': cmd}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(dw, '_mpris_http', fake_http)
 
     listed = dw.wallpaper_music('list', music_dir=tmp_path)
     assert 'Linkin Park (1)' in listed and 'Lo-Fi (1)' in listed
 
+    # Favoritas vazias devolvem erro claro em vez de cair silenciosamente em todas
+    with pytest.raises(dw.DesktopWidgetError, match='favorita'):
+        dw.wallpaper_music('play_playlist', playlist='favoritas', music_dir=tmp_path)
+
     played_pl = dw.wallpaper_music('play_playlist', playlist='linkin', music_dir=tmp_path)
     assert 'Linkin Park' in played_pl
-    assert any(w.get('MusicPlaylist') == 'Linkin Park' and w.get('ShowPlayer') is True for w in writes)
-    assert ['playerctl', '-p', 'cambrith_wallpaper', 'play'] in calls
+    assert player_state['playing'] is True
+    assert player_state['url'] == dw.path_to_wallpaper_url(track1)
+    assert any(c[0] == 'playUrl' and c[1]['lufs'] == -8.2 for c in sent_cmds)
 
-    played_tr = dw.wallpaper_music('play_track', query='in the end', music_dir=tmp_path)
+    played_tr = dw.wallpaper_music('play_track', query='Hybrid Theory', music_dir=tmp_path)
     assert 'In The End' in played_tr
-    open_calls = [c for c in calls if 'open' in c]
-    assert open_calls and open_calls[-1][-1] == track1.as_uri()
+    assert any(c[0] == 'playUrl' and c[1]['url'] == dw.path_to_wallpaper_url(track1) for c in sent_cmds)
 
     vol_out = actions.run_tool('wallpaper_music', {'action': 'volume', 'volume': 45})
     assert '45%' in vol_out
     eq_out = actions.run_tool('wallpaper_music', {'action': 'eq', 'preset': 'graves'})
     assert 'graves' in eq_out
+
+
+def test_wallpaper_music_full_controls_and_media_routing(monkeypatch, tmp_path):
+    """Testa next_playlist, previous_playlist, fila, seek, sleep_fade, favorite e roteamento de actions.media."""
+    import json
+    from minerva_voice import actions, desktop_widgets as dw
+
+    (tmp_path / 'Alpha').mkdir()
+    (tmp_path / 'Beta').mkdir()
+    t_a = tmp_path / 'Alpha' / 'Song A.mp3'
+    t_b = tmp_path / 'Beta' / 'Song B.mp3'
+    t_a.write_bytes(b'0')
+    t_b.write_bytes(b'0')
+
+    monkeypatch.setattr(dw, 'TAGS_CACHE_FILE', tmp_path / 'no_tags.json')
+    monkeypatch.setattr(dw, 'FAVORITES_FILE', tmp_path / 'no_fav.json')
+    monkeypatch.setattr(dw, 'get_music_folder', lambda: tmp_path)
+    monkeypatch.setattr(dw.time, 'sleep', lambda _s: None)
+
+    cfg_state = {'ShowPlayer': True, 'MusicPlaylist': 'Alpha', 'MprisEnabled': True, 'Shuffle': False, 'MusicVolume': 50}
+    monkeypatch.setattr(dw, 'read_wallpaper_config', lambda keys=None: {k: cfg_state.get(k, '') for k in (keys or [])})
+    monkeypatch.setattr(dw, 'write_wallpaper_config', lambda u: (cfg_state.update(u), u)[1])
+
+    player_state = {
+        'playing': True, 'url': dw.path_to_wallpaper_url(t_a),
+        'title': 'Song A', 'artist': 'Art A', 'current_pos': 12.0, 'dur': 120.0, 'status': 'Playing',
+    }
+    sent_cmds: list[tuple[str, object]] = []
+
+    def fake_http(path, payload=None, timeout=1.5):
+        if path == '/health':
+            return {'ok': True}
+        if path == '/state':
+            return {'ok': True, 'state': dict(player_state)}
+        if path == '/command':
+            cmd, arg = payload['cmd'], payload.get('arg')
+            sent_cmds.append((cmd, arg))
+            if cmd == 'playFromPlaylist':
+                t = t_b if cfg_state['MusicPlaylist'] == 'Beta' else t_a
+                player_state.update({'playing': True, 'url': dw.path_to_wallpaper_url(t), 'title': t.stem, 'artist': ''})
+            elif cmd == 'playUrl' and isinstance(arg, dict):
+                player_state.update({'playing': True, 'url': arg['url'], 'title': arg['name'], 'artist': ''})
+            elif cmd == 'next':
+                player_state.update({'playing': True, 'url': dw.path_to_wallpaper_url(t_b), 'title': 'Song B', 'artist': 'Art B'})
+            elif cmd == 'seekOffset':
+                player_state['current_pos'] = min(120.0, player_state['current_pos'] + float(arg))
+            elif cmd == 'setPos':
+                player_state['current_pos'] = float(arg)
+            return {'ok': True, 'cmd': cmd}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(dw, '_mpris_http', fake_http)
+
+    nxt = actions.run_tool('wallpaper_music', {'action': 'next_playlist'})
+    assert 'Beta' in nxt
+    assert cfg_state['MusicPlaylist'] == 'Beta'
+
+    prv = actions.run_tool('wallpaper_music', {'action': 'previous_playlist'})
+    assert 'Alpha' in prv
+    assert cfg_state['MusicPlaylist'] == 'Alpha'
+
+    qn = actions.run_tool('wallpaper_music', {'action': 'queue_next', 'query': 'Song B'})
+    assert 'tocar a seguir' in qn
+    qa = actions.run_tool('wallpaper_music', {'action': 'queue_add', 'query': 'Song A'})
+    assert 'fim da fila' in qa
+    qc = actions.run_tool('wallpaper_music', {'action': 'queue_clear'})
+    assert 'limpa' in qc
+
+    sk = actions.run_tool('wallpaper_music', {'action': 'seek', 'position': '1:10'})
+    assert '1:10 / 2:00' in sk
+    assert ('setPos', 70.0) in sent_cmds
+
+    sf = actions.run_tool('wallpaper_music', {'action': 'sleep_fade', 'seconds': 15})
+    assert '15 s' in sf and ('sleepFade', 15) in sent_cmds
+
+    # Favoritar via fake subprocess
+    fake_script = tmp_path / 'organizar.py'
+    fake_script.write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+    monkeypatch.setattr(dw, '_organizar_script', lambda: fake_script)
+    monkeypatch.setattr(
+        dw.subprocess, 'run',
+        lambda cmd, **_kw: type('R', (), {
+            'returncode': 0,
+            'stdout': json.dumps({'ok': True, 'favorite': True}) if 'favoritar' in cmd else 'cambrith_wallpaper\n',
+            'stderr': '',
+        })(),
+    )
+    monkeypatch.setattr(dw.shutil, 'which', lambda _c: '/usr/bin/playerctl')
+    fav = actions.run_tool('wallpaper_music', {'action': 'favorite', 'query': 'Song B'})
+    assert 'favoritas' in fav
+
+    # actions.media('next') roteia para wallpaper_music quando cambrith_wallpaper está ativo
+    monkeypatch.setattr(
+        actions.subprocess, 'run',
+        lambda cmd, **_kw: type('R', (), {
+            'returncode': 0,
+            'stdout': 'cambrith_wallpaper\n' if '-l' in cmd else 'Playing\n',
+            'stderr': '',
+        })(),
+    )
+    med = actions.run_tool('media', {'action': 'next'})
+    assert 'Próxima música: Art B — Song B.' == med
 
 
 def test_ai_agents_status_with_computer_use(monkeypatch, tmp_path):

@@ -11,12 +11,15 @@ import difflib
 import fcntl
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,6 +27,9 @@ WALLPAPER_PLUGIN = 'cambrith.wallpaper.interativo'
 MPRIS_PLAYER = 'cambrith_wallpaper'
 WALLPAPER_DIR = Path.home() / '.local' / 'share' / 'plasma' / 'wallpapers' / WALLPAPER_PLUGIN / 'contents'
 POMODORO_STATE_FILE = Path.home() / '.local' / 'share' / 'cambrith-wallpaper' / 'pomodoro' / 'estado.json'
+MPRIS_STATE_FILE = Path.home() / '.cache' / 'cambrith-wallpaper' / 'mpris.json'
+TAGS_CACHE_FILE = Path.home() / '.cache' / 'cambrith-wallpaper' / 'tags.json'
+FAVORITES_FILE = Path.home() / '.config' / 'cambrith-wallpaper' / 'favorites.json'
 DEFAULT_MUSIC_DIR = Path.home() / 'Músicas' / 'Papel de Parede'
 KCMINPUTRC = Path.home() / '.config' / 'kcminputrc'
 COMPUTER_USE_AGENTS_CFG = Path.home() / '.config' / 'computer-use-linux' / 'agentes.json'
@@ -649,6 +655,37 @@ class Track:
     uri: str
     name: str
     playlist: str
+    title: str = ''
+    artist: str = ''
+    album: str = ''
+    duration: float = 0.0
+    lufs: float | None = None
+    favorite: bool = False
+
+    def payload(self) -> dict[str, object]:
+        return {'url': self.uri, 'name': self.name, 'lufs': self.lufs}
+
+
+def path_to_wallpaper_url(path: Path) -> str:
+    """Codifica Path exatamente como DesktopLayer.qml (`encodeURIComponent` por segmento)."""
+    parts = str(path.resolve()).split('/')
+    return 'file://' + '/'.join(urllib.parse.quote(seg, safe="-_.!~*'()") for seg in parts)
+
+
+def _wallpaper_url_to_path(url: str) -> Path | None:
+    if not url or not url.startswith('file://'):
+        return None
+    parsed = urllib.parse.urlparse(url)
+    p = Path(urllib.parse.unquote(parsed.path))
+    return p if p.exists() else None
+
+
+def _load_json_dict(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def get_music_folder() -> Path:
@@ -662,13 +699,48 @@ def get_music_folder() -> Path:
     return p if p.is_dir() else DEFAULT_MUSIC_DIR
 
 
-def scan_music_library(music_dir: Path | None = None) -> dict[str, object]:
+def _build_track(path: Path, playlist: str, tags_cache: dict, favorites: dict) -> Track:
+    key = str(path.resolve())
+    entry = tags_cache.get(key) or tags_cache.get(str(path)) or {}
+    tdict = entry.get('tags') if isinstance(entry.get('tags'), dict) else {}
+    title = str(tdict.get('title') or '').strip()
+    artist = str(tdict.get('artist') or '').strip()
+    album = str(tdict.get('album') or '').strip()
+    dur = float(entry.get('duration') or 0.0)
+    raw_lufs = entry.get('lufs')
+    lufs = float(raw_lufs) if isinstance(raw_lufs, (int, float)) else None
+    fav_val = favorites.get(key)
+    if fav_val is None:
+        fav_val = favorites.get(str(path))
+    is_fav = bool(fav_val) if fav_val is not None else (str(tdict.get('wp_favorite') or '') == '1')
+    return Track(
+        path=path,
+        uri=path_to_wallpaper_url(path),
+        name=path.stem,
+        playlist=playlist,
+        title=title,
+        artist=artist,
+        album=album,
+        duration=dur,
+        lufs=lufs,
+        favorite=is_fav,
+    )
+
+
+def scan_music_library(
+    music_dir: Path | None = None,
+    *,
+    tags_file: Path | None = None,
+    favorites_file: Path | None = None,
+) -> dict[str, object]:
     base = Path(music_dir) if music_dir is not None else get_music_folder()
+    tags_cache = _load_json_dict(tags_file or TAGS_CACHE_FILE)
+    favorites = _load_json_dict(favorites_file or FAVORITES_FILE)
     playlists: dict[str, list[Track]] = {}
     root_tracks: list[Track] = []
     all_tracks: list[Track] = []
     if not base.is_dir():
-        return {'dir': base, 'playlists': playlists, 'root_tracks': root_tracks, 'all_tracks': all_tracks}
+        return {'dir': base, 'playlists': playlists, 'root_tracks': root_tracks, 'all_tracks': all_tracks, 'favorites': []}
 
     for entry in sorted(base.iterdir(), key=lambda p: p.name.lower()):
         if entry.name.startswith('.'):
@@ -677,17 +749,18 @@ def scan_music_library(music_dir: Path | None = None) -> dict[str, object]:
             items: list[Track] = []
             for f in sorted(entry.rglob('*'), key=lambda p: p.name.lower()):
                 if f.is_file() and f.suffix.lower() in AUDIO_EXTS and not f.name.startswith('.'):
-                    tr = Track(path=f, uri=f.as_uri(), name=f.stem, playlist=entry.name)
+                    tr = _build_track(f, entry.name, tags_cache, favorites)
                     items.append(tr)
                     all_tracks.append(tr)
             if items:
                 playlists[entry.name] = items
         elif entry.is_file() and entry.suffix.lower() in AUDIO_EXTS:
-            tr = Track(path=entry, uri=entry.as_uri(), name=entry.stem, playlist='')
+            tr = _build_track(entry, '', tags_cache, favorites)
             root_tracks.append(tr)
             all_tracks.append(tr)
 
-    return {'dir': base, 'playlists': playlists, 'root_tracks': root_tracks, 'all_tracks': all_tracks}
+    favs = [t for t in all_tracks if t.favorite]
+    return {'dir': base, 'playlists': playlists, 'root_tracks': root_tracks, 'all_tracks': all_tracks, 'favorites': favs}
 
 
 def _playerctl(*args: str, timeout: float = 4.0) -> str:
@@ -701,6 +774,124 @@ def _playerctl(*args: str, timeout: float = 4.0) -> str:
         err = (res.stderr or res.stdout).strip()
         raise DesktopWidgetError(err or 'Player do papel de parede não respondeu.')
     return res.stdout.strip()
+
+
+def _mpris_http(path: str, payload: dict | None = None, timeout: float = 1.5) -> dict:
+    info = _load_json_dict(MPRIS_STATE_FILE)
+    port = info.get('port')
+    token = str(info.get('token') or '')
+    if not port or not token:
+        raise DesktopWidgetError('Serviço MPRIS do wallpaper indisponível.')
+    method = 'POST' if payload is not None else 'GET'
+    data = json.dumps(payload).encode('utf-8') if payload is not None else None
+    req = urllib.request.Request(
+        f'http://127.0.0.1:{int(port)}{path}',
+        data=data,
+        method=method,
+        headers={'X-Token': token, 'Content-Type': 'application/json'},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+    except (OSError, urllib.error.URLError, ValueError) as exc:
+        raise DesktopWidgetError(f'Falha na ponte MPRIS: {exc}') from exc
+
+
+def _ensure_mpris_ready(wait_s: float = 2.5) -> None:
+    cfg = read_wallpaper_config(['MprisEnabled'])
+    if not cfg.get('MprisEnabled'):
+        write_wallpaper_config({'MprisEnabled': True})
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        try:
+            res = _mpris_http('/health', timeout=0.8)
+            if res.get('ok'):
+                return
+        except DesktopWidgetError:
+            pass
+        time.sleep(0.15)
+
+
+def _get_player_state() -> dict:
+    try:
+        res = _mpris_http('/state', timeout=1.2)
+        if res.get('ok') and isinstance(res.get('state'), dict):
+            return res['state']
+    except DesktopWidgetError:
+        pass
+    try:
+        st = _playerctl('status', timeout=1.5)
+        url = _playerctl('metadata', '--format', '{{xesam:url}}', timeout=1.5)
+        title = _playerctl('metadata', '--format', '{{title}}', timeout=1.5)
+        artist = _playerctl('metadata', '--format', '{{artist}}', timeout=1.5)
+        return {
+            'playing': st.lower() == 'playing',
+            'status': st,
+            'url': url,
+            'title': title,
+            'artist': artist,
+            'current_pos': 0.0,
+            'dur': 0.0,
+        }
+    except DesktopWidgetError:
+        return {}
+
+
+def _send_player_cmd(cmd: str, arg: object = None) -> None:
+    try:
+        res = _mpris_http('/command', {'cmd': cmd, 'arg': arg}, timeout=1.5)
+        if res.get('ok'):
+            return
+    except DesktopWidgetError:
+        pass
+    # Fallback via playerctl quando HTTP direto não responder
+    if cmd == 'playUrl' and isinstance(arg, dict) and arg.get('url'):
+        _playerctl('open', str(arg['url']))
+        return
+    pctl_map = {
+        'play': 'play',
+        'pause': 'pause',
+        'toggle': 'play-pause',
+        'stop': 'stop',
+        'next': 'next',
+        'prev': 'previous',
+    }
+    if cmd in pctl_map:
+        _playerctl(pctl_map[cmd])
+        return
+    raise DesktopWidgetError(f'Não foi possível enviar o comando "{cmd}" ao player.')
+
+
+def _wait_player_state(predicate, timeout: float = 2.0, interval: float = 0.12) -> dict:
+    deadline = time.monotonic() + timeout
+    last: dict = {}
+    while True:
+        last = _get_player_state()
+        if last and predicate(last):
+            return last
+        if time.monotonic() >= deadline:
+            return last
+        time.sleep(interval)
+
+
+def _format_state_track(st: dict, fallback: str = '') -> str:
+    artist = str(st.get('artist') or '').strip()
+    title = str(st.get('title') or '').strip()
+    if artist and title:
+        return f'{artist} — {title}'
+    if title:
+        return title
+    url = str(st.get('url') or '').strip()
+    if url.startswith('file://'):
+        return Path(urllib.parse.unquote(urllib.parse.urlparse(url).path)).stem
+    return fallback
+
+
+def _fmt_mmss(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    return f'{h}:{m:02d}:{s:02d}' if h else f'{m}:{s:02d}'
 
 
 def _match_playlist(query: str, playlists: dict[str, list[Track]]) -> tuple[str, str]:
@@ -735,16 +926,23 @@ def _match_track(query: str, tracks: list[Track], preferred_playlist: str = '') 
     best_track: Track | None = None
     best_score = 0.0
     for tr in tracks:
-        nn = _norm(tr.name)
-        if nn == nq:
+        candidates = [
+            _norm(tr.name),
+            _norm(tr.title),
+            _norm(f'{tr.artist} {tr.title}'.strip()),
+            _norm(tr.album),
+        ]
+        candidates = [c for c in candidates if c]
+        if any(c == nq for c in candidates[:3]):
             return tr
-        score = difflib.SequenceMatcher(None, nq, nn).ratio()
-        if nq in nn:
-            score = max(score, 0.90)
-        elif qtokens:
-            hits = sum(1 for tok in qtokens if tok in nn)
-            if hits:
-                score = max(score, 0.55 + 0.35 * (hits / len(qtokens)))
+        score = max((difflib.SequenceMatcher(None, nq, c).ratio() for c in candidates), default=0.0)
+        for c in candidates:
+            if nq in c:
+                score = max(score, 0.91)
+            elif qtokens:
+                hits = sum(1 for tok in qtokens if tok in c)
+                if hits:
+                    score = max(score, 0.55 + 0.35 * (hits / len(qtokens)))
         if preferred_playlist and _norm(tr.playlist) == _norm(preferred_playlist):
             score += 0.06
         if score > best_score:
@@ -755,11 +953,61 @@ def _match_track(query: str, tracks: list[Track], preferred_playlist: str = '') 
     raise DesktopWidgetError(f'Não encontrei a música "{query}" na biblioteca da área de trabalho.')
 
 
-def _ensure_mpris_ready() -> None:
-    cfg = read_wallpaper_config(['MprisEnabled'])
-    if not cfg.get('MprisEnabled'):
-        write_wallpaper_config({'MprisEnabled': True})
-        time.sleep(0.5)
+def _parse_seek_arg(position: str, dur: float) -> tuple[str, float, str]:
+    raw = str(position or '').strip()
+    if not raw:
+        raise DesktopWidgetError('Informe a posição (ex.: "+30", "-15", "1:30", "50%").')
+    if raw.endswith('%'):
+        try:
+            pct = float(raw[:-1].replace(',', '.'))
+        except ValueError as exc:
+            raise DesktopWidgetError(f'Porcentagem inválida: {raw!r}') from exc
+        frac = max(0.0, min(1.0, pct / 100.0))
+        return 'seek', frac, f'{round(frac * 100)}%'
+    if raw[0] in '+-':
+        try:
+            delta = float(raw.replace(',', '.'))
+        except ValueError as exc:
+            raise DesktopWidgetError(f'Deslocamento inválido: {raw!r}') from exc
+        return 'seekOffset', delta, f'{delta:+.0f}s'
+    if ':' in raw:
+        parts = raw.split(':')
+        if not 2 <= len(parts) <= 3 or not all(p.isdigit() for p in parts):
+            raise DesktopWidgetError(f'Tempo inválido: {raw!r}')
+        secs = 0.0
+        for p in parts:
+            secs = secs * 60 + int(p)
+        if dur > 0:
+            secs = min(dur, secs)
+        return 'setPos', max(0.0, secs), _fmt_mmss(secs)
+    try:
+        secs = float(raw.replace(',', '.'))
+    except ValueError as exc:
+        raise DesktopWidgetError(f'Posição inválida: {raw!r}') from exc
+    if dur > 0:
+        secs = min(dur, secs)
+    return 'setPos', max(0.0, secs), _fmt_mmss(secs)
+
+
+def _organizar_script() -> Path:
+    return WALLPAPER_DIR / 'code' / 'organizar.py'
+
+
+def _set_favorite_track(track_path: Path, value: bool) -> dict:
+    script = _organizar_script()
+    if not script.is_file():
+        raise DesktopWidgetError('organizar.py não encontrado para favoritar.')
+    res = subprocess.run(
+        ['python3', '-I', str(script), 'favoritar', str(track_path), '--valor', '1' if value else '0'],
+        capture_output=True, text=True, timeout=5, check=False,
+    )
+    try:
+        data = json.loads(res.stdout.strip() or '{}')
+    except ValueError as exc:
+        raise DesktopWidgetError('Resposta inválida ao atualizar favorita.') from exc
+    if not data.get('ok'):
+        raise DesktopWidgetError(str(data.get('erro') or 'Não foi possível atualizar favorita.'))
+    return data
 
 
 def wallpaper_music(
@@ -770,27 +1018,29 @@ def wallpaper_music(
     shuffle: bool | None = None,
     repeat: str | int | None = None,
     preset: str | None = None,
+    position: str | None = None,
+    seconds: int | None = None,
     music_dir: Path | None = None,
 ) -> str:
-    """Controla e toca músicas no widget de música da área de trabalho (cambrith_wallpaper)."""
+    """Controla e toca músicas no widget de música da área de trabalho com verificação em malha fechada."""
     act = _norm(action)
 
     if act == 'status':
         cfg = read_wallpaper_config([
             'ShowPlayer', 'MusicPlaylist', 'MusicVolume', 'Shuffle', 'RepeatCount', 'EqEnabled', 'EqPreset',
         ])
-        st, meta = 'Parado', ''
-        try:
-            st = _playerctl('status')
-            meta = _playerctl('metadata', '--format', '{{artist}} — {{title}}').strip(' —')
-        except DesktopWidgetError:
-            pass
+        st = _get_player_state()
+        status_label = str(st.get('status') or ('Playing' if st.get('playing') else 'Stopped'))
+        track_name = _format_state_track(st)
+        pos_s = float(st.get('current_pos') or st.get('pos') or 0.0)
+        dur_s = float(st.get('dur') or 0.0)
+        time_part = f' ({_fmt_mmss(pos_s)} / {_fmt_mmss(dur_s)})' if dur_s > 0 else ''
         pl = str(cfg.get('MusicPlaylist') or '') or 'todas as músicas'
         rep = int(cfg.get('RepeatCount') or 0)
         rep_txt = 'repetir faixa' if rep < 0 else (f'repetir {rep}x' if rep > 0 else 'sem repetição')
-        track_part = f' — {meta}' if meta else ''
+        track_part = f' — {track_name}{time_part}' if track_name else ''
         return (
-            f'Player: {st}{track_part}. Playlist "{pl}", volume {cfg["MusicVolume"]}%, '
+            f'Player: {status_label}{track_part}. Playlist "{pl}", volume {cfg["MusicVolume"]}%, '
             f'aleatório {"ligado" if cfg["Shuffle"] else "desligado"}, {rep_txt}, '
             f'equalizador {"ligado (" + str(cfg["EqPreset"]) + ")" if cfg["EqEnabled"] else "desligado"}, '
             f'widget {"visível" if cfg["ShowPlayer"] else "oculto"}.'
@@ -800,37 +1050,69 @@ def wallpaper_music(
         lib = scan_music_library(music_dir)
         pls: dict[str, list[Track]] = lib['playlists']  # type: ignore[assignment]
         all_tracks: list[Track] = lib['all_tracks']  # type: ignore[assignment]
+        favs: list[Track] = lib['favorites']  # type: ignore[assignment]
         if playlist:
             cfg_val, label = _match_playlist(playlist, pls)
-            subset = all_tracks if not cfg_val else pls.get(cfg_val, [])
+            subset = all_tracks if not cfg_val else (favs if cfg_val == '__favoritas__' else pls.get(cfg_val, []))
             names = [t.name for t in subset[:30]]
             extra = f' (e mais {len(subset) - 30})' if len(subset) > 30 else ''
             return f'Playlist "{label}" ({len(subset)} faixas): ' + '; '.join(names) + extra + '.'
         if query:
             nq = _norm(query)
-            matches = [t for t in all_tracks if nq in _norm(t.name) or nq in _norm(t.playlist)]
+            matches = [
+                t for t in all_tracks
+                if nq in _norm(t.name) or nq in _norm(t.title) or nq in _norm(t.artist) or nq in _norm(t.playlist)
+            ]
             if not matches:
                 return f'Nenhuma faixa encontrada para "{query}".'
             return f'{len(matches)} faixa(s) encontrada(s): ' + '; '.join(
                 f'{t.name} [{t.playlist or "raiz"}]' for t in matches[:25]
             ) + '.'
         pl_summary = [f'{name} ({len(items)})' for name, items in pls.items()]
+        if favs:
+            pl_summary.append(f'Favoritas ({len(favs)})')
         return (
             f'{len(all_tracks)} músicas em {lib["dir"]}. '
             f'Playlists: {", ".join(pl_summary) or "nenhuma"}.'
         )
 
-    if act in ('pause', 'toggle', 'next', 'previous', 'stop'):
+    if act in ('pause', 'stop'):
         _ensure_mpris_ready()
-        cmd = 'play-pause' if act == 'toggle' else act
-        _playerctl(cmd)
-        return {
-            'pause': 'Música pausada.',
-            'toggle': 'Reprodução alternada.',
-            'next': 'Próxima música.',
-            'previous': 'Música anterior.',
-            'stop': 'Reprodução parada.',
-        }[act]
+        _send_player_cmd(act)
+        _wait_player_state(lambda s: not s.get('playing'), timeout=1.0)
+        return 'Música pausada.' if act == 'pause' else 'Reprodução parada.'
+
+    if act == 'toggle':
+        _ensure_mpris_ready()
+        before = _get_player_state()
+        was_playing = bool(before.get('playing'))
+        if not was_playing and not before.get('url'):
+            _send_player_cmd('playFromPlaylist')
+        else:
+            _send_player_cmd('toggle')
+        after = _wait_player_state(lambda s: bool(s.get('playing')) != was_playing, timeout=1.3)
+        track_lbl = _format_state_track(after)
+        if after.get('playing'):
+            return f'Tocando {track_lbl}.' if track_lbl else 'Tocando música na área de trabalho.'
+        return f'Pausado ({track_lbl}).' if track_lbl else 'Música pausada.'
+
+    if act in ('next', 'previous'):
+        _ensure_mpris_ready()
+        before = _get_player_state()
+        before_url = str(before.get('url') or '')
+        before_pos = float(before.get('current_pos') or before.get('pos') or 0.0)
+        cmd = 'prev' if act == 'previous' else 'next'
+        _send_player_cmd(cmd)
+        after = _wait_player_state(
+            lambda s: (
+                (str(s.get('url') or '') != before_url and bool(s.get('url')))
+                or (act == 'previous' and before_pos > 4.0 and float(s.get('current_pos') or 0.0) < 3.5)
+            ),
+            timeout=1.8,
+        )
+        track_lbl = _format_state_track(after)
+        prefix = 'Próxima música' if act == 'next' else 'Música anterior'
+        return f'{prefix}: {track_lbl}.' if track_lbl else f'{prefix}.'
 
     if act == 'play':
         if query and str(query).strip():
@@ -838,14 +1120,14 @@ def wallpaper_music(
         if playlist and str(playlist).strip():
             return wallpaper_music('play_playlist', playlist=playlist, music_dir=music_dir)
         _ensure_mpris_ready()
-        _playerctl('play')
-        try:
-            meta = _playerctl('metadata', '--format', '{{artist}} — {{title}}').strip(' —')
-            if meta:
-                return f'Tocando {meta}.'
-        except DesktopWidgetError:
-            pass
-        return 'Tocando música na área de trabalho.'
+        before = _get_player_state()
+        _send_player_cmd('play' if before.get('url') else 'playFromPlaylist')
+        after = _wait_player_state(lambda s: bool(s.get('playing')), timeout=1.2)
+        if not after.get('playing'):
+            _send_player_cmd('playFromPlaylist')
+            after = _wait_player_state(lambda s: bool(s.get('playing')), timeout=1.2)
+        track_lbl = _format_state_track(after)
+        return f'Tocando {track_lbl}.' if track_lbl else 'Tocando música na área de trabalho.'
 
     if act == 'play_playlist':
         target_q = (playlist or query or '').strip()
@@ -853,29 +1135,71 @@ def wallpaper_music(
             raise DesktopWidgetError('Informe o nome da playlist.')
         lib = scan_music_library(music_dir)
         pls: dict[str, list[Track]] = lib['playlists']  # type: ignore[assignment]
+        all_tracks: list[Track] = lib['all_tracks']  # type: ignore[assignment]
+        favs: list[Track] = lib['favorites']  # type: ignore[assignment]
         cfg_val, label = _match_playlist(target_q, pls)
 
-        cur_cfg = read_wallpaper_config(['MusicPlaylist', 'ShowPlayer', 'MprisEnabled'])
-        was_playing = False
-        try:
-            was_playing = _playerctl('status').lower() == 'playing'
-        except DesktopWidgetError:
-            pass
+        if cfg_val == '__favoritas__':
+            target_tracks = favs
+            if not target_tracks:
+                raise DesktopWidgetError('Nenhuma música marcada como favorita ainda.')
+        elif cfg_val == '':
+            target_tracks = all_tracks
+        else:
+            target_tracks = pls.get(cfg_val, [])
+        if not target_tracks:
+            raise DesktopWidgetError(f'A playlist "{label}" está vazia.')
+        target_urls = {t.uri for t in target_tracks}
 
+        cur_cfg = read_wallpaper_config(['MusicPlaylist', 'ShowPlayer', 'MprisEnabled', 'Shuffle'])
         updates: dict[str, object] = {}
-        if not cur_cfg.get('MprisEnabled'):
+        need_mpris_wait = not bool(cur_cfg.get('MprisEnabled'))
+        if need_mpris_wait:
             updates['MprisEnabled'] = True
         if not cur_cfg.get('ShowPlayer'):
             updates['ShowPlayer'] = True
-        same_pl = cur_cfg.get('MusicPlaylist') == cfg_val
+        same_pl = str(cur_cfg.get('MusicPlaylist') or '') == cfg_val
         if not same_pl:
             updates['MusicPlaylist'] = cfg_val
         if updates:
             write_wallpaper_config(updates)
-            time.sleep(0.35 if not same_pl else 0.15)
-        if not (was_playing and not same_pl):
-            _playerctl('play')
-        return f'Tocando a playlist "{label}".'
+        if need_mpris_wait:
+            _ensure_mpris_ready()
+        if not same_pl:
+            time.sleep(0.28)
+
+        cur_state = _get_player_state()
+        if not cur_state.get('playing') or cur_state.get('url') not in target_urls:
+            _send_player_cmd('playFromPlaylist')
+        verified = _wait_player_state(
+            lambda s: bool(s.get('playing')) and s.get('url') in target_urls,
+            timeout=1.2,
+        )
+        if not (verified.get('playing') and verified.get('url') in target_urls):
+            chosen = random.choice(target_tracks) if cur_cfg.get('Shuffle') else target_tracks[0]
+            _send_player_cmd('playUrl', chosen.payload())
+            verified = _wait_player_state(
+                lambda s: bool(s.get('playing')) and s.get('url') == chosen.uri,
+                timeout=1.5,
+            )
+
+        if not (verified.get('playing') and (not target_urls or verified.get('url') in target_urls)):
+            raise DesktopWidgetError(f'A playlist "{label}" foi selecionada, mas o player não confirmou reprodução.')
+
+        track_lbl = _format_state_track(verified)
+        return f'Tocando a playlist "{label}": {track_lbl}.' if track_lbl else f'Tocando a playlist "{label}".'
+
+    if act in ('next_playlist', 'previous_playlist'):
+        lib = scan_music_library(music_dir)
+        pls: dict[str, list[Track]] = lib['playlists']  # type: ignore[assignment]
+        favs: list[Track] = lib['favorites']  # type: ignore[assignment]
+        order: list[str] = [''] + (['__favoritas__'] if favs else []) + sorted(pls.keys(), key=lambda n: n.lower())
+        cur_pl = str(read_wallpaper_config(['MusicPlaylist']).get('MusicPlaylist') or '')
+        idx = order.index(cur_pl) if cur_pl in order else 0
+        step = 1 if act == 'next_playlist' else -1
+        nxt = order[(idx + step) % len(order)]
+        pl_arg = 'todas' if nxt == '' else ('favoritas' if nxt == '__favoritas__' else nxt)
+        return wallpaper_music('play_playlist', playlist=pl_arg, music_dir=music_dir)
 
     if act == 'play_track':
         q = (query or '').strip()
@@ -893,20 +1217,117 @@ def wallpaper_music(
 
         cur_cfg = read_wallpaper_config(['MusicPlaylist', 'ShowPlayer', 'MprisEnabled'])
         updates: dict[str, object] = {}
-        if not cur_cfg.get('MprisEnabled'):
+        need_mpris_wait = not bool(cur_cfg.get('MprisEnabled'))
+        if need_mpris_wait:
             updates['MprisEnabled'] = True
         if not cur_cfg.get('ShowPlayer'):
             updates['ShowPlayer'] = True
-        if tr.playlist and cur_cfg.get('MusicPlaylist') != tr.playlist:
+        pl_changed = bool(tr.playlist) and str(cur_cfg.get('MusicPlaylist') or '') != tr.playlist
+        if pl_changed:
             updates['MusicPlaylist'] = tr.playlist
         if updates:
             write_wallpaper_config(updates)
-            time.sleep(0.3 if 'MusicPlaylist' in updates else 0.15)
-        _playerctl('open', tr.uri)
+        if need_mpris_wait:
+            _ensure_mpris_ready()
+        if pl_changed:
+            time.sleep(0.28)
+
+        _send_player_cmd('playUrl', tr.payload())
+        verified = _wait_player_state(
+            lambda s: bool(s.get('playing')) and s.get('url') == tr.uri,
+            timeout=1.2,
+        )
+        if not (verified.get('playing') and verified.get('url') == tr.uri):
+            _send_player_cmd('playUrl', tr.payload())
+            verified = _wait_player_state(
+                lambda s: bool(s.get('playing')) and s.get('url') == tr.uri,
+                timeout=1.5,
+            )
+        if not (verified.get('playing') and verified.get('url') == tr.uri):
+            raise DesktopWidgetError(f'Não consegui confirmar a reprodução de "{tr.name}".')
+
         pl_info = f' (playlist {tr.playlist})' if tr.playlist else ''
-        return f'Tocando "{tr.name}"{pl_info}.'
+        label = _format_state_track(verified, fallback=tr.name)
+        return f'Tocando "{label}"{pl_info}.'
+
+    if act in ('queue_next', 'queue_add'):
+        q = (query or '').strip()
+        if not q:
+            raise DesktopWidgetError('Informe qual música colocar na fila.')
+        lib = scan_music_library(music_dir)
+        all_tracks: list[Track] = lib['all_tracks']  # type: ignore[assignment]
+        tr = _match_track(q, all_tracks, preferred_playlist=(playlist or ''))
+        _ensure_mpris_ready()
+        cmd = 'enqueueNext' if act == 'queue_next' else 'enqueueEnd'
+        _send_player_cmd(cmd, tr.payload())
+        pos_txt = 'para tocar a seguir' if act == 'queue_next' else 'no fim da fila'
+        return f'"{tr.name}" adicionada {pos_txt}.'
+
+    if act == 'queue_clear':
+        _ensure_mpris_ready()
+        _send_player_cmd('clearQueue')
+        return 'Fila de reprodução limpa.'
+
+    if act == 'seek':
+        pos_raw = str(position or query or '').strip()
+        _ensure_mpris_ready()
+        st = _get_player_state()
+        dur = float(st.get('dur') or 0.0)
+        cmd, val, desc = _parse_seek_arg(pos_raw, dur)
+        _send_player_cmd(cmd, val)
+        time.sleep(0.18)
+        after = _get_player_state()
+        now_pos = float(after.get('current_pos') or after.get('pos') or 0.0)
+        if dur > 0:
+            return f'Posição ajustada ({desc}): {_fmt_mmss(now_pos)} / {_fmt_mmss(dur)}.'
+        return f'Posição ajustada ({desc}).'
+
+    if act == 'sleep_fade':
+        _ensure_mpris_ready()
+        secs = max(1, min(600, int(seconds if seconds is not None else 12)))
+        _send_player_cmd('sleepFade', secs)
+        return f'Fade-out suave iniciado ({secs} s).'
+
+    if act in ('favorite', 'unfavorite'):
+        want = act == 'favorite'
+        lib = scan_music_library(music_dir)
+        all_tracks: list[Track] = lib['all_tracks']  # type: ignore[assignment]
+        tr: Track | None = None
+        if query and str(query).strip():
+            tr = _match_track(query, all_tracks, preferred_playlist=(playlist or ''))
+        else:
+            st = _get_player_state()
+            cur_url = str(st.get('url') or '')
+            tr = next((t for t in all_tracks if t.uri == cur_url), None)
+            if tr is None and cur_url:
+                p = _wallpaper_url_to_path(cur_url)
+                if p is not None:
+                    _set_favorite_track(p, want)
+                    return f'"{p.stem}" {"adicionada às favoritas" if want else "removida das favoritas"}.'
+        if tr is None:
+            raise DesktopWidgetError('Nenhuma música tocando ou informada para favoritar.')
+        _set_favorite_track(tr.path, want)
+        return f'"{tr.name}" {"adicionada às favoritas" if want else "removida das favoritas"}.'
 
     if act == 'volume':
+        if volume is None and query and str(query).strip():
+            cur_vol = int(read_wallpaper_config(['MusicVolume']).get('MusicVolume') or 60)
+            qraw = str(query).strip().rstrip('%')
+            qn = _norm(qraw)
+            if qn in ('up', 'subir', 'aumentar', 'mais'):
+                volume = min(100, cur_vol + 10)
+            elif qn in ('down', 'descer', 'baixar', 'diminuir', 'menos'):
+                volume = max(0, cur_vol - 10)
+            elif qraw[0] in '+-':
+                try:
+                    volume = max(0, min(100, cur_vol + int(qraw)))
+                except ValueError as exc:
+                    raise DesktopWidgetError(f'Volume inválido: {query!r}') from exc
+            else:
+                try:
+                    volume = int(qraw)
+                except ValueError as exc:
+                    raise DesktopWidgetError(f'Volume inválido: {query!r}') from exc
         if volume is None:
             raise DesktopWidgetError('Informe o volume (0 a 100).')
         applied = write_wallpaper_config({'MusicVolume': volume})
@@ -1261,6 +1682,7 @@ __all__ = [
     'EQ_PRESETS',
     'DesktopWidgetError',
     'Track',
+    'path_to_wallpaper_url',
     'read_wallpaper_config',
     'write_wallpaper_config',
     'list_plasma_widgets',

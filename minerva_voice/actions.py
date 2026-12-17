@@ -1128,16 +1128,23 @@ def media(action: str) -> str:
     }
     if action not in cmds:
         raise ActionError(f'Ação de mídia desconhecida: {action}')
-    if not shutil.which('playerctl'):
-        raise ActionError('playerctl não está instalado.')
-    res = subprocess.run(['playerctl', *cmds[action]], capture_output=True, text=True, timeout=4)
+    players: list[str] = []
+    if shutil.which('playerctl'):
+        res_l = subprocess.run(['playerctl', '-l'], capture_output=True, text=True, timeout=2, check=False)
+        players = [p.strip() for p in res_l.stdout.splitlines() if p.strip()]
+    ext_playing = False
+    wp_playing = False
+    for p in players:
+        st = subprocess.run(['playerctl', '-p', p, 'status'], capture_output=True, text=True, timeout=2, check=False).stdout.strip().lower()
+        if p == 'cambrith_wallpaper':
+            wp_playing = (st == 'playing')
+        elif st == 'playing':
+            ext_playing = True
+    if wp_playing or not ext_playing:
+        return wallpaper_music(action)
+    res = subprocess.run(['playerctl', *cmds[action]], capture_output=True, text=True, timeout=4, check=False)
     if res.returncode != 0:
-        res = subprocess.run(
-            ['playerctl', '-p', 'cambrith_wallpaper', *cmds[action]],
-            capture_output=True, text=True, timeout=4,
-        )
-    if res.returncode != 0:
-        raise ActionError('Nenhum player de mídia respondeu.')
+        return wallpaper_music(action)
     return {
         'play': 'Tocando.', 'pause': 'Pausado.', 'toggle': 'Pronto.',
         'next': 'Próxima.', 'previous': 'Anterior.', 'stop': 'Parado.',
@@ -1397,9 +1404,11 @@ TOOL_DECLARATIONS = [
     {
         'name': 'wallpaper_music',
         'description': (
-            'Controla e toca músicas no widget de música da área de trabalho (cambrith_wallpaper): '
-            'lista playlists e faixas, toca uma música ou playlist específica pelo nome, pausa, alterna, '
-            'pula faixa, ajusta volume, modo aleatório, repetição e equalizador.'
+            'Controle total do player de música da área de trabalho (cambrith_wallpaper) com confirmação real: '
+            'lista playlists/faixas, toca música ou playlist pelo nome, alterna entre playlists (next_playlist, '
+            'previous_playlist), pausa, retoma, pula/volta faixas, coloca na fila (queue_next, queue_add, queue_clear), '
+            'avança ou vai para uma posição da música (seek), favorita/desfavorita faixas, inicia fade-out suave '
+            '(sleep_fade) e ajusta volume, modo aleatório, repetição e equalizador.'
         ),
         'parameters': {
             'type': 'OBJECT',
@@ -1408,15 +1417,20 @@ TOOL_DECLARATIONS = [
                     'type': 'STRING',
                     'enum': [
                         'status', 'list', 'play', 'pause', 'toggle', 'next', 'previous', 'stop',
-                        'play_track', 'play_playlist', 'volume', 'shuffle', 'repeat', 'eq',
+                        'play_track', 'play_playlist', 'next_playlist', 'previous_playlist',
+                        'queue_next', 'queue_add', 'queue_clear',
+                        'seek', 'sleep_fade', 'favorite', 'unfavorite',
+                        'volume', 'shuffle', 'repeat', 'eq',
                     ],
                 },
-                'query': {'type': 'STRING', 'description': 'Nome ou trecho da música para tocar ou buscar'},
+                'query': {'type': 'STRING', 'description': 'Nome/trecho da música, artista ou álbum para tocar, colocar na fila, favoritar ou buscar'},
                 'playlist': {'type': 'STRING', 'description': 'Nome da playlist (ex.: Linkin Park, Lo-Fi, NCS - Nostalgia, Slipknot, todas, favoritas)'},
                 'volume': {'type': 'INTEGER', 'description': 'Volume de 0 a 100 para action="volume"'},
                 'shuffle': {'type': 'BOOLEAN', 'description': 'true/false para action="shuffle"'},
                 'repeat': {'type': 'STRING', 'description': 'Para action="repeat": off, track, 0, -1 ou número'},
                 'preset': {'type': 'STRING', 'description': 'Para action="eq": padrao, graves, voz, noite, rock ou desligar'},
+                'position': {'type': 'STRING', 'description': 'Para action="seek": "+30", "-15", "1:30", "90" ou "50%"'},
+                'seconds': {'type': 'INTEGER', 'description': 'Duração em segundos para action="sleep_fade" (padrão 12)'},
             },
             'required': ['action'],
         },
@@ -1487,6 +1501,7 @@ def run_tool(name: str, args: dict) -> str:
         if name == 'wallpaper_music':
             raw_vol = args.get('volume')
             raw_shuf = args.get('shuffle')
+            raw_sec = args.get('seconds')
             return wallpaper_music(
                 str(args.get('action') or ''),
                 query=args.get('query'),
@@ -1495,6 +1510,8 @@ def run_tool(name: str, args: dict) -> str:
                 shuffle=raw_shuf if isinstance(raw_shuf, bool) else None,
                 repeat=args.get('repeat'),
                 preset=args.get('preset'),
+                position=args.get('position'),
+                seconds=int(raw_sec) if isinstance(raw_sec, (int, float)) else None,
             )
         if name == 'ai_agents_status':
             return ai_agents_status(
