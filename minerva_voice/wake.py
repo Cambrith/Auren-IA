@@ -9,10 +9,12 @@ vira o primeiro pedido, sem precisar repetir.
 from __future__ import annotations
 
 import difflib
+import gc
 import json
 import math
 import re
 import threading
+import time
 import unicodedata
 
 from pathlib import Path
@@ -121,11 +123,13 @@ class WakeDetector:
         self.words = tuple(w.lower() for w in words)
         self.threads = threads or 4  # mais threads disputam o processador com o resto e ficam mais lentas
         self._model = None
+        self._last_used = 0.0
         self._lock = threading.Lock()
         self.voiceprint = None  # perfil de voz do Mestre (minerva_voice.voiceprint), se gravado
 
     def warm(self) -> None:
         with self._lock:
+            self._last_used = time.monotonic()
             if self._model is None:
                 from faster_whisper import WhisperModel
 
@@ -133,10 +137,20 @@ class WakeDetector:
                     self.model_name, device='cpu', compute_type='int8_float32', cpu_threads=self.threads
                 )
 
+    def unload_if_idle(self, idle_s: float = 300.0) -> bool:
+        """Libera o modelo Whisper se ficou ocioso por `idle_s` (devolve RAM ao sistema)."""
+        with self._lock:
+            if self._model is None or time.monotonic() - self._last_used < idle_s:
+                return False
+            self._model = None
+        gc.collect()
+        return True
+
     def transcribe(self, audio: np.ndarray, max_s: float = MAX_WAKE_AUDIO_S, hint: bool = True) -> str:
         self.warm()
         audio = _normalize_audio(audio[: int(max_s * MIC_RATE)])
         with self._lock:
+            self._last_used = time.monotonic()
             segments, _ = self._model.transcribe(
                 audio,
                 language='pt',

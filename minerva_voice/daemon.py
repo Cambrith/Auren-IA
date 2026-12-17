@@ -77,6 +77,10 @@ class VoiceDaemon:
         self._waking_at = 0.0
         self._state_lock = asyncio.Lock()
         self._mic_wake_event = asyncio.Event()
+        self._preconnect_task: asyncio.Task | None = None
+        self._preconnect_ws = None
+        self._preconnect_at = 0.0
+        self._idle_tick = 0
         self.audio_watcher = AudioWatcher(self._on_audio_change)
         self.server: asyncio.base_events.Server | None = None
         self.stopping = asyncio.Event()
@@ -184,10 +188,10 @@ class VoiceDaemon:
         elif cmd == 'text' and isinstance(msg.get('text'), str) and msg['text'].strip():
             if self.live is None or self.live.ws is None:
                 await self.listen(allow_no_mic=True)
-                for _ in range(80):  # espera a sessão abrir (até ~8 s)
+                for _ in range(400):  # espera a sessão abrir (até ~8 s, checagem a cada 20 ms)
                     if self.live is not None and self.live.ws is not None:
                         break
-                    await asyncio.sleep(0.1)
+                    await asyncio.sleep(0.02)
             if self.live is not None and self.live.ws is not None:
                 await self.live.send_text(msg['text'].strip())
         elif cmd == 'view' and msg.get('view') in VIEWS:
@@ -218,8 +222,65 @@ class VoiceDaemon:
             await self.stop_live()
             await self._pause_unlocked()
 
+    def _start_preconnect(self) -> None:
+        """Pré-abre o WebSocket com o Gemini Live enquanto o Mestre ainda termina de falar o pedido."""
+        if (
+            not self.s.gemini_api_key
+            or self.live is not None
+            or self._preconnect_ws is not None
+            or (self._preconnect_task is not None and not self._preconnect_task.done())
+        ):
+            return
+
+        async def _open() -> None:
+            from minerva_voice.live import open_live_session
+
+            try:
+                ws, ms = await open_live_session(self, self.s, timeout=8.0)
+                self._preconnect_ws = ws
+                self._preconnect_at = time.monotonic()
+                self.log('debug', f'Pré-conexão Gemini Live pronta em {ms} ms.')
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.log('debug', f'Pré-conexão ignorada ({type(exc).__name__}); abrirá normal.')
+
+        self._preconnect_task = asyncio.create_task(_open())
+
+    async def _take_preconnect(self):
+        task, self._preconnect_task = self._preconnect_task, None
+        if task is not None:
+            if not task.done():
+                with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                    await asyncio.wait_for(task, timeout=4.0)
+            else:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        ws, self._preconnect_ws = self._preconnect_ws, None
+        self._preconnect_at = 0.0
+        if ws is not None:
+            closed = bool(getattr(ws, 'closed', False)) or getattr(ws, 'close_code', None) is not None
+            if closed:
+                with contextlib.suppress(Exception):
+                    await ws.close()
+                return None
+        return ws
+
+    async def _cancel_preconnect(self) -> None:
+        task, self._preconnect_task = self._preconnect_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        ws, self._preconnect_ws = self._preconnect_ws, None
+        self._preconnect_at = 0.0
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(ws.close(), timeout=1.0)
+
     async def stop_live(self) -> None:
         asyncio.ensure_future(self.computer.release())  # conversa encerrada: o indicador sai junto
+        await self._cancel_preconnect()
         task, self.live_task = self.live_task, None
         if task and not task.done() and task is not asyncio.current_task():
             task.cancel()
@@ -227,7 +288,7 @@ class VoiceDaemon:
                 await task
 
     async def _listen_live(self) -> None:
-        from minerva_voice.live import run_live
+        from minerva_voice import live as live_mod
 
         if self.state == 'starting' and self.live_task is not None and not self.live_task.done():
             return  # já há uma conexão em andamento
@@ -253,7 +314,13 @@ class VoiceDaemon:
 
         await self.mic.start()
         self.set_state('starting', 'Conectando…')
-        self.live_task = asyncio.create_task(run_live(self, self.mic, self.s, failed))
+        pre_ws = await self._take_preconnect()
+        coro = (
+            live_mod.run_live(self, self.mic, self.s, failed, pre_ws=pre_ws)
+            if pre_ws is not None
+            else live_mod.run_live(self, self.mic, self.s, failed)
+        )
+        self.live_task = asyncio.create_task(coro)
 
     async def _listen_unlocked(self, *, allow_no_mic: bool = False) -> None:
         self._listen_gen += 1
@@ -310,17 +377,35 @@ class VoiceDaemon:
         gen = self._listen_gen
         await self.stop_live()
         await self.stop_mic()
-        if self.vad is None:
-            self.vad = await asyncio.to_thread(SileroVAD)
-        if self.detector is None:
-            self.detector = WakeDetector(self.s.wake_model, self.s.wake_words)
-            await asyncio.to_thread(self.detector.warm)
-            self.spotter = await asyncio.to_thread(FastSpotter.create)
-            self.detector.voiceprint = await asyncio.to_thread(VoicePrint.load)
-            if self.detector.voiceprint is not None:
-                self.log('info', f'Perfil de voz do Mestre: {len(self.detector.voiceprint.templates)} gravações do nome.')
-            self.log('info', 'Palavra de ativação: Vosk (tempo real) + Whisper' if self.spotter
-                     else 'Palavra de ativação: Whisper (Vosk não instalado)')
+        loaders = []
+        need_vad = self.vad is None
+        need_det = self.detector is None
+        if need_vad:
+            loaders.append(asyncio.to_thread(SileroVAD))
+        if need_det:
+            loaders.append(asyncio.to_thread(FastSpotter.create))
+            loaders.append(asyncio.to_thread(VoicePrint.load))
+        if loaders:
+            loaded = await asyncio.gather(*loaders)
+            idx = 0
+            if need_vad:
+                self.vad = loaded[idx]
+                idx += 1
+            if need_det:
+                self.spotter, vp = loaded[idx], loaded[idx + 1]
+                self.detector = WakeDetector(self.s.wake_model, self.s.wake_words)
+                self.detector.voiceprint = vp
+                if self.spotter is None:
+                    # Sem Vosk instalado: o Whisper precisa ficar aquecido em espera
+                    await asyncio.to_thread(self.detector.warm)
+                if vp is not None:
+                    self.log('info', f'Perfil de voz do Mestre: {len(vp.templates)} gravações do nome.')
+                self.log(
+                    'info',
+                    'Palavra de ativação: Vosk (tempo real) + perfil de voz (Whisper sob demanda)'
+                    if self.spotter
+                    else 'Palavra de ativação: Whisper (Vosk não instalado)',
+                )
         if gen != self._listen_gen:
             return
         self.vad.reset()
@@ -338,10 +423,21 @@ class VoiceDaemon:
             self.log('error', f'A escuta do nome parou com erro: {task.exception()!r}')
 
     async def _health_loop(self) -> None:
-        """Vigia: com palavra de ativação, a escuta do nome tem de estar rodando sempre que a
-        Minerva está em espera. Se ela parou (erro, microfone travado), religa sozinha."""
+        """Vigia: mantém a escuta em espera rodando, limpa pré-conexão vencida e libera Whisper ocioso."""
         while True:
             await asyncio.sleep(2)
+            self._idle_tick += 1
+            if self._preconnect_ws is not None and time.monotonic() - self._preconnect_at > 12.0:
+                await self._cancel_preconnect()
+            if (
+                self._idle_tick % 15 == 0
+                and self.state == 'standby'
+                and self.spotter is not None
+                and self.detector is not None
+                and hasattr(self.detector, 'unload_if_idle')
+            ):
+                if await asyncio.to_thread(self.detector.unload_if_idle, 300.0):
+                    self.log('debug', 'Whisper ocioso descarregado da memória.')
             if self._waking and self.state == 'standby' and time.monotonic() - self._waking_at > 60:
                 self.log('error', 'Ouviu o nome mas a conversa não abriu: voltando a escutar.')
                 self._waking = False
@@ -376,6 +472,7 @@ class VoiceDaemon:
         early: tuple[str | None, float] | None = None  # (resto já ouvido, segundos conferidos) depois do nome
         voice: asyncio.Task | None = None  # comparação com o perfil de voz do Mestre (orbe na hora)
         voiced = 0  # comparações já feitas nesta fala (aos 0,9 s e aos 1,3 s: o nome pode estar acabando)
+        voice_rejected = False  # perfil de voz descartou claramente outra pessoa: dispensa Whisper
         voiced_after_wake = 0
         read_task: asyncio.Task | None = None
         bg_verify: asyncio.Task | None = None
@@ -396,6 +493,13 @@ class VoiceDaemon:
             utt: np.ndarray, was_suspect: bool, saw_confusable: bool, dur: float
         ) -> tuple[bool, str, str, np.ndarray]:
             vp = self.detector.voiceprint if self.detector else None
+            if spotter is not None and was_suspect and vp is not None:
+                score = await asyncio.to_thread(vp.score, utt[:int(1.5 * MIC_RATE)])
+                if score < vp.instant and not saw_confusable:
+                    return True, '', f'Minerva (Vosk + sua voz, {score:.2f})', utt
+                if score >= vp.accept * 1.15:
+                    self.log('debug', f'Descartado pelo perfil de voz ({score:.2f}) sem Whisper')
+                    return False, '', '', utt
             if spotter is None or was_suspect:
                 strict_arg = False if (spotter is not None and not saw_confusable) else None
                 ok, rest, heard = await asyncio.to_thread(_call_check, utt, strict_arg)
@@ -488,6 +592,7 @@ class VoiceDaemon:
                             checks = 0
                             probed_s = 0.0
                             voiced = 0
+                            voice_rejected = False
                             voiced_after_wake = 0
                             await self.mic.start()
                             if self._mic_down:
@@ -567,6 +672,7 @@ class VoiceDaemon:
                         checks = 0
                         probed_s = 0.0
                         voiced = 0
+                        voice_rejected = False
                         cancel_checks()
 
                     if hint == 'strong':
@@ -588,6 +694,8 @@ class VoiceDaemon:
                     voice = None
                     if score < vp.instant:
                         trigger_early(None, seg.speech_s, f'Minerva (sua voz, {score:.2f})')
+                    elif score >= vp.accept * 1.15:
+                        voice_rejected = True
 
                 if early is None and probe is not None and probe.done():
                     ok, rest, heard = probe.result() if not probe.cancelled() else (False, '', '')
@@ -601,7 +709,7 @@ class VoiceDaemon:
                     if (
                         early is None and probe is None and probed_s < MAX_WAKE_AUDIO_S
                         and ((spotter is None and speech >= 1.0 and speech - probed_s >= 0.4)
-                             or (spotter is not None and suspect and checks == 0 and rush and bg_verify is None))
+                             or (spotter is not None and suspect and checks == 0 and rush and bg_verify is None and not voice_rejected))
                     ):
                         rush_at = None
                         checks += 1
@@ -616,6 +724,7 @@ class VoiceDaemon:
                 was_suspect, suspect = suspect, False
                 saw_confusable = bool(getattr(spotter, 'saw_confusable', False)) if spotter is not None else False
                 voiced, voice = 0, None
+                voice_rejected = False
                 checks = 0
                 if spotter is not None:
                     spotter.reset()
@@ -670,9 +779,10 @@ class VoiceDaemon:
             self.log('error', f'Ouviu o nome, mas falhou ao abrir a conversa: {task.exception()!r}')
 
     def _announce_wake(self, heard: str) -> None:
-        """Ouviu o nome: o orbe aparece e toca o aviso na hora (o pedido ainda pode estar vindo)."""
+        """Ouviu o nome: o orbe aparece, toca o aviso e já pré-abre o Gemini Live em paralelo."""
         self.log('info', f'Ativada por voz: "{heard}"')
         self.emit({'t': 'wake', 'request': ''})
+        self._start_preconnect()
         asyncio.ensure_future(self.player.play(chime(), 24000))
         asyncio.ensure_future(self.computer.note_focus())  # a janela que o Mestre usava ao chamar
 
@@ -778,10 +888,13 @@ class VoiceDaemon:
                 return
 
     async def _prepare(self) -> None:
-        if await self.brain.load_briefing():
-            self.log('info', 'Briefing do dia carregado.')
+        async def _load_briefing() -> None:
+            if await self.brain.load_briefing():
+                self.log('info', 'Briefing do dia carregado.')
+
+        asyncio.ensure_future(_load_briefing())
         asyncio.ensure_future(self.brain.warm())  # 1ª pergunta não paga o arranque do OpenJarvis
-        asyncio.ensure_future(asyncio.to_thread(actions.list_apps))  # catálogo de apps pronto para "abre…"
+        asyncio.ensure_future(asyncio.to_thread(actions.app_inventory))  # catálogo pronto em memória
         if self.state == 'starting':
             await (self.standby() if self.s.wake else self.listen())
 
@@ -810,9 +923,16 @@ class VoiceDaemon:
             await self.audio_watcher.stop()
             for task in background:
                 task.cancel()
-            await self.stop_live()
-            await self.stop_mic()
-            await self.player.stop()
+            with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                await asyncio.wait_for(asyncio.gather(*background, return_exceptions=True), timeout=0.5)
+            with contextlib.suppress(asyncio.TimeoutError, Exception):
+                await asyncio.wait_for(self.stop_live(), timeout=1.5)
+            with contextlib.suppress(asyncio.TimeoutError, Exception):
+                await asyncio.wait_for(self.stop_mic(), timeout=1.5)
+            with contextlib.suppress(asyncio.TimeoutError, Exception):
+                await asyncio.wait_for(self.player.stop(), timeout=1.0)
+            with contextlib.suppress(asyncio.TimeoutError, Exception):
+                await asyncio.wait_for(self.computer.close(), timeout=1.5)
             self.server.close()
             for writer in list(self.clients):
                 writer.close()

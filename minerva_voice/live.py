@@ -353,29 +353,69 @@ class GeminiLive:
 
     # -- laço principal ----------------------------------------------------------------
     async def _prebuffer(self, mic, buf: deque[np.ndarray]) -> None:
-        """Guarda áudio falado durante a abertura do WebSocket para nada se perder após o nome."""
+        """Guarda áudio falado durante a abertura do WebSocket e anima o orbe sem esperar."""
+        from minerva_voice.audio import analyze
+
         while True:
             frame = await mic.read()
             if frame is None:
                 return
             buf.append(frame)
+            level, bins = analyze(frame, MIC_RATE)
+            self.d.emit({'t': 'level', 'src': 'mic', 'level': level, 'bins': bins})
 
-    async def run(self, mic) -> None:
+    async def _serve_ws(self, ws, mic, pre_frames: deque[np.ndarray]) -> None:
+        self.ws = ws
+        self.d.set_state('listening')
+        sender = asyncio.create_task(self._mic_sender(mic, pre_frames))
+        try:
+            async for raw in ws:
+                await self._on_message(json.loads(raw))
+        finally:
+            sender.cancel()
+            if self._tool_task is not None:
+                self._tool_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await sender
+            await self._end_playback(cancel=True)
+            self.ws = None
+
+    async def run(self, mic, *, pre_ws=None) -> None:
         import websockets
         from websockets.exceptions import WebSocketException
 
         t0 = time.monotonic()
-        pre_frames: deque[np.ndarray] = deque(maxlen=120)
+        pre_frames: deque[np.ndarray] = deque(maxlen=250)  # ~8 s para não perder nenhuma palavra
         pre_task = asyncio.create_task(self._prebuffer(mic, pre_frames))
         transient = (OSError, TimeoutError, asyncio.TimeoutError, WebSocketException)
         try:
+            if pre_ws is not None:
+                closed = bool(getattr(pre_ws, 'closed', False)) or getattr(pre_ws, 'close_code', None) is not None
+                if not closed:
+                    pre_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await pre_task
+                    self.d.log('info', f'Gemini Live pronto na hora (pré-conectado, {self.model[7:]})')
+                    try:
+                        await self._serve_ws(pre_ws, mic, pre_frames)
+                        return
+                    except transient as exc:
+                        self.d.log('warn', f'Pré-conexão caiu ({type(exc).__name__}); abrindo outra.')
+                    finally:
+                        with contextlib.suppress(Exception):
+                            await pre_ws.close()
+                else:
+                    with contextlib.suppress(Exception):
+                        await pre_ws.close()
+                if pre_task.cancelled() or pre_task.done():
+                    pre_task = asyncio.create_task(self._prebuffer(mic, pre_frames))
+
             for attempt, retry_wait in enumerate((0.5, 1.0, 0.0)):
                 connected = False
                 try:
                     async with websockets.connect(
                         f'{WS_URL}?key={self.key}', open_timeout=8, max_size=None, ping_interval=20
                     ) as ws:
-                        self.ws = ws
                         await ws.send(json.dumps(self._setup()))
                         first = json.loads(await asyncio.wait_for(ws.recv(), 10))
                         if 'setupComplete' not in first:
@@ -385,19 +425,7 @@ class GeminiLive:
                         with contextlib.suppress(asyncio.CancelledError, Exception):
                             await pre_task
                         self.d.log('info', f'Gemini Live conectado em {int((time.monotonic() - t0) * 1000)} ms ({self.model[7:]})')
-                        self.d.set_state('listening')
-                        sender = asyncio.create_task(self._mic_sender(mic, pre_frames))
-                        try:
-                            async for raw in ws:
-                                await self._on_message(json.loads(raw))
-                        finally:
-                            sender.cancel()
-                            if self._tool_task is not None:
-                                self._tool_task.cancel()
-                            with contextlib.suppress(asyncio.CancelledError, Exception):
-                                await sender
-                            await self._end_playback(cancel=True)
-                            self.ws = None
+                        await self._serve_ws(ws, mic, pre_frames)
                         return
                 except transient as exc:
                     self.ws = None
@@ -805,12 +833,33 @@ class GeminiLive:
         return text.strip() or 'Sem resposta.'
 
 
-async def run_live(daemon, mic, settings, on_error: Callable[[str], Awaitable[None]]) -> None:
+async def open_live_session(daemon, settings, timeout: float = 8.0):
+    """Pré-abre o WebSocket do Gemini Live e conclui o setup em segundo plano."""
+    import websockets
+
+    t0 = time.monotonic()
+    live = GeminiLive(daemon, settings.live_model, settings.live_voice, settings.gemini_api_key, settings.live_barge_in)
+    ws = await websockets.connect(
+        f'{WS_URL}?key={settings.gemini_api_key}', open_timeout=timeout, max_size=None, ping_interval=20
+    )
+    try:
+        await ws.send(json.dumps(live._setup()))
+        first = json.loads(await asyncio.wait_for(ws.recv(), timeout))
+        if 'setupComplete' not in first:
+            raise RuntimeError(f'Gemini Live recusou a pré-conexão: {str(first)[:200]}')
+        return ws, int((time.monotonic() - t0) * 1000)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await ws.close()
+        raise
+
+
+async def run_live(daemon, mic, settings, on_error: Callable[[str], Awaitable[None]], *, pre_ws=None) -> None:
     """Abre a sessão do Gemini Live e a mantém até ser cancelada."""
     live = GeminiLive(daemon, settings.live_model, settings.live_voice, settings.gemini_api_key, settings.live_barge_in)
     daemon.live = live
     try:
-        await live.run(mic)
+        await live.run(mic, pre_ws=pre_ws)
     except asyncio.CancelledError:
         raise
     except Exception as exc:

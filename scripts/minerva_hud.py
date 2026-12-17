@@ -40,6 +40,7 @@ from PySide6.QtGui import (
     QPolygonF,
     QRadialGradient,
     QRegion,
+    QTextDocument,
     QTextLayout,
 )
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -72,14 +73,14 @@ GREETING = 'Como posso ajudar, Mestre?'
 
 # Só o que importa para quem usa: nada de motor, latência ou detalhes técnicos.
 STATE_TEXT = {
-    'starting': 'Um instante',
-    'offline': 'Um instante',
+    'starting': 'Ouvindo',
+    'offline': 'Conectando…',
     'idle': 'Microfone desligado',
     'off': 'Desligada',
     'standby': 'Em espera',
     'listening': 'Ouvindo',
-    'thinking': 'Pensando',
-    'tool_call': 'Cuidando disso',
+    'thinking': 'Pensando…',
+    'tool_call': 'Agindo…',
     'speaking': 'Falando',
 }
 
@@ -304,19 +305,28 @@ class Orb(QWidget):
 class Wave(QWidget):
     """Barras finas que seguem o volume (sua voz ao ouvir, a dela ao falar)."""
 
-    BARS = 34
+    MAX_BARS = 64
 
     def __init__(self) -> None:
         super().__init__()
         self.setFixedHeight(26)
-        self.setMinimumWidth(int(self.BARS * 6))
-        self.history: deque[float] = deque([0.0] * self.BARS, maxlen=self.BARS)
+        self.setMinimumWidth(140)
+        self.history: deque[float] = deque([0.0] * self.MAX_BARS, maxlen=self.MAX_BARS)
         self.active = False
         self.color = QColor(ACCENT)
         self.pending = 0.0
-        timer = QTimer(self)
-        timer.timeout.connect(self._tick)
-        timer.start(45)
+        self._timer = QTimer(self)
+        self._timer.setInterval(45)
+        self._timer.timeout.connect(self._tick)
+
+    def showEvent(self, ev) -> None:
+        if not self._timer.isActive():
+            self._timer.start()
+        super().showEvent(ev)
+
+    def hideEvent(self, ev) -> None:
+        self._timer.stop()
+        super().hideEvent(ev)
 
     def push(self, level: float) -> None:
         self.pending = max(self.pending, level)
@@ -333,32 +343,32 @@ class Wave(QWidget):
     def paintEvent(self, _ev) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        h = self.height()
-        n = self.BARS
-        gap = 3.0
-        bw = 3.0
-        x0 = 0.0
-        for i, lv in enumerate(self.history):
-            fade = 0.35 + 0.65 * (i / (n - 1))  # mais recente à direita, mais forte
-            bh = max(3.0, min(h, 3 + lv * (h - 3) * 1.4))
+        w, h = self.width(), self.height()
+        bw = 2.6
+        n = max(12, min(self.MAX_BARS, int((w - 2) // 6)))
+        step = (w - bw) / max(1, n - 1)
+        bars = list(self.history)[-n:]
+        for i, lv in enumerate(bars):
+            fade = 0.35 + 0.65 * (i / max(1, n - 1))  # mais recente à direita, mais forte
+            bh = max(3.0, min(h - 2, 3.0 + lv * (h - 4) * 1.4))
             col = QColor(self.color)
-            col.setAlpha(int(255 * fade * (0.55 if not self.active else 1.0)))
+            col.setAlpha(int(255 * fade * (0.52 if not self.active else 1.0)))
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(col)
-            x = x0 + i * (bw + gap)
-            p.drawRoundedRect(QRectF(x, (h - bh) / 2, bw, bh), 1.5, 1.5)
+            x = i * step
+            p.drawRoundedRect(QRectF(x, (h - bh) / 2, bw, bh), 1.3, 1.3)
 
 
 class IconButton(QWidget):
     """Botão redondo com ícone desenhado (sem texto técnico)."""
 
-    def __init__(self, icon: str, tip: str, slot) -> None:
+    def __init__(self, icon: str, tip: str, slot, *, size: int = 34) -> None:
         super().__init__()
         self.icon = icon
         self.slot = slot
         self.on = False
         self.hover = False
-        self.setFixedSize(36, 36)
+        self.setFixedSize(size, size)
         self.setToolTip(tip)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -376,26 +386,6 @@ class IconButton(QWidget):
         self.hover = False
         self.update()
 
-    def resizeEvent(self, ev) -> None:
-        self._shadow = None
-        super().resizeEvent(ev)
-
-    def paintEvent(self, _ev) -> None:
-        if self._shadow is None or self._shadow.size() != self.size():
-            self._shadow = QPixmap(self.size())
-            self._shadow.fill(Qt.GlobalColor.transparent)
-            sp = QPainter(self._shadow)
-            sp.setRenderHint(QPainter.RenderHint.Antialiasing)
-            sp.setPen(Qt.PenStyle.NoPen)
-            r = QRectF(self.panel.geometry()).translated(0, 12)
-            steps = 22
-            for i in range(steps):  # camadas concêntricas = sombra suave
-                grow = steps - i
-                sp.setBrush(QColor(0, 0, 0, int(4 + 7 * (i / steps) ** 2)))
-                sp.drawRoundedRect(r.adjusted(-grow, -grow * 0.6, grow, grow), 26 + grow, 26 + grow)
-            sp.end()
-        QPainter(self).drawPixmap(0, 0, self._shadow)
-
     def mousePressEvent(self, ev) -> None:
         ev.accept()  # sem isso o clique "solto" nunca chega a este botão
 
@@ -412,10 +402,10 @@ class IconButton(QWidget):
             p.setBrush(QColor(56, 189, 248, 50 if not self.hover else 75))
         else:
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(255, 255, 255, 22 if self.hover else 10))
+            p.setBrush(QColor(255, 255, 255, 24 if self.hover else 11))
         p.drawEllipse(r)
         col = QColor(ACCENT) if self.on else QColor('#cbd5e1' if self.hover else '#94a3b8')
-        pen = QPen(col, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        pen = QPen(col, 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
         p.setPen(pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
         cx, cy = self.width() / 2, self.height() / 2
@@ -461,13 +451,26 @@ class StatusDot(QWidget):
         self.color = QColor(ACCENT)
         self.phase = 0.0
         self.pulse = True
-        timer = QTimer(self)
-        timer.timeout.connect(self._tick)
-        timer.start(40)
+        self._timer = QTimer(self)
+        self._timer.setInterval(45)
+        self._timer.timeout.connect(self._tick)
+
+    def showEvent(self, ev) -> None:
+        if self.pulse and not self._timer.isActive():
+            self._timer.start()
+        super().showEvent(ev)
+
+    def hideEvent(self, ev) -> None:
+        self._timer.stop()
+        super().hideEvent(ev)
 
     def set_state(self, state: str) -> None:
         self.color = QColor(PALETTES.get(state, PALETTES['starting'])[0])
         self.pulse = state not in ('idle',)
+        if not self.pulse:
+            self._timer.stop()
+        elif self.isVisible() and not self._timer.isActive():
+            self._timer.start()
 
     def _tick(self) -> None:
         self.phase += 0.12
@@ -501,33 +504,73 @@ class Panel(QFrame):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         path = QPainterPath()
-        path.addRoundedRect(r, 26, 26)
+        path.addRoundedRect(r, 24, 24)
         bg = QLinearGradient(r.topLeft(), r.bottomLeft())
-        bg.setColorAt(0.0, QColor(22, 28, 44))
-        bg.setColorAt(1.0, QColor(11, 14, 24))
+        bg.setColorAt(0.0, QColor(22, 28, 44, 248))
+        bg.setColorAt(1.0, QColor(11, 14, 24, 250))
         p.fillPath(path, bg)
         sheen = QRadialGradient(QPointF(r.width() * 0.22, 0), r.width() * 0.6)
         sheen.setColorAt(0.0, QColor(56, 189, 248, 26))
         sheen.setColorAt(1.0, QColor(56, 189, 248, 0))
         p.fillPath(path, sheen)
         border = QLinearGradient(r.topLeft(), r.bottomLeft())
-        border.setColorAt(0.0, QColor(255, 255, 255, 38))
+        border.setColorAt(0.0, QColor(255, 255, 255, 40))
         border.setColorAt(1.0, QColor(255, 255, 255, 10))
         p.setPen(QPen(border, 1))
         p.drawPath(path)
         p.end()
 
 
-
-
 CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'minerva' / 'hud.json'
 ACTIVE = ('listening', 'thinking', 'tool_call', 'speaking')
 MAX_STEPS = 4  # passos da tarefa à vista no cartão
 CAPTION = 260  # fala longa: enquanto ela fala, mostra só o final, como uma legenda
-FULL_MAX_H = 260  # resposta inteira depois da fala: acima disso, rola dentro do cartão
+FULL_MAX_H = 280  # resposta inteira depois da fala: acima disso, rola dentro do cartão
 
 _GLUED = re.compile(r'([.!?…])(?=[A-ZÁÉÍÓÚÂÊÔÃÕÀÇ])')  # "prompt.Agora" → "prompt. Agora"
 _SENTENCE = re.compile(r'(?<=[.!?…])\s+')
+_MD_BOLD = re.compile(r'\*\*(.+?)\*\*|__(.+?)__')
+_MD_CODE = re.compile(r'`([^`\n]+)`')
+_LONG_TOKEN = re.compile(r'\S{27,}')
+
+
+def _font(px: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
+    f = QFont(FONT)
+    f.setPixelSize(px)
+    f.setWeight(weight)
+    return f
+
+
+def _break_long_tokens(escaped: str) -> str:
+    """Insere <wbr> em URLs ou caminhos muito longos para nunca estourar a largura do cartão."""
+    def split_tok(m: re.Match) -> str:
+        tok = m.group(0)
+        chunks = [tok[i:i + 20] for i in range(0, len(tok), 20)]
+        return '<wbr>'.join(chunks)
+
+    return _LONG_TOKEN.sub(split_tok, escaped)
+
+
+def format_answer_html(text: str) -> str:
+    """Formata a fala/resposta em HTML limpo, sem asteriscos crus e com quebra de linha estável."""
+    clean = str(text or '').replace('\r\n', '\n').strip()
+    if not clean:
+        clean = '…'
+    clean = _MD_BOLD.sub(lambda m: m.group(1) or m.group(2), clean)
+    clean = _MD_CODE.sub(r'\1', clean)
+    clean = re.sub(r'(?m)^#{1,6}\s+', '', clean)
+    clean = re.sub(r'\n{3,}', '\n\n', clean)
+    paras = [p.strip() for p in clean.split('\n\n') if p.strip()]
+    if not paras:
+        paras = ['…']
+    blocks = []
+    for idx, para in enumerate(paras):
+        lines = [' '.join(ln.split()) for ln in para.split('\n')]
+        lines = [ln for ln in lines if ln]
+        joined = '<br>'.join(_break_long_tokens(html.escape(ln)) for ln in lines)
+        margin = '0' if idx == len(paras) - 1 else '0 0 8px 0'
+        blocks.append(f'<p style="margin:{margin}; line-height:148%;">{joined}</p>')
+    return ''.join(blocks)
 
 
 def _norm(s: str) -> str:
@@ -559,7 +602,10 @@ def speech_parts(raw: str, breaks: list[int]) -> list[str]:
     seen: list[str] = []
     parts: list[str] = []
     for i, (a, b) in enumerate(zip(cuts, cuts[1:])):
-        sents = _SENTENCE.split(_GLUED.sub(r'\1 ', ' '.join(raw[a:b].split())))
+        chunk = ' '.join(raw[a:b].split())
+        if not chunk:
+            continue
+        sents = _SENTENCE.split(_GLUED.sub(r'\1 ', chunk))
         keep = []
         for j, sent in enumerate(sents):
             n = _norm(sent)
@@ -579,6 +625,8 @@ def speech_parts(raw: str, breaks: list[int]) -> list[str]:
 
 def caption(parts: list[str], limit: int = CAPTION) -> str:
     """Os trechos mais recentes que cabem; um trecho longo demais mostra só o seu final."""
+    if not parts:
+        return ''
     shown: list[str] = []
     for part in reversed(parts):
         if shown and sum(map(len, shown)) + len(part) > limit:
@@ -595,16 +643,16 @@ def caption(parts: list[str], limit: int = CAPTION) -> str:
         shown[0] = '…' + text
     elif len(shown) < len(parts):
         shown[0] = '…' + shown[0]
-    return '\n'.join(shown)
+    return '\n\n'.join(shown)
 
 
 class Hud(QWidget):
     """Orbe no canto da tela; o cartão com a conversa aparece só enquanto ela atende."""
 
     ORB = 88
-    GAP = 8
-    BUBBLE_W = 380
-    M = 18  # margem para sombra e brilho
+    GAP = 10
+    BUBBLE_W = 396
+    M = 20  # margem para sombra e brilho
 
     def __init__(self) -> None:
         super().__init__()
@@ -636,24 +684,33 @@ class Hud(QWidget):
 
         self.dot = StatusDot()
         self.status = QLabel(STATE_TEXT['offline'])
-        self.status.setStyleSheet(f"color:{MUTED}; font-family:'{FONT}'; font-size:12px; font-weight:500;")
+        self.status.setFont(_font(12, QFont.Weight.Medium))
+        self.status.setStyleSheet(f"color:{MUTED};")
         self.name = QLabel('Minerva')
-        self.name.setStyleSheet(f"color:{TEXT}; font-family:'{FONT}'; font-size:13px; font-weight:600;")
+        self.name.setFont(_font(13, QFont.Weight.DemiBold))
+        self.name.setStyleSheet(f"color:{TEXT};")
         self.user = QLabel('')  # o que o Mestre disse: citação discreta, no máximo duas linhas
+        self.user.setFont(_font(13))
         self.user.setWordWrap(True)
+        self.user.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.user.setStyleSheet(
-            f"color:{MUTED}; font-family:'{FONT}'; font-size:13px;"
+            f"color:{MUTED};"
             "border:none; border-left:2px solid rgba(56,189,248,0.35); padding:1px 0 1px 10px;"
         )
         self.user.hide()
         self.steps_lbl = QLabel('')  # passos da tarefa, o mais recente embaixo
+        self.steps_lbl.setFont(_font(12))
+        self.steps_lbl.setWordWrap(True)
         self.steps_lbl.setTextFormat(Qt.TextFormat.RichText)
-        self.steps_lbl.setStyleSheet(f"color:{MUTED}; font-family:'{FONT}'; font-size:12px;")
+        self.steps_lbl.setStyleSheet(f"color:{MUTED};")
         self.steps_lbl.hide()
-        self.answer = QLabel(GREETING)
+        self.answer = QLabel(format_answer_html(GREETING))
+        self.answer.setFont(_font(15))
+        self.answer.setTextFormat(Qt.TextFormat.RichText)
         self.answer.setWordWrap(True)
+        self.answer.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.answer.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.answer.setStyleSheet(f"color:{TEXT}; font-family:'{FONT}'; font-size:16px; font-weight:400;")
+        self.answer.setStyleSheet(f"color:{TEXT}; background:transparent;")
         # a resposta fica numa área com rolagem discreta: legenda enquanto ela fala, inteira depois
         self.answer_box = QScrollArea()
         self.answer_box.setWidget(self.answer)
@@ -663,27 +720,27 @@ class Hud(QWidget):
         self.answer_box.setStyleSheet(
             "QScrollArea{background:transparent;} QScrollArea > QWidget > QWidget{background:transparent;}"
             "QScrollBar:vertical{background:transparent; width:6px; margin:0;}"
-            "QScrollBar::handle:vertical{background:rgba(255,255,255,0.18); border-radius:3px; min-height:24px;}"
+            "QScrollBar::handle:vertical{background:rgba(255,255,255,0.20); border-radius:3px; min-height:24px;}"
             "QScrollBar::add-line, QScrollBar::sub-line{height:0;} QScrollBar::add-page, QScrollBar::sub-page{background:none;}"
         )
-        self.answer.setStyleSheet(self.answer.styleSheet() + 'background:transparent;')
 
         self.input = QLineEdit()
+        self.input.setFont(_font(14))
         self.input.setPlaceholderText('Escreva para a Minerva…')
         self.input.returnPressed.connect(self._send_text)
         self.input.setStyleSheet(
             f"QLineEdit{{background:rgba(255,255,255,0.05); color:{TEXT}; border:1px solid rgba(255,255,255,0.08);"
-            f"border-radius:12px; padding:9px 12px; font-family:'{FONT}'; font-size:14px;"
+            "border-radius:12px; padding:9px 12px;"
             "selection-background-color:rgba(56,189,248,0.35);}"
             "QLineEdit:focus{border:1px solid rgba(56,189,248,0.45);}"
         )
         self.input.hide()
 
         self.wave = Wave()
-        self.kbd_btn = IconButton('keyboard', 'Escrever', self._toggle_input)
-        self.mic_btn = IconButton('mic', 'Desligar o microfone', self._toggle_mic)
-        self.more_btn = IconButton('more', 'Mais opções', self._menu)
-        self.close_btn = IconButton('close', 'Fechar (Esc)', self.dismiss)
+        self.kbd_btn = IconButton('keyboard', 'Escrever', self._toggle_input, size=34)
+        self.mic_btn = IconButton('mic', 'Desligar o microfone', self._toggle_mic, size=34)
+        self.more_btn = IconButton('more', 'Mais opções', self._menu, size=34)
+        self.close_btn = IconButton('close', 'Fechar (Esc)', self.dismiss, size=28)
 
         self.options = QFrame()
         self.options.setStyleSheet('QFrame{background:transparent;}')
@@ -699,21 +756,25 @@ class Hud(QWidget):
         opt_l.addWidget(self.opt_full)
         self.options.hide()
 
+        self.sep = QFrame()
+        self.sep.setFixedHeight(1)
+        self.sep.setStyleSheet('background:rgba(255,255,255,0.06); border:none;')
+
         head = QHBoxLayout()
         head.setSpacing(8)
         head.addWidget(self.name)
         head.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
         head.addWidget(self.status)
         head.addStretch(1)
-        head.addWidget(self.close_btn)
+        head.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         bottom = QHBoxLayout()
-        bottom.setSpacing(6)
+        bottom.setSpacing(8)
         bottom.addWidget(self.wave, 1, Qt.AlignmentFlag.AlignVCenter)
         bottom.addWidget(self.kbd_btn)
         bottom.addWidget(self.mic_btn)
         bottom.addWidget(self.more_btn)
         inner = QVBoxLayout(self.bubble)
-        inner.setContentsMargins(18, 14, 14, 12)
+        inner.setContentsMargins(18, 14, 18, 14)
         inner.setSpacing(10)
         inner.addLayout(head)
         inner.addWidget(self.user)
@@ -721,6 +782,7 @@ class Hud(QWidget):
         inner.addWidget(self.answer_box)
         inner.addWidget(self.input)
         inner.addWidget(self.options)
+        inner.addWidget(self.sep)
         inner.addLayout(bottom)
         self.bubble.setFixedWidth(self.BUBBLE_W)
         self.bubble.hide()
@@ -842,9 +904,11 @@ class Hud(QWidget):
         if getattr(self, 'tucked', False) and not show:
             self.setMask(QRegion(0, 0, 1, 1))  # escondido: os cliques passam direto
             return
-        region = QRegion(self.orb.geometry().adjusted(6, 6, -6, -6), QRegion.RegionType.Ellipse)
+        region = QRegion(self.orb.geometry().adjusted(4, 4, -4, -4), QRegion.RegionType.Ellipse)
         if show:
-            region += QRegion(self.bubble.geometry().adjusted(-4, -4, 4, 8))
+            spath = QPainterPath()
+            spath.addRoundedRect(QRectF(self.bubble.geometry()).adjusted(-12, -10, 12, 16), 34, 34)
+            region += QRegion(spath.toFillPolygon().toPolygon())
         self.setMask(region)
         self._shadow = None
         self.update()
@@ -858,11 +922,13 @@ class Hud(QWidget):
             sp = QPainter(self._shadow)
             sp.setRenderHint(QPainter.RenderHint.Antialiasing)
             sp.setPen(Qt.PenStyle.NoPen)
-            r = QRectF(self.bubble.geometry()).translated(0, 4)
-            for i in range(8):
-                grow = 8 - i
-                sp.setBrush(QColor(0, 0, 0, 10 + i * 4))
-                sp.drawRoundedRect(r.adjusted(-grow * 0.5, -grow * 0.3, grow * 0.5, grow * 0.6), 22 + grow, 22 + grow)
+            r = QRectF(self.bubble.geometry()).translated(0, 3)
+            steps = 11
+            for i in range(steps):
+                grow = steps - i
+                alpha = int(2 + 10 * (i / steps) ** 2.2)
+                sp.setBrush(QColor(0, 0, 0, alpha))
+                sp.drawRoundedRect(r.adjusted(-grow, -grow * 0.65, grow, grow * 1.05), 24 + grow, 24 + grow)
             sp.end()
         QPainter(self).drawPixmap(0, 0, self._shadow)
 
@@ -963,7 +1029,7 @@ class Hud(QWidget):
         self._untuck()
         self._follow_user()
         self._new_turn()
-        self.answer.setText(GREETING)
+        self.answer.setText(format_answer_html(GREETING))
         self._hide_input()
         self._unfold()
         if self.sock.state() == QLocalSocket.LocalSocketState.ConnectedState:
@@ -1025,7 +1091,7 @@ class Hud(QWidget):
             return
         if not self.bubble.isVisible():
             self._new_turn()
-            self.answer.setText('Escreva ou fale, Mestre.')
+            self.answer.setText(format_answer_html('Escreva ou fale, Mestre.'))
         if self.sock.state() != QLocalSocket.LocalSocketState.ConnectedState:
             self._try_connect()
         if not self.input.isVisible():
@@ -1089,19 +1155,25 @@ class Hud(QWidget):
         self.answer_box.setVisible(on)
 
     def _fit_answer(self) -> None:
-        """Altura da área da resposta: o texto todo, até FULL_MAX_H (dali em diante, rola)."""
-        width = self.BUBBLE_W - 32 - 8
-        h = self.answer.heightForWidth(width)
-        if h <= 0:
-            h = self.answer.sizeHint().height()
-        self.answer_box.setFixedHeight(min(h, FULL_MAX_H) + 2)
+        """Mede exatamente a altura pelo QTextDocument (até FULL_MAX_H; além disso ativa rolagem)."""
+        inner_w = self.BUBBLE_W - 36  # margens laterais 18 + 18
+        doc = QTextDocument()
+        doc.setDocumentMargin(0)
+        doc.setDefaultFont(self.answer.font())
+        doc.setHtml(self.answer.text())
+        doc.setTextWidth(inner_w)
+        h = math.ceil(doc.size().height())
+        if h > FULL_MAX_H:
+            doc.setTextWidth(inner_w - 10)  # reserva largura da barra de rolagem (6 px + folga)
+            h = math.ceil(doc.size().height())
+        self.answer_box.setFixedHeight(max(22, min(h, FULL_MAX_H) + 4))
 
     def _speech(self) -> list[str]:
         return speech_parts(self.reply, self.breaks)
 
     def _show_answer(self, text: str) -> None:
         """Recado dela (erro, aviso), fora da fala."""
-        self.answer.setText(text.strip() or '…')
+        self.answer.setText(format_answer_html(text.strip() or '…'))
         self._answer_visible(True)
         if self.bubble.isVisible():
             self._relayout()
@@ -1111,7 +1183,7 @@ class Hud(QWidget):
         if self.steps:
             font = self.steps_lbl.font()
             fm = QFontMetrics(font)
-            width = self.BUBBLE_W - 32 - fm.horizontalAdvance('✓') - 14
+            width = self.BUBBLE_W - 36 - fm.horizontalAdvance('✓') - 14
             live = self.state == 'tool_call'
             rows = []
             shown = self.steps[-MAX_STEPS:]
@@ -1126,18 +1198,21 @@ class Hud(QWidget):
         else:
             self.steps_lbl.hide()
         parts = self._speech()
+        done = True
         if parts:
             done = self.state not in ('speaking', 'thinking', 'tool_call')
             # falando: legenda curta do que ela diz agora; terminou: a resposta inteira, em parágrafos
-            self.answer.setText('\n\n'.join(parts) if done else caption(parts))
+            self.answer.setText(format_answer_html('\n\n'.join(parts) if done else caption(parts)))
             self._answer_visible(True)
         elif self.steps:
             self._answer_visible(False)  # ainda sem fala: os passos já dizem o que ela está fazendo
         else:
-            self.answer.setText('…')
+            self.answer.setText(format_answer_html('…'))
             self._answer_visible(True)
         if self.bubble.isVisible():
             self._relayout()
+            sb = self.answer_box.verticalScrollBar()
+            QTimer.singleShot(0, lambda: sb.setValue(0 if done else sb.maximum()))
 
     def _add_step(self, detail: str) -> None:
         detail = ' '.join(detail.split()).rstrip('….').strip()
@@ -1164,12 +1239,16 @@ class Hud(QWidget):
             self._new_turn()
             self._untuck()
             self._follow_user()
-            self.answer.setText('Pode falar, Mestre.')
+            self.status.setText(STATE_TEXT['listening'])
+            self.orb.set_state('listening')
+            self.wave.set_state('listening')
+            self.dot.set_state('listening')
+            self.answer.setText(format_answer_html('Pode falar, Mestre.'))
             self._hide_input()
             self._unfold()
         elif t == 'mic' and not ev.get('ok') and self.bubble.isVisible():
             # sem microfone: avisa e deixa o campo de texto pronto
-            self.answer.setText('Não estou ouvindo o microfone. Escreva, Mestre.')
+            self.answer.setText(format_answer_html('Não estou ouvindo o microfone. Escreva, Mestre.'))
             if not self.input.isVisible():
                 self._toggle_input()
             else:
@@ -1186,7 +1265,7 @@ class Hud(QWidget):
             if text:
                 self.user.ensurePolished()
                 self.user.setToolTip(text)
-                self.user.setText(elide_lines(text, self.user.font(), self.BUBBLE_W - 32 - 12))
+                self.user.setText(elide_lines(text, self.user.font(), self.BUBBLE_W - 36 - 14))
                 self.user.show()
             self._render()
         elif t == 'reply_start':

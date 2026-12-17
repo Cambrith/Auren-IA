@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 from dataclasses import dataclass, field
 
@@ -16,7 +17,13 @@ def model_path() -> str:
     override = os.environ.get('MINERVA_VAD_MODEL')
     if override:
         return override
-    import faster_whisper.vad as fw_vad  # só para achar o .onnx empacotado
+    # Acha o .onnx dentro do pacote faster_whisper sem disparar o import pesado de ctranslate2 (~520 MB).
+    spec = importlib.util.find_spec('faster_whisper')
+    if spec is not None and spec.origin:
+        candidate = os.path.join(os.path.dirname(spec.origin), 'assets', 'silero_vad_v6.onnx')
+        if os.path.exists(candidate):
+            return candidate
+    import faster_whisper.vad as fw_vad  # fallback se empacotado diferente
 
     return os.path.join(fw_vad.get_assets_path(), 'silero_vad_v6.onnx')
 

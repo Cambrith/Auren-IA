@@ -1367,3 +1367,161 @@ def test_minerva_os_mcp_exposes_app_tools():
     names = {t['name'] for t in mod.TOOLS}
     assert {'open_app', 'close_app', 'list_open_apps'}.issubset(names)
     assert {'open_app', 'close_app', 'list_open_apps'}.issubset(mod.HANDLERS.keys())
+
+
+def test_silero_vad_model_path_does_not_import_faster_whisper():
+    """Localizar silero_vad_v6.onnx não pode puxar ctranslate2/faster_whisper (~520 MB)."""
+    import subprocess
+    from pathlib import Path
+
+    root = str(Path(__file__).resolve().parents[2])
+    code = (
+        "import os, sys\n"
+        "from minerva_voice import vad\n"
+        "p = vad.model_path()\n"
+        "assert p.endswith('.onnx') and os.path.exists(p), p\n"
+        "assert 'faster_whisper' not in sys.modules, 'importou faster_whisper'\n"
+        "assert 'ctranslate2' not in sys.modules, 'importou ctranslate2'\n"
+    )
+    res = subprocess.run([sys.executable, '-c', code], cwd=root, capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+
+def test_voiceprint_gate_skips_whisper_on_normal_speech(monkeypatch):
+    """Fala de outra pessoa ou fora do perfil (score >= accept*1.15) é rejeitada sem chamar Whisper."""
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+    from minerva_voice.wake import FastSpotter
+
+    spot = FastSpotter.__new__(FastSpotter)
+    spot.saw_confusable = False
+    spot.reset = lambda: None
+    # Finge que o Vosk solto desconfiou (weak)
+    seq = iter(['weak', ''])
+    spot.push = lambda _f: next(seq, '')
+    spot.finish = lambda: ''
+
+    whisper_calls = []
+
+    class VP:
+        accept = 2.94
+        instant = 2.77
+
+        def score(self, _audio):
+            return 3.85  # claramente fora do perfil (>= 2.94 * 1.15 = 3.38)
+
+    class Det:
+        voiceprint = VP()
+
+        def check(self, audio, *a, **kw):
+            whisper_calls.append(len(audio))
+            return False, '', 'nada'
+
+    async def go():
+        d = VoiceDaemon(Settings(gemini_api_key='k', wake=True), vad=FakeVAD())
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.spotter = spot
+        d.detector = Det()
+        await d.mic.start()
+        for _ in range(12):
+            d.mic.queue.put_nowait(np.full(512, 0.9, dtype=np.float32))
+        for _ in range(15):
+            d.mic.queue.put_nowait(np.full(512, 0.05, dtype=np.float32))
+        task = asyncio.create_task(d._wake_loop())
+        d.wake_task = task
+        await asyncio.sleep(0.08)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        assert whisper_calls == [], f'Whisper não devia rodar: {whisper_calls}'
+        assert d.state != 'listening'
+
+    asyncio.run(go())
+
+
+def test_live_reuses_preconnected_ws_immediately(monkeypatch):
+    """Com pre_ws pronto, GeminiLive.run entra direto em listening sem chamar websockets.connect."""
+    import websockets
+    from minerva_voice.live import GeminiLive
+
+    class PreWS:
+        closed = False
+        close_code = None
+
+        def __init__(self):
+            self.closed_called = False
+
+        async def send(self, _msg):
+            pass
+
+        async def close(self):
+            self.closed_called = True
+            self.closed = True
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+    monkeypatch.setattr(
+        websockets,
+        'connect',
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError('não devia abrir outro WebSocket')),
+    )
+
+    async def go():
+        d, states = make_daemon()
+        live = GeminiLive(d, 'models/x', 'Kore', 'k', False)
+        pre = PreWS()
+        await d.mic.start()
+        d.mic.queue.put_nowait(None)
+        await live.run(d.mic, pre_ws=pre)
+        assert 'listening' in states
+        assert pre.closed_called
+
+    asyncio.run(go())
+
+
+def test_hud_format_answer_html_and_speech_parts():
+    """HUD formata parágrafos, limpa markdown, quebra tokens longos com <wbr> e mede altura sem corte."""
+    import os
+    import subprocess
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    hud_py = root / '.venv/bin/python'
+    if not hud_py.exists():
+        pytest.skip('HUD venv sem PySide6')
+
+    code = (
+        "import os, sys\n"
+        "os.environ['QT_QPA_PLATFORM'] = 'offscreen'\n"
+        f"sys.path.insert(0, {str(root / 'scripts')!r})\n"
+        "from PySide6.QtWidgets import QApplication\n"
+        "import minerva_hud\n"
+        "app = QApplication([])\n"
+        "out = minerva_hud.format_answer_html('**Pronto!** Acesse `https://exemplo.com/caminho/muito/comprido/sem/espacos/parametro=12345`\\n\\nTudo certo.')\n"
+        "assert '**' not in out and '`' not in out\n"
+        "assert '<wbr>' in out\n"
+        "assert out.count('<p ') == 2\n"
+        "parts = minerva_hud.speech_parts('Abri o YouTube.Agora vou tocar música.', [15])\n"
+        "assert len(parts) == 2 and parts[0].startswith('Abri') and parts[1].startswith('Agora')\n"
+        "hud = minerva_hud.Hud()\n"
+        "assert not hud.wave._timer.isActive()\n"
+        "assert not hud.dot._timer.isActive()\n"
+        "hud.reply = 'Linha 1 bem comprida para testar a quebra de linha no cartão.\\n\\n' + ('palavra ' * 30)\n"
+        "hud.show()\n"
+        "hud._unfold()\n"
+        "hud._render()\n"
+        "assert hud.answer_box.height() > 60\n"
+        "assert hud.answer_box.height() <= minerva_hud.FULL_MAX_H + 4\n"
+        "assert hud.wave._timer.isActive()\n"
+        "hud._fold()\n"
+        "assert not hud.wave._timer.isActive()\n"
+        "assert not hud.dot._timer.isActive()\n"
+    )
+    res = subprocess.run([str(hud_py), '-c', code], cwd=str(root), capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr

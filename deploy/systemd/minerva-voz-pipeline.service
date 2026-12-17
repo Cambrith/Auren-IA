@@ -6,7 +6,7 @@
 
 [Unit]
 Description=Minerva Voz - pipeline de voz (microfone, VAD, STT e TTS)
-After=pipewire-pulse.service minerva-voz.service
+After=pipewire-pulse.service graphical-session.target
 
 [Service]
 Type=simple
@@ -17,8 +17,8 @@ Environment=HF_HUB_OFFLINE=1
 ExecStart=@PYTHON@ -m minerva_voice
 Restart=no
 KillMode=mixed
-TimeoutStopSec=4
-# Kokoro local ocupa ~1,4 GB enquanto o modo está aberto; tudo é liberado ao parar.
-MemoryHigh=1800M
-MemoryMax=2300M
+TimeoutStopSec=5
+# Em espera com Vosk + Silero ONNX + VoicePrint usa ~165 MB (Whisper sob demanda se precisar).
+MemoryHigh=500M
+MemoryMax=900M
 CPUWeight=200

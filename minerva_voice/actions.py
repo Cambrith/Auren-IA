@@ -106,7 +106,7 @@ def _desktop_dirs() -> list[Path]:
     return out
 
 
-_CACHE: dict = {'at': 0.0, 'apps': []}
+_CACHE: dict = {'at': 0.0, 'apps': [], 'inventory': ''}
 _CACHE_S = 120.0
 _PWA_CONFIG = Path.home() / '.local/share/firefoxpwa/config.json'
 _CATEGORIES = [
@@ -415,14 +415,17 @@ def list_apps(force: bool = False) -> list[App]:
             )
 
     result = [a for a in apps.values() if a is not None]
-    _CACHE.update(at=time.monotonic(), apps=result)
+    _CACHE.update(at=time.monotonic(), apps=result, inventory='')
     return result
 
 
 def app_inventory() -> str:
     """Todos os aplicativos instalados, com tipo e comando direto, para a Minerva abrir/fechar sem errar."""
+    apps = list_apps()
+    if _CACHE.get('inventory') and apps is _CACHE.get('apps'):
+        return _CACHE['inventory']
     lines = []
-    for a in sorted(list_apps(), key=lambda x: x.name.lower()):
+    for a in sorted(apps, key=lambda x: x.name.lower()):
         if a.pwa_id and a.pwa_domain:
             meta = f'PWA Firefox · {a.pwa_domain}'
         elif a.kind:
@@ -431,7 +434,10 @@ def app_inventory() -> str:
             meta = 'nativo'
         cmd = a.short_cmd or a.id
         lines.append(f'- {a.name} [{meta}] → {cmd}')
-    return '\n'.join(lines)
+    text = '\n'.join(lines)
+    if apps is _CACHE.get('apps'):
+        _CACHE['inventory'] = text
+    return text
 
 
 # Apelidos falados → termo de busca (ou id do .desktop).

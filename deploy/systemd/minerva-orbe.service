@@ -5,6 +5,7 @@
 [Unit]
 Description=Minerva - orbe (aparece ao ouvir "Minerva")
 PartOf=graphical-session.target
+Wants=minerva-voz-pipeline.service
 After=graphical-session.target minerva-voz-pipeline.service
 
 [Service]
@@ -12,8 +13,10 @@ Type=simple
 WorkingDirectory=@ROOT@
 Environment=QT_QPA_PLATFORM=xcb
 ExecStart="@PYTHON@" "@ROOT@/scripts/minerva_hud.py" --background
-Restart=on-failure
-RestartSec=3
+Restart=always
+RestartSec=2
+MemoryHigh=160M
+MemoryMax=300M
 
 [Install]
 WantedBy=graphical-session.target
