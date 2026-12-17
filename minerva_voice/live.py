@@ -182,6 +182,21 @@ _SCREEN_ASK = re.compile(
     r'\b(tela|janelas?|olh[ae]|olhar|v[eê] (o que|a|o|se|qual|quant)|l[eê] (o|a|pra|para)|ler |'
     r'aparec|mostrando|em foco|aberto|abertas?|na minha frente|o que tem)', re.I)
 _SCREEN = {'ver_tela', 'clicar', 'digitar', 'apertar_tecla', 'rolar', 'janelas', 'ampliar'}
+_PARALLEL_TOOLS = {
+    'open_app', 'close_app', 'open_url', 'open_web_search',
+    'list_open_apps', 'media', 'volume', 'get_datetime',
+}
+
+
+def _friendly_names(a: dict) -> str:
+    raw = a.get('names')
+    if isinstance(raw, list) and raw:
+        items = [str(x).strip() for x in raw if str(x).strip()]
+        if len(items) == 1:
+            return items[0]
+        if len(items) > 1:
+            return ', '.join(items[:-1]) + ' e ' + items[-1]
+    return str(a.get('name') or '').strip()
 
 
 def friendly(name: str, a: dict, computer=None) -> str:
@@ -190,7 +205,11 @@ def friendly(name: str, a: dict, computer=None) -> str:
         text = str(text or '').strip()
         return f'“{text[:n]}…”' if len(text) > n else f'“{text}”'
     if name == 'open_app':
-        return f'Abrindo {a.get("name") or "o aplicativo"}'
+        return f'Abrindo {_friendly_names(a) or "o aplicativo"}'
+    if name == 'close_app':
+        return f'Fechando {_friendly_names(a) or "o aplicativo"}'
+    if name == 'list_open_apps':
+        return 'Consultando aplicativos' if (a.get('query') or a.get('refresh')) else 'Vendo aplicativos abertos'
     if name == 'open_url':
         return 'Abrindo o site'
     if name == 'open_web_search':
@@ -277,7 +296,18 @@ class GeminiLive:
             f'\n\nAgora é {actions.now_text()} (relógio do computador do Mestre). '
             'Você não tem relógio próprio: para dizer hora ou data, chame get_datetime; nunca use UTC nem adivinhe.'
             + '\n\nSobre o Mestre:\n' + actions.owner_text()
-            + '\n\nAplicativos instalados (nome: categoria; tipo; janela). Para open_app use o nome exato. Um "app web do Firefox (PWA)" é um aplicativo separado, com janela própria: abra com open_app, nunca como aba do navegador.\n' + _safe(actions.app_inventory)
+            + '\n\nAplicativos instalados (Nome [tipo] → comando direto):\n' + _safe(actions.app_inventory)
+            + '\n\nRegras para abrir e fechar aplicativos:\n'
+            '- Para abrir 1 aplicativo: use open_app(name="Nome"). Para abrir VÁRIOS de uma vez (sem atraso): use '
+            'open_app(names=["App 1", "App 2", ...]). Ele já traz para a frente os que estiverem abertos e lança '
+            'os outros direto pelo comando exato, em paralelo. Só passe new_window=true se o Mestre pedir janela nova.\n'
+            '- Para fechar 1 ou VÁRIOS aplicativos com segurança e sem perda de dados: use close_app(name="App") '
+            'ou close_app(names=["App 1", "App 2", ...]) — ele fecha via KWin Wayland respeitando cada janela '
+            '(nunca use pkill/killall no run_command para fechar apps). Só use force=true se o Mestre pedir '
+            'explicitamente para forçar encerramento ou fechar aplicativo preso na bandeja.\n'
+            '- PWAs do Firefox ([PWA Firefox · ...]) são aplicativos independentes com janela própria: sempre abra '
+            'com open_app e feche com close_app, nunca como aba do navegador; fechar um PWA não fecha o Firefox nem outros PWAs.\n'
+            '- Para saber quais aplicativos estão abertos agora ou procurar apps recém-instalados: use list_open_apps().'
             + '\n\nUsar o computador: prefira o caminho direto (open_app, open_url, run_command). Para mexer '
             'na tela: 1) ver_tela (com janela= o app, se não estiver em foco); 2) ache na lista o número do '
             'campo ou botão certo; 3) digitar/clicar com esse número (sem número, clicar com o texto exato '
@@ -653,35 +683,48 @@ class GeminiLive:
         self._begin_reply()
         self._used_tool = True
         responses = []
-        for call in calls:
-            name, args = call.get('name') or '', call.get('args') or {}
-            self.d.set_state('tool_call', friendly(name, args, self.d.computer))
-            self.d.log('info', f'Ferramenta: {name}')
+        if len(calls) > 1 and all((c.get('name') or '') in _PARALLEL_TOOLS for c in calls):
+            labels = [friendly(c.get('name') or '', c.get('args') or {}, self.d.computer) for c in calls]
+            self.d.set_state('tool_call', labels[0] if len(labels) == 1 else f'{labels[0]} (+{len(labels) - 1})')
+            self.d.log('info', 'Ferramentas em paralelo: ' + ', '.join(c.get('name') or '' for c in calls))
             t = time.monotonic()
-            if name == 'ask_minerva':
-                result = await self._ask_minerva(str(args.get('request') or ''))
-            elif name in _SCREEN:
-                result = await self._screen(name, args)
-                if name in ('ver_tela', 'ampliar', 'janelas'):
-                    self._looked = True
-                elif name != 'janelas':
+            results = await asyncio.gather(*(
+                asyncio.to_thread(actions.run_tool, c.get('name') or '', c.get('args') or {})
+                for c in calls
+            ))
+            dt_ms = int((time.monotonic() - t) * 1000)
+            for call, result in zip(calls, results):
+                name = call.get('name') or ''
+                self.d.log('info', f'Ferramenta {name}: {result[:80]} ({dt_ms} ms paralelo)')
+                responses.append({'id': call.get('id'), 'name': name, 'response': {'result': result}})
+        else:
+            for call in calls:
+                name, args = call.get('name') or '', call.get('args') or {}
+                self.d.set_state('tool_call', friendly(name, args, self.d.computer))
+                self.d.log('info', f'Ferramenta: {name}')
+                t = time.monotonic()
+                if name == 'ask_minerva':
+                    result = await self._ask_minerva(str(args.get('request') or ''))
+                elif name in _SCREEN:
+                    result = await self._screen(name, args)
+                    if name in ('ver_tela', 'ampliar', 'janelas'):
+                        self._looked = True
+                    elif name != 'janelas':
+                        self._acted = True
+                elif name == 'usar_computador':
                     self._acted = True
-            elif name == 'usar_computador':
-                self._acted = True
-                result = await self._computer(str(args.get('ferramenta') or ''), args.get('argumentos'))
-            elif name == 'desligar_minerva':
-                result = 'Encerrando. Diga só "Tá bem, encerrando." e nada mais.'
-                self._off_task = asyncio.create_task(self._off_after_reply())
-            elif name == 'open_app' and (front := await self._bring_front(str(args.get('name') or ''))):
-                result = front
-            else:
-                result = await asyncio.to_thread(actions.run_tool, name, args)
-            self.d.log('info', f'Ferramenta {name}: {result[:80]} ({int((time.monotonic() - t) * 1000)} ms)')
-            resp = {'id': call.get('id'), 'name': name, 'response': {'result': result}}
-            if self._images:
-                resp['parts'] = [{'inlineData': {'mimeType': 'image/jpeg', 'data': d}} for d in self._images]
-                self._images = []
-            responses.append(resp)
+                    result = await self._computer(str(args.get('ferramenta') or ''), args.get('argumentos'))
+                elif name == 'desligar_minerva':
+                    result = 'Encerrando. Diga só "Tá bem, encerrando." e nada mais.'
+                    self._off_task = asyncio.create_task(self._off_after_reply())
+                else:
+                    result = await asyncio.to_thread(actions.run_tool, name, args)
+                self.d.log('info', f'Ferramenta {name}: {result[:80]} ({int((time.monotonic() - t) * 1000)} ms)')
+                resp = {'id': call.get('id'), 'name': name, 'response': {'result': result}}
+                if self._images:
+                    resp['parts'] = [{'inlineData': {'mimeType': 'image/jpeg', 'data': d}} for d in self._images]
+                    self._images = []
+                responses.append(resp)
         # a fala que vier depois disto é outro trecho; o marco é o primeiro áudio novo, porque a
         # transcrição do que ela disse antes da ferramenta pode chegar só agora, atrasada
         self._seg_pending = True
@@ -720,17 +763,6 @@ class GeminiLive:
         if name == 'janelas':
             return await c.focus(str(a['focar'])) if a.get('focar') else await c.windows()
         return 'Ferramenta desconhecida.'
-
-    async def _bring_front(self, name: str) -> str:
-        """App já aberto: traz a janela dele para a frente em vez de abrir outra (cada "abra"
-        criava uma janela nova do mesmo app, e ela se perdia entre as cópias)."""
-        app, score = await asyncio.to_thread(actions.find_app, name)
-        if app is None or score < 0.72 or not app.wm_class:
-            return ''
-        res, _ = await self.d.computer.call('activate_window', {'wm_class': app.wm_class})
-        if res.startswith('Erro') or '"ok":false' in res.replace(' ', ''):
-            return ''
-        return f'{app.name} já estava aberto: trouxe a janela para a frente.'
 
     async def _computer(self, tool: str, raw) -> str:
         if not tool:

@@ -11,14 +11,18 @@ from __future__ import annotations
 
 import configparser
 import difflib
-import os
 import json
+import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
+import tempfile
 import time
 import unicodedata
 import urllib.parse
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -32,17 +36,38 @@ def norm(text: str) -> str:
     return re.sub(r'[^a-z0-9+.# ]+', ' ', text).strip()
 
 
-def _spawn(args: list[str]) -> None:
-    subprocess.Popen(
-        args,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+def _spawn(args: list[str], cwd: str | None = None) -> None:
+    kw: dict = {
+        'stdin': subprocess.DEVNULL,
+        'stdout': subprocess.DEVNULL,
+        'stderr': subprocess.DEVNULL,
+        'start_new_session': True,
+    }
+    if cwd and os.path.isdir(cwd):
+        kw['cwd'] = cwd
+    subprocess.Popen(args, **kw)
 
 
 # -- catálogo de aplicativos ----------------------------------------------------------------
+
+_FIELD_CODES = {'%f', '%F', '%u', '%U', '%d', '%D', '%n', '%N', '%v', '%m', '%i', '%c', '%k'}
+_GENERIC_BINS = {
+    'env', 'flatpak', 'python', 'python3', 'sh', 'bash', 'setsid', 'xdg-open',
+    'ffpwa-launch', 'firefoxpwa', 'waydroid', 'qs', 'java', 'electron', 'node', 'gtk-launch',
+}
+_GENERIC_SUFFIXES = {'app', 'desktop', 'gui', 'bin', 'www', 'client', 'ui', 'qt', 'gtk'}
+_EXTRA_WINDOW_CLASSES: dict[str, list[str]] = {
+    'whatsapp.desktop': ['com.rtosta.zapzap', 'whatsapp'],
+    'firefox-esr.desktop': ['firefox', 'firefox-esr', 'navigator'],
+    'auren.desktop': ['auren', 'minerva'],
+    'Waydroid.desktop': ['waydroid', 'waydroid-emulador'],
+}
+_PROTECTED_WINDOWS = {
+    'minerva_hud', 'minerva_voice', 'plasmashell', 'kwin', 'kwin_wayland', 'kded6',
+    'xwaylandvideobridge', 'org.kde.xwaylandvideobridge', 'computer-use-linux',
+    'computer-use-linux-indicator', 'polkit', 'org.kde.polkit-kde-authentication-agent-1',
+    'ksmserver', 'sddm',
+}
 
 
 @dataclass
@@ -52,9 +77,19 @@ class App:
     name: str
     names: list[str] = field(default_factory=list)  # nomes normalizados (pesam mais)
     keywords: list[str] = field(default_factory=list)  # GenericName e Keywords normalizados
-    kind: str = ''  # que tipo de app é (app web do Firefox, Flatpak, AppImage…), em português
+    kind: str = ''  # que tipo de app é (PWA Firefox, Flatpak, Waydroid, AppImage…), em português
     wm_class: str = ''  # classe da janela, quando o atalho informa (StartupWMClass)
     category: str = ''
+    exec_raw: str = ''
+    exec_argv: list[str] = field(default_factory=list)  # comando direto pronto para Popen
+    short_cmd: str = ''  # comando curto legível para o inventário da Minerva
+    working_dir: str = ''
+    terminal: bool = False
+    pwa_id: str = ''
+    pwa_domain: str = ''
+    flatpak_id: str = ''
+    waydroid_pkg: str = ''
+    match_classes: list[str] = field(default_factory=list)  # classes de janela normalizadas para o KWin
 
 
 def _desktop_dirs() -> list[Path]:
@@ -73,12 +108,194 @@ def _desktop_dirs() -> list[Path]:
 
 _CACHE: dict = {'at': 0.0, 'apps': []}
 _CACHE_S = 120.0
+_PWA_CONFIG = Path.home() / '.local/share/firefoxpwa/config.json'
+_CATEGORIES = [
+    ('Game', 'jogo'), ('Development', 'programação'), ('Office', 'escritório'), ('Graphics', 'gráficos'),
+    ('AudioVideo', 'áudio e vídeo'), ('Audio', 'áudio'), ('Video', 'vídeo'), ('Education', 'estudos'),
+    ('Network', 'internet'), ('Settings', 'configurações'), ('System', 'sistema'), ('Utility', 'utilitário'),
+]
 
 
-def list_apps() -> list[App]:
-    if time.monotonic() - _CACHE['at'] < _CACHE_S and _CACHE['apps']:
+def _parse_exec(raw: str) -> list[str]:
+    """Converte a linha Exec= de um .desktop em argv direto (sem %U, @@u, --protocol %u, etc.)."""
+    if not raw or not raw.strip():
+        return []
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+    out: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ('@@u', '@@'):
+            i += 1
+            continue
+        if tok == '--protocol' and i + 1 < len(tokens) and tokens[i + 1] in _FIELD_CODES:
+            i += 2
+            continue
+        if tok in _FIELD_CODES:
+            i += 1
+            continue
+        out.append(tok.replace('%%', '%'))
+        i += 1
+    while out and out[-1] == '--':
+        out.pop()
+    return out
+
+
+def _bin_exists(cmd: str) -> bool:
+    if not cmd:
+        return False
+    if os.path.isabs(cmd) or '/' in cmd:
+        return os.access(cmd, os.X_OK)
+    return shutil.which(cmd) is not None
+
+
+def _exec_exists(argv: list[str]) -> bool:
+    if not argv:
+        return False
+    if not _bin_exists(argv[0]):
+        return False
+    if os.path.basename(argv[0]) == 'env':
+        for tok in argv[1:]:
+            if tok.startswith('-') or '=' in tok:
+                continue
+            return _bin_exists(tok)
+    return True
+
+
+def _load_pwa_sites() -> dict[str, dict[str, str]]:
+    """Lê todos os web apps instalados no FirefoxPWA (ulid -> {domain, name, short_name})."""
+    try:
+        sites = json.loads(_PWA_CONFIG.read_text(encoding='utf-8'))['sites']
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for ulid, site in sites.items():
+        if not isinstance(site, dict):
+            continue
+        cfg, man = site.get('config') or {}, site.get('manifest') or {}
+        url = cfg.get('document_url') or man.get('start_url') or ''
+        domain = re.sub(r'^https?://(www\.)?', '', url).split('/')[0]
+        name = str(cfg.get('name') or man.get('name') or man.get('short_name') or domain or ulid).strip()
+        short_name = str(man.get('short_name') or '').strip()
+        out[ulid] = {'domain': domain, 'name': name, 'short_name': short_name}
+    return out
+
+
+def _pwa_sites() -> dict[str, str]:
+    """id do app web do Firefox (firefoxpwa) → domínio do site."""
+    return {ulid: info['domain'] for ulid, info in _load_pwa_sites().items()}
+
+
+def _kind(exe: str, pwa_map: dict[str, dict[str, str]] | None = None,
+          desktop_id: str = '', wm_class: str = '') -> str:
+    low = exe.lower()
+    if 'firefoxpwa' in low or 'ffpwa-launch' in low or desktop_id.startswith('FFPWA-') or wm_class.startswith('FFPWA-'):
+        m = re.search(r'site\s+launch\s+([A-Za-z0-9]+)', exe)
+        if not m:
+            m = re.match(r'^FFPWA-([A-Za-z0-9]+)', desktop_id) or re.match(r'^FFPWA-([A-Za-z0-9]+)', wm_class)
+        sites = pwa_map if pwa_map is not None else _load_pwa_sites()
+        site = (sites.get(m.group(1), {}).get('domain', '') if m else '')
+        return 'PWA Firefox' + (f' ({site})' if site else '')
+    if re.search(r'--app(-id)?=', low):
+        return 'PWA Chrome/Chromium'
+    if desktop_id.startswith('waydroid.') or 'waydroid app launch' in low:
+        return 'app Android (Waydroid)'
+    if 'flatpak run' in low:
+        return 'Flatpak'
+    if '.appimage' in low:
+        return 'AppImage'
+    if 'steam://' in low:
+        return 'jogo Steam'
+    if re.search(r'\bwine\b|\.exe\b|bottles', low):
+        return 'Wine/Bottles'
+    if re.match(r'(/usr/bin/)?xdg-open https?://', low):
+        return 'atalho web'
+    return 'nativo'
+
+
+def _build_short_cmd(
+    exec_argv: list[str], *, pwa_id: str = '', flatpak_id: str = '', waydroid_pkg: str = ''
+) -> str:
+    if pwa_id:
+        if exec_argv and os.path.basename(exec_argv[0]) in ('ffpwa-launch', 'firefoxpwa'):
+            return f'{os.path.basename(exec_argv[0])} site launch {pwa_id}'
+        if exec_argv:
+            return os.path.basename(exec_argv[0])
+        return f'ffpwa-launch site launch {pwa_id}'
+    if flatpak_id:
+        return f'flatpak run {flatpak_id}'
+    if waydroid_pkg:
+        return f'waydroid app launch {waydroid_pkg}'
+    if not exec_argv:
+        return ''
+    base = os.path.basename(exec_argv[0])
+    home = str(Path.home())
+    tail = [
+        os.path.basename(arg) if arg.startswith(home) else arg
+        for arg in exec_argv[1:4]
+        if arg != '--no-sandbox'
+    ]
+    cmd = ' '.join([base, *tail]).strip()
+    return cmd[:60]
+
+
+def _build_match_classes(
+    desktop_id: str, wm_class: str, exec_argv: list[str], *,
+    pwa_id: str = '', flatpak_id: str = '', waydroid_pkg: str = '',
+) -> list[str]:
+    if pwa_id:
+        # Isolamento estrito: cada PWA do Firefox casa SOMENTE com seu próprio ID FFPWA-<ulid>.
+        return [f'ffpwa-{pwa_id.lower()}']
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def add(val: str) -> None:
+        v = val.strip().lower().removesuffix('.desktop')
+        if v and v not in seen and v not in _PROTECTED_WINDOWS:
+            seen.add(v)
+            out.append(v)
+
+    for extra in _EXTRA_WINDOW_CLASSES.get(desktop_id, ()):
+        add(extra)
+    add(wm_class)
+    stem = Path(desktop_id).stem
+    add(stem)
+    if '.' in stem:
+        last = stem.rsplit('.', 1)[-1]
+        if len(last) >= 3 and last.lower() not in _GENERIC_SUFFIXES:
+            add(last)
+    add(flatpak_id)
+    if waydroid_pkg:
+        add(waydroid_pkg)
+        add(f'waydroid.{waydroid_pkg}')
+    if exec_argv:
+        idx = 0
+        if os.path.basename(exec_argv[0]) == 'env':
+            idx = 1
+            while idx < len(exec_argv) and (exec_argv[idx].startswith('-') or '=' in exec_argv[idx]):
+                idx += 1
+        if idx < len(exec_argv):
+            eb = os.path.basename(exec_argv[idx]).lower()
+            if eb not in _GENERIC_BINS:
+                add(eb)
+    return out
+
+
+def _category(cats: str) -> str:
+    parts = set(cats.split(';'))
+    return next((pt for key, pt in _CATEGORIES if key in parts), '')
+
+
+def list_apps(force: bool = False) -> list[App]:
+    if not force and time.monotonic() - _CACHE['at'] < _CACHE_S and _CACHE['apps']:
         return _CACHE['apps']
-    apps: dict[str, App] = {}
+    apps: dict[str, App | None] = {}
+    pwa_map = _load_pwa_sites()
+    seen_pwa_ids: set[str] = set()
+
     for d in _desktop_dirs():
         for f in sorted(d.glob('*.desktop')):
             if f.name in apps:  # o primeiro diretório (do usuário) vence
@@ -93,87 +310,134 @@ def list_apps() -> list[App]:
             if e.get('Type', 'Application') != 'Application':
                 continue
             if e.get('NoDisplay', '').lower() == 'true' or e.get('Hidden', '').lower() == 'true':
-                apps[f.name] = None  # type: ignore[assignment]  # oculta também cópias do sistema
+                apps[f.name] = None  # oculta também cópias do sistema
                 continue
+            try_exec = (e.get('TryExec') or '').strip()
+            if try_exec and not _bin_exists(try_exec):
+                apps[f.name] = None
+                continue
+            exec_raw = (e.get('Exec') or '').strip()
+            exec_argv = _parse_exec(exec_raw)
+            if exec_argv and not _exec_exists(exec_argv):
+                apps[f.name] = None
+                continue
+
             name = e.get('Name[pt_BR]') or e.get('Name') or f.stem
+            wm_class = (e.get('StartupWMClass') or '').strip()
+            working_dir = (e.get('Path') or '').strip()
+            terminal = e.get('Terminal', '').lower() == 'true'
+            low = exec_raw.lower()
+
+            pwa_id = ''
+            pwa_domain = ''
+            if 'firefoxpwa' in low or 'ffpwa-launch' in low or f.name.startswith('FFPWA-') or wm_class.startswith('FFPWA-'):
+                m = re.search(r'site\s+launch\s+([A-Za-z0-9]+)', exec_raw)
+                if not m:
+                    m = re.match(r'^FFPWA-([A-Za-z0-9]+)', f.name) or re.match(r'^FFPWA-([A-Za-z0-9]+)', wm_class)
+                if m:
+                    pwa_id = m.group(1)
+                    seen_pwa_ids.add(pwa_id)
+                    pwa_domain = pwa_map.get(pwa_id, {}).get('domain', '')
+
+            waydroid_pkg = ''
+            if f.name.startswith('waydroid.') or 'waydroid app launch' in low:
+                m = re.search(r'waydroid\s+app\s+launch\s+(\S+)', exec_raw)
+                waydroid_pkg = m.group(1) if m else f.stem.removeprefix('waydroid.')
+
+            flatpak_id = ''
+            if 'flatpak run' in low:
+                for tok in exec_argv:
+                    if tok in ('flatpak', '/usr/bin/flatpak', 'run') or tok.startswith('-') or '/' in tok:
+                        continue
+                    if tok.count('.') >= 2:
+                        flatpak_id = tok
+                        break
+                if not flatpak_id:
+                    flatpak_id = f.stem
+
             names = {norm(x) for x in (e.get('Name', ''), e.get('Name[pt_BR]', ''), f.stem.split('.')[-1]) if x}
             keywords = set()
             for key in ('GenericName[pt_BR]', 'GenericName', 'Keywords[pt_BR]', 'Keywords'):
                 for kw in (e.get(key) or '').split(';'):
                     if kw.strip():
                         keywords.add(norm(kw))
+            if pwa_domain:
+                dom_clean = re.sub(r'\.(com|org|net|br|ai|so|io|dev|app)(\.[a-z]{2})?$', '', pwa_domain.lower())
+                for part in (dom_clean, dom_clean.replace('.', ' ')):
+                    np = norm(part)
+                    if np and len(np) >= 3:
+                        keywords.add(np)
+
+            kind = _kind(exec_raw, pwa_map, desktop_id=f.name, wm_class=wm_class)
+            short_cmd = _build_short_cmd(
+                exec_argv, pwa_id=pwa_id, flatpak_id=flatpak_id, waydroid_pkg=waydroid_pkg,
+            )
+            match_classes = _build_match_classes(
+                f.name, wm_class, exec_argv, pwa_id=pwa_id, flatpak_id=flatpak_id, waydroid_pkg=waydroid_pkg,
+            )
             apps[f.name] = App(
                 id=f.name, path=str(f), name=name,
                 names=sorted(n for n in names if n), keywords=sorted(k for k in keywords - names if k),
-                kind=_kind(e.get('Exec', '')), wm_class=e.get('StartupWMClass', ''),
-                category=_category(e.get('Categories', '')),
+                kind=kind, wm_class=wm_class, category=_category(e.get('Categories', '')),
+                exec_raw=exec_raw, exec_argv=exec_argv, short_cmd=short_cmd,
+                working_dir=working_dir, terminal=terminal,
+                pwa_id=pwa_id, pwa_domain=pwa_domain, flatpak_id=flatpak_id,
+                waydroid_pkg=waydroid_pkg, match_classes=match_classes,
             )
-    result = [a for a in apps.values() if a]
+
+    # Sintetiza eventuais PWAs do Firefox presentes no config.json que ainda não tenham .desktop visível
+    local_launcher = Path.home() / '.local/bin/ffpwa-launch'
+    pwa_launcher = str(local_launcher) if os.access(local_launcher, os.X_OK) else (shutil.which('firefoxpwa') or '')
+    if pwa_launcher:
+        for ulid, info in pwa_map.items():
+            did = f'FFPWA-{ulid}.desktop'
+            if ulid in seen_pwa_ids or did in apps:
+                continue
+            domain = info['domain']
+            name = info['name']
+            names = {norm(x) for x in (name, info.get('short_name', '')) if x}
+            keywords = set()
+            if domain:
+                dom_clean = re.sub(r'\.(com|org|net|br|ai|so|io|dev|app)(\.[a-z]{2})?$', '', domain.lower())
+                np = norm(dom_clean.replace('.', ' '))
+                if np and len(np) >= 3:
+                    keywords.add(np)
+            argv = [pwa_launcher, 'site', 'launch', ulid]
+            apps[did] = App(
+                id=did, path=str(_PWA_CONFIG), name=name,
+                names=sorted(n for n in names if n), keywords=sorted(k for k in keywords - names if k),
+                kind='PWA Firefox' + (f' ({domain})' if domain else ''),
+                wm_class=f'FFPWA-{ulid}', category='internet',
+                exec_raw=shlex.join(argv), exec_argv=argv,
+                short_cmd=f'{os.path.basename(pwa_launcher)} site launch {ulid}',
+                pwa_id=ulid, pwa_domain=domain,
+                match_classes=[f'ffpwa-{ulid.lower()}'],
+            )
+
+    result = [a for a in apps.values() if a is not None]
     _CACHE.update(at=time.monotonic(), apps=result)
     return result
 
 
-_PWA_CONFIG = Path.home() / '.local/share/firefoxpwa/config.json'
-_CATEGORIES = [
-    ('Game', 'jogo'), ('Development', 'programação'), ('Office', 'escritório'), ('Graphics', 'gráficos'),
-    ('AudioVideo', 'áudio e vídeo'), ('Audio', 'áudio'), ('Video', 'vídeo'), ('Education', 'estudos'),
-    ('Network', 'internet'), ('Settings', 'configurações'), ('System', 'sistema'), ('Utility', 'utilitário'),
-]
-
-
-def _pwa_sites() -> dict[str, str]:
-    """id do app web do Firefox (firefoxpwa) → domínio do site."""
-    try:
-        sites = json.loads(_PWA_CONFIG.read_text())['sites']
-    except (OSError, ValueError, KeyError):
-        return {}
-    out = {}
-    for ulid, site in sites.items():
-        cfg, man = site.get('config') or {}, site.get('manifest') or {}
-        url = cfg.get('document_url') or man.get('start_url') or ''
-        out[ulid] = re.sub(r'^https?://(www\.)?', '', url).split('/')[0]
-    return out
-
-
-def _kind(exe: str) -> str:
-    low = exe.lower()
-    if 'firefoxpwa' in low or 'ffpwa-launch' in low:
-        m = re.search(r'site launch (\w+)', exe)
-        site = _pwa_sites().get(m.group(1), '') if m else ''
-        return 'app web do Firefox (PWA)' + (f' de {site}' if site else '')
-    if re.search(r'--app(-id)?=', low):
-        return 'app web do Chrome/Chromium'
-    if 'flatpak run' in low:
-        return 'Flatpak'
-    if '.appimage' in low:
-        return 'AppImage'
-    if 'steam://' in low:
-        return 'jogo da Steam'
-    if re.search(r'\bwine\b|\.exe\b|bottles', low):
-        return 'programa do Windows (Wine/Bottles)'
-    if re.match(r'(/usr/bin/)?xdg-open https?://', low):
-        return 'atalho para um site (abre no navegador)'
-    return 'programa instalado no sistema'
-
-
-def _category(cats: str) -> str:
-    parts = set(cats.split(';'))
-    return next((pt for key, pt in _CATEGORIES if key in parts), '')
-
-
 def app_inventory() -> str:
-    """Todos os aplicativos instalados, com o tipo de cada um, para a Minerva não ter dúvida do que abrir."""
+    """Todos os aplicativos instalados, com tipo e comando direto, para a Minerva abrir/fechar sem errar."""
     lines = []
-    for a in sorted(list_apps(), key=lambda a: a.name.lower()):
-        extra = '; '.join(x for x in (a.category, a.kind, f'janela {a.wm_class}' if a.wm_class else '') if x)
-        lines.append(f'- {a.name}: {extra}')
+    for a in sorted(list_apps(), key=lambda x: x.name.lower()):
+        if a.pwa_id and a.pwa_domain:
+            meta = f'PWA Firefox · {a.pwa_domain}'
+        elif a.kind:
+            meta = a.kind
+        else:
+            meta = 'nativo'
+        cmd = a.short_cmd or a.id
+        lines.append(f'- {a.name} [{meta}] → {cmd}')
     return '\n'.join(lines)
 
 
 # Apelidos falados → termo de busca (ou id do .desktop).
 ALIASES = {
-    'terminal': 'konsole',
-    'console': 'konsole',
+    'terminal': ('tabby', 'konsole', 'kitty', 'alacritty', 'xterm'),
+    'console': ('tabby', 'konsole', 'kitty', 'alacritty'),
     'navegador': '@browser',
     'internet': '@browser',
     'browser': '@browser',
@@ -193,6 +457,22 @@ ALIASES = {
     'monitor do sistema': 'plasma-systemmonitor',
     'gerenciador de tarefas': 'plasma-systemmonitor',
     'zap': 'whatsapp',
+    'zapzap': 'whatsapp',
+    'yt': 'youtube',
+    'yt music': 'youtube music',
+    'ai studio': 'google ai studio',
+    'notebooklm': 'gemini notebook',
+    'classroom': 'google classroom',
+    'google photos': 'google fotos',
+    'meet': 'google meet',
+    'earth': 'google earth',
+    'bottles': 'garrafas',
+    'copilot': 'github copilot desktop',
+    'minecraft': 'minecraft bedrock',
+    'modo admin': 'modo administrador',
+    'obs': 'obs studio',
+    'email': 'gmail',
+    'e-mail': 'gmail',
     'vscode': ('code', 'vscodium', 'codium'),
     'vs code': ('code', 'vscodium', 'codium'),
     'visual studio code': ('code', 'vscodium', 'codium'),
@@ -220,7 +500,7 @@ def find_app(query: str) -> tuple[App | None, float]:
     if isinstance(target, tuple):  # vários candidatos: o primeiro instalado vence
         for cand in target:
             app, sc = find_app(cand)
-            if app is not None and sc >= 1.0:
+            if app is not None and sc >= 0.9:
                 return app, sc
         target = target[0]
     if target == '@browser':
@@ -260,10 +540,249 @@ def plasma_script(script: str) -> str:
     return text[:4000] or 'Feito.'
 
 
-def open_app(name: str) -> str:
-    app, score = find_app(name)
-    if app is None or score < 0.72:
-        raise ActionError(f'Não achei um aplicativo chamado "{name}".')
+# -- controle rápido e seguro de janelas no KWin Wayland ---------------------------------------
+
+
+def _kwin_available() -> bool:
+    if not shutil.which('qdbus6'):
+        return False
+    desktop = (os.environ.get('XDG_CURRENT_DESKTOP') or '').upper()
+    return bool(os.environ.get('KDE_FULL_SESSION') or 'KDE' in desktop or os.environ.get('WAYLAND_DISPLAY'))
+
+
+def _kwin_run(js_body: str, expect_tag: str | None = None, timeout: float = 2.5) -> str | None:
+    """Executa um script JS no KWin (Plasma 6 Wayland) e opcionalmente lê a saída JSON pelo journal."""
+    if not _kwin_available():
+        return None
+    path = ''
+    plugin = f'minerva_ctl_{os.getpid()}_{uuid.uuid4().hex[:8]}'
+    try:
+        with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False, encoding='utf-8') as f:
+            f.write(js_body)
+            path = f.name
+        r1 = subprocess.run(
+            ['qdbus6', 'org.kde.KWin', '/Scripting', 'org.kde.kwin.Scripting.loadScript', path, plugin],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+        sid = r1.stdout.strip()
+        if r1.returncode != 0 or not sid.isdigit():
+            return None
+        subprocess.run(
+            ['qdbus6', 'org.kde.KWin', f'/Scripting/Script{sid}', 'org.kde.kwin.Script.run'],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+        subprocess.run(
+            ['qdbus6', 'org.kde.KWin', '/Scripting', 'org.kde.kwin.Scripting.unloadScript', plugin],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+        if not expect_tag:
+            return ''
+        prefix = expect_tag + ':'
+        for _ in range(5):
+            j = subprocess.run(
+                ['journalctl', '--user', '-u', 'plasma-kwin_wayland.service', '-n', '40', '--no-pager', '-o', 'cat'],
+                capture_output=True, text=True, timeout=timeout, check=False,
+            )
+            for line in reversed(j.stdout.splitlines()):
+                idx = line.find(prefix)
+                if idx != -1:
+                    return line[idx + len(prefix):]
+            time.sleep(0.03)
+        return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+_KWIN_HELPERS_JS = '''
+var PROTECTED = %s;
+function normTxt(s) {
+    return String(s || "").toLowerCase()
+        .replace(/[àáâãä]/g, "a").replace(/[èéêë]/g, "e").replace(/[ìíîï]/g, "i")
+        .replace(/[òóôõö]/g, "o").replace(/[ùúûü]/g, "u").replace(/ç/g, "c")
+        .replace(/[^a-z0-9+.# ]+/g, " ").trim();
+}
+function isProtected(w) {
+    var cls = String(w.resourceClass || "").toLowerCase();
+    var rname = String(w.resourceName || "").toLowerCase();
+    var desk = String(w.desktopFileName || "").toLowerCase().replace(/\\.desktop$/, "");
+    var title = String(w.caption || "").toLowerCase().trim();
+    if (!cls && !rname && !desk) return true;
+    if (cls.indexOf("computer-use-linux") === 0) return true;
+    if (PROTECTED[cls] || PROTECTED[rname] || PROTECTED[desk]) return true;
+    if (title === "minerva" && cls !== "auren" && desk !== "auren") return true;
+    return false;
+}
+function matchesSpec(w, spec) {
+    var cls = String(w.resourceClass || "").toLowerCase();
+    var rname = String(w.resourceName || "").toLowerCase();
+    var desk = String(w.desktopFileName || "").toLowerCase().replace(/\\.desktop$/, "");
+    var isFfpwa = (cls.indexOf("ffpwa-") === 0 || desk.indexOf("ffpwa-") === 0);
+    if (spec.exclude_ffpwa && isFfpwa) return false;
+    var classes = spec.classes || [];
+    if (spec.pwa) {
+        for (var i = 0; i < classes.length; i++) {
+            if (cls === classes[i] || desk === classes[i]) return true;
+        }
+        return false;
+    }
+    if (isFfpwa) return false;
+    for (var i = 0; i < classes.length; i++) {
+        var c = classes[i];
+        if (cls === c || desk === c || rname === c) return true;
+    }
+    var nTitle = normTxt(w.caption || "");
+    if (!nTitle) return false;
+    if (spec.title_query) {
+        var q = spec.title_query;
+        if (cls === q || desk === q || rname === q) return true;
+        if (nTitle === q || (q.length >= 4 && nTitle.indexOf(q) !== -1)) return true;
+    }
+    var isBrowser = (cls.indexOf("firefox") !== -1 || cls.indexOf("vivaldi") !== -1 || cls.indexOf("chrom") !== -1 || cls.indexOf("brave") !== -1);
+    if (!isBrowser && spec.names) {
+        for (var j = 0; j < spec.names.length; j++) {
+            var n = spec.names[j];
+            if (n.length >= 3 && (nTitle === n || nTitle.indexOf(n + " ") === 0 || nTitle.lastIndexOf(" " + n) === nTitle.length - n.length - 1)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+''' % json.dumps({p: True for p in sorted(_PROTECTED_WINDOWS)})
+
+
+def _kwin_list_windows() -> list[dict] | None:
+    tag = f'MWL_{uuid.uuid4().hex[:8]}'
+    js = _KWIN_HELPERS_JS + f'''
+var out = [];
+var wins = workspace.windowList();
+for (var i = 0; i < wins.length; i++) {{
+    var w = wins[i];
+    if (!w.normalWindow || isProtected(w)) continue;
+    out.push({{
+        cls: String(w.resourceClass || ""),
+        name: String(w.resourceName || ""),
+        desktop: String(w.desktopFileName || ""),
+        pid: Number(w.pid || 0),
+        title: String(w.caption || ""),
+        min: Boolean(w.minimized)
+    }});
+}}
+print("{tag}:" + JSON.stringify(out));
+'''
+    raw = _kwin_run(js, expect_tag=tag)
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, list) else None
+    except ValueError:
+        return None
+
+
+def _app_match_spec(app: App) -> dict:
+    classes = list(app.match_classes)
+    if not classes and app.wm_class:
+        classes = [app.wm_class.strip().lower()]
+    return {
+        'classes': classes,
+        'names': [] if app.pwa_id else list(app.names),
+        'pwa': bool(app.pwa_id),
+        'exclude_ffpwa': not bool(app.pwa_id),
+    }
+
+
+def _kwin_focus_apps(apps: list[App]) -> dict[int, bool]:
+    """Traz janelas já abertas para a frente em uma única chamada ao KWin (~20 ms)."""
+    if not apps or not _kwin_available():
+        return {}
+    specs = [_app_match_spec(a) for a in apps]
+    tag = f'MWF_{uuid.uuid4().hex[:8]}'
+    js = _KWIN_HELPERS_JS + f'''
+var specs = {json.dumps(specs)};
+var res = {{}};
+var wins = workspace.windowList();
+for (var s = 0; s < specs.length; s++) {{
+    var sp = specs[s];
+    if ((!sp.classes || !sp.classes.length) && (!sp.names || !sp.names.length)) continue;
+    var hit = null;
+    for (var i = 0; i < wins.length; i++) {{
+        var w = wins[i];
+        if (!w.normalWindow || isProtected(w)) continue;
+        if (matchesSpec(w, sp)) {{
+            if (w.minimized) w.minimized = false;
+            hit = w;
+        }}
+    }}
+    if (hit !== null) {{
+        workspace.activeWindow = hit;
+        res[String(s)] = true;
+    }}
+}}
+print("{tag}:" + JSON.stringify(res));
+'''
+    raw = _kwin_run(js, expect_tag=tag)
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return {int(k): bool(v) for k, v in parsed.items()}
+    except (ValueError, TypeError):
+        return {}
+
+
+def _kwin_close_specs(specs: list[dict]) -> dict[int, int] | None:
+    """Fecha janelas com segurança via KWin native closeWindow() em uma única chamada (~20 ms)."""
+    if not specs or not _kwin_available():
+        return None
+    tag = f'MWC_{uuid.uuid4().hex[:8]}'
+    js = _KWIN_HELPERS_JS + f'''
+var specs = {json.dumps(specs)};
+var counts = {{}};
+var closedIds = {{}};
+var wins = workspace.windowList();
+for (var s = 0; s < specs.length; s++) {{
+    var c = 0;
+    var sp = specs[s];
+    for (var i = 0; i < wins.length; i++) {{
+        var w = wins[i];
+        if (!w.normalWindow || isProtected(w)) continue;
+        var wid = String(w.internalId || i);
+        if (closedIds[wid]) continue;
+        if (matchesSpec(w, sp)) {{
+            w.closeWindow();
+            closedIds[wid] = true;
+            c++;
+        }}
+    }}
+    counts[String(s)] = c;
+}}
+print("{tag}:" + JSON.stringify(counts));
+'''
+    raw = _kwin_run(js, expect_tag=tag)
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        return {int(k): int(v) for k, v in parsed.items()}
+    except (ValueError, TypeError):
+        return None
+
+
+def _launch_direct(app: App) -> None:
+    """Abre o aplicativo pelo comando direto do .desktop (sem passar pelo wrapper lento), com fallback."""
+    if app.exec_argv and not app.terminal and _exec_exists(app.exec_argv):
+        if app.working_dir:
+            _spawn(app.exec_argv, cwd=app.working_dir)
+        else:
+            _spawn(app.exec_argv)
+        return
     desktop_id = app.id
     if shutil.which('gtk-launch'):
         _spawn(['gtk-launch', desktop_id])
@@ -271,7 +790,258 @@ def open_app(name: str) -> str:
         _spawn(['kioclient', 'exec', app.path])
     else:
         _spawn(['gio', 'launch', app.path])
+
+
+def _normalize_name_list(raw: list[str] | str) -> list[str]:
+    if isinstance(raw, str):
+        items = [raw]
+    else:
+        items = [str(x) for x in raw]
+    cleaned: list[str] = []
+    for item in items:
+        item = item.strip()
+        if not item:
+            continue
+        # Só divide "A, B e C" se a string inteira não corresponder a um aplicativo real
+        if ',' in item or ';' in item or re.search(r'\s+e\s+', item, re.I):
+            app, sc = find_app(item)
+            if app is None or sc < 0.72:
+                parts = re.split(r'\s*(?:,|;|\be\b)\s*', item, flags=re.I)
+                cleaned.extend(p.strip() for p in parts if p.strip())
+                continue
+        cleaned.append(item)
+    return cleaned
+
+
+def _format_pt_list(items: list[str]) -> str:
+    if not items:
+        return ''
+    if len(items) == 1:
+        return items[0]
+    return ', '.join(items[:-1]) + ' e ' + items[-1]
+
+
+def open_app(name: str, *, new_window: bool = False) -> str:
+    app, score = find_app(name)
+    if app is None or score < 0.72:
+        raise ActionError(f'Não achei um aplicativo chamado "{name}".')
+    if not new_window and (app.match_classes or app.wm_class):
+        focused = _kwin_focus_apps([app])
+        if focused.get(0):
+            return f'{app.name} já estava aberto: trouxe a janela para a frente.'
+    _launch_direct(app)
     return f'Abrindo {app.name}.'
+
+
+def open_apps(names: list[str] | str, *, new_window: bool = False) -> str:
+    """Abre ou traz para a frente vários aplicativos de uma vez, em paralelo."""
+    queries = _normalize_name_list(names)
+    if not queries:
+        raise ActionError('Diga qual aplicativo abrir.')
+    if len(queries) == 1:
+        return open_app(queries[0], new_window=new_window)
+
+    resolved: list[App] = []
+    seen_ids: set[str] = set()
+    missing: list[str] = []
+    for q in queries:
+        app, score = find_app(q)
+        if app is None or score < 0.72:
+            missing.append(q)
+            continue
+        if app.id not in seen_ids:
+            seen_ids.add(app.id)
+            resolved.append(app)
+
+    if not resolved:
+        raise ActionError(f'Não achei: {_format_pt_list(missing)}.')
+
+    focused_map: dict[int, bool] = {}
+    if not new_window:
+        focusable_idx = [i for i, a in enumerate(resolved) if a.match_classes or a.wm_class]
+        if focusable_idx:
+            res = _kwin_focus_apps([resolved[i] for i in focusable_idx])
+            for pos, idx in enumerate(focusable_idx):
+                if res.get(pos):
+                    focused_map[idx] = True
+
+    opened: list[str] = []
+    brought: list[str] = []
+    for i, app in enumerate(resolved):
+        if focused_map.get(i):
+            brought.append(app.name)
+        else:
+            _launch_direct(app)
+            opened.append(app.name)
+
+    parts = []
+    if opened:
+        parts.append(f'Abrindo {_format_pt_list(opened)}.')
+    if brought:
+        parts.append(f'Trouxe para a frente: {_format_pt_list(brought)}.')
+    if missing:
+        parts.append(f'Não achei: {_format_pt_list(missing)}.')
+    return ' '.join(parts)
+
+
+def _safe_force_stop(app: App) -> bool:
+    """Força encerramento seguro (SIGTERM / flatpak kill) apenas quando force=True e sem risco a outros apps."""
+    if app.pwa_id:
+        # PWAs compartilham o processo firefox-bin: nunca matar o runtime compartilhado!
+        return False
+    if app.flatpak_id and shutil.which('flatpak'):
+        ps = subprocess.run(
+            ['flatpak', 'ps', '--columns=application'], capture_output=True, text=True, timeout=3, check=False
+        )
+        if any(line.strip() == app.flatpak_id for line in ps.stdout.splitlines()):
+            res = subprocess.run(['flatpak', 'kill', app.flatpak_id], capture_output=True, timeout=5, check=False)
+            return res.returncode == 0
+        return False
+    if not app.exec_argv:
+        return False
+    target = os.path.basename(app.exec_argv[0])
+    if os.path.basename(app.exec_argv[0]) == 'env':
+        target = ''
+        for tok in app.exec_argv[1:]:
+            if not tok.startswith('-') and '=' not in tok:
+                target = os.path.basename(tok)
+                break
+    t_low = target.lower()
+    if not t_low or t_low in _GENERIC_BINS or t_low in _PROTECTED_WINDOWS:
+        return False
+    uid = os.getuid()
+    self_pid, ppid = os.getpid(), os.getppid()
+    killed = False
+    for entry in os.listdir('/proc'):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid <= 1 or pid in (self_pid, ppid):
+            continue
+        try:
+            st = os.stat(f'/proc/{pid}')
+            if st.st_uid != uid:
+                continue
+            raw_cmd = Path(f'/proc/{pid}/cmdline').read_bytes()
+        except OSError:
+            continue
+        if not raw_cmd:
+            continue
+        argv0 = raw_cmd.split(b'\x00', 1)[0].decode('utf-8', 'ignore')
+        base = os.path.basename(argv0).lower()
+        if base != t_low:
+            continue
+        if base in _PROTECTED_WINDOWS:
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            killed = True
+        except OSError:
+            pass
+    return killed
+
+
+def close_app(name: str, *, force: bool = False) -> str:
+    return close_apps([name], force=force)
+
+
+def close_apps(names: list[str] | str, *, force: bool = False) -> str:
+    """Fecha um ou vários aplicativos com segurança pela janela nativa do KWin (~20 ms)."""
+    queries = _normalize_name_list(names)
+    if not queries:
+        raise ActionError('Diga qual aplicativo fechar.')
+
+    specs: list[dict] = []
+    entries: list[tuple[str, App | None]] = []
+    seen_keys: set[str] = set()
+
+    for q in queries:
+        app, score = find_app(q)
+        if app is not None and score >= 0.72:
+            if app.id in seen_keys:
+                continue
+            seen_keys.add(app.id)
+            entries.append((app.name, app))
+            specs.append(_app_match_spec(app))
+        else:
+            nq = norm(q)
+            if not nq or nq in seen_keys:
+                continue
+            seen_keys.add(nq)
+            entries.append((q, None))
+            specs.append({'classes': [], 'names': [], 'pwa': False, 'exclude_ffpwa': True, 'title_query': nq})
+
+    if not entries:
+        raise ActionError('Nenhum aplicativo válido informado.')
+
+    counts = _kwin_close_specs(specs)
+    if counts is None:
+        if not force:
+            raise ActionError('Não consegui falar com o gerenciador de janelas (KWin) agora.')
+        counts = {i: 0 for i in range(len(entries))}
+
+    closed: list[str] = []
+    forced: list[str] = []
+    not_open: list[str] = []
+    for i, (label, app) in enumerate(entries):
+        if counts.get(i, 0) > 0:
+            closed.append(label)
+        elif force and app is not None and _safe_force_stop(app):
+            forced.append(label)
+        else:
+            not_open.append(label)
+
+    parts = []
+    if closed:
+        parts.append(f'Fechei {_format_pt_list(closed)}.')
+    if forced:
+        parts.append(f'Encerrei {_format_pt_list(forced)}.')
+    if not_open:
+        if len(not_open) == 1 and not closed and not forced:
+            parts.append(f'{not_open[0]} não estava aberto.')
+        else:
+            parts.append(f'Não estavam abertos: {_format_pt_list(not_open)}.')
+    return ' '.join(parts)
+
+
+def list_open_apps(query: str = '', refresh: bool = False) -> str:
+    """Lista os aplicativos abertos agora no KWin, ou busca apps instalados (com refresh opcional)."""
+    apps = list_apps(force=refresh)
+    q = norm(query)
+    if q:
+        hits = []
+        for a in sorted(apps, key=lambda x: x.name.lower()):
+            hay = ' '.join([*a.names, *a.keywords, norm(a.kind), norm(a.category), norm(a.pwa_domain), norm(a.short_cmd)])
+            if q in hay:
+                meta = f'PWA Firefox · {a.pwa_domain}' if (a.pwa_id and a.pwa_domain) else (a.kind or 'nativo')
+                hits.append(f'- {a.name} [{meta}] → {a.short_cmd or a.id}')
+        return (f'Aplicativos encontrados para "{query}":\n' + '\n'.join(hits[:40])) if hits else f'Nenhum aplicativo instalado encontrado para "{query}".'
+
+    wins = _kwin_list_windows()
+    if wins is None:
+        return 'Não consegui consultar as janelas abertas pelo KWin agora.'
+    if not wins:
+        return 'Nenhum aplicativo aberto no momento.'
+
+    by_class: dict[str, App] = {}
+    for a in apps:
+        for c in a.match_classes:
+            by_class.setdefault(c, a)
+
+    lines = []
+    for w in wins:
+        cls = (w.get('cls') or '').lower()
+        desk = (w.get('desktop') or '').lower().removesuffix('.desktop')
+        rname = (w.get('name') or '').lower()
+        app = by_class.get(cls) or by_class.get(desk) or (None if cls.startswith('ffpwa-') else by_class.get(rname))
+        title = (w.get('title') or '').strip()
+        if app:
+            tag = f'PWA Firefox · {app.pwa_domain}' if (app.pwa_id and app.pwa_domain) else (app.kind or 'nativo')
+            lines.append(f'- {app.name} [{tag}] — janela "{title}"' if title and title.lower() != app.name.lower() else f'- {app.name} [{tag}]')
+        else:
+            lines.append(f'- "{title or cls or desk}" ({w.get("cls") or w.get("desktop")})')
+    header = 'Catálogo atualizado. Aplicativos abertos agora:\n' if refresh else 'Aplicativos abertos agora:\n'
+    return header + '\n'.join(lines)
 
 
 # -- sites e pesquisa ------------------------------------------------------------------------
@@ -446,8 +1216,63 @@ def run_command(command: str, timeout: float = 60) -> str:
 TOOL_DECLARATIONS = [
     {
         'name': 'open_app',
-        'description': 'Abre um aplicativo instalado no computador do Mestre pelo nome (ex.: Firefox, Spotify, Dolphin, terminal, configurações).',
-        'parameters': {'type': 'OBJECT', 'properties': {'name': {'type': 'STRING', 'description': 'Nome do aplicativo'}}, 'required': ['name']},
+        'description': (
+            'Abre ou traz para a frente um ou vários aplicativos instalados (nativos, PWAs do Firefox, Flatpak, '
+            'Waydroid) pelo comando direto, todos ao mesmo tempo sem atraso. Use name para 1 app ou names '
+            'para abrir vários de uma vez.'
+        ),
+        'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+                'name': {'type': 'STRING', 'description': 'Nome de 1 aplicativo (use o nome exato do inventário)'},
+                'names': {
+                    'type': 'ARRAY',
+                    'items': {'type': 'STRING'},
+                    'description': 'Lista com vários aplicativos para abrir juntos em paralelo',
+                },
+                'new_window': {
+                    'type': 'BOOLEAN',
+                    'description': 'Se true, abre uma janela nova em vez de focar a janela já aberta',
+                },
+            },
+        },
+    },
+    {
+        'name': 'close_app',
+        'description': (
+            'Fecha com segurança um ou vários aplicativos abertos pelo KWin Wayland (inclusive múltiplos de uma vez), '
+            'sem risco de perda de dados e sem afetar outros PWAs do Firefox. Use sempre em vez de pkill/killall. '
+            'Só use force=true se o Mestre pedir explicitamente para forçar o encerramento ou fechar app na bandeja.'
+        ),
+        'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+                'name': {'type': 'STRING', 'description': 'Nome de 1 aplicativo para fechar'},
+                'names': {
+                    'type': 'ARRAY',
+                    'items': {'type': 'STRING'},
+                    'description': 'Lista com vários aplicativos para fechar todos de uma vez',
+                },
+                'force': {
+                    'type': 'BOOLEAN',
+                    'description': 'Padrão false. Só true se o Mestre pedir para forçar encerramento/matar app travado.',
+                },
+            },
+        },
+    },
+    {
+        'name': 'list_open_apps',
+        'description': (
+            'Lista quais aplicativos estão abertos agora na área de trabalho (pelo KWin) ou busca aplicativos '
+            'instalados no catálogo (com refresh=true para recarregar apps recém-instalados).'
+        ),
+        'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+                'query': {'type': 'STRING', 'description': 'Filtro opcional para buscar apps instalados por nome/tipo'},
+                'refresh': {'type': 'BOOLEAN', 'description': 'Se true, relê todos os .desktop e PWAs do disco'},
+            },
+        },
     },
     {
         'name': 'open_url',
@@ -529,7 +1354,25 @@ def run_tool(name: str, args: dict) -> str:
         if name == 'plasma_script':
             return plasma_script(str(args.get('script') or ''))
         if name == 'open_app':
-            return open_app(str(args.get('name') or ''))
+            new_win = bool(args.get('new_window'))
+            raw_names = args.get('names')
+            if isinstance(raw_names, list) and raw_names:
+                return open_apps([str(x) for x in raw_names], new_window=new_win)
+            raw_name = str(args.get('name') or '')
+            if not raw_name and isinstance(raw_names, str):
+                raw_name = raw_names
+            return open_apps(raw_name, new_window=new_win) if ',' in raw_name or ';' in raw_name else open_app(raw_name, new_window=new_win)
+        if name == 'close_app':
+            force = bool(args.get('force'))
+            raw_names = args.get('names')
+            if isinstance(raw_names, list) and raw_names:
+                return close_apps([str(x) for x in raw_names], force=force)
+            raw_name = str(args.get('name') or '')
+            if not raw_name and isinstance(raw_names, str):
+                raw_name = raw_names
+            return close_apps(raw_name, force=force)
+        if name == 'list_open_apps':
+            return list_open_apps(str(args.get('query') or ''), bool(args.get('refresh')))
         if name == 'open_url':
             return open_url(str(args.get('url') or ''))
         if name in ('open_web_search', 'web_search'):
@@ -565,4 +1408,7 @@ def json_schema(decl: dict) -> dict:
     return conv(decl.get('parameters') or {'type': 'OBJECT', 'properties': {}})
 
 
-__all__ = ['run_tool', 'TOOL_DECLARATIONS', 'find_app', 'list_apps', 'json_schema']
+__all__ = [
+    'run_tool', 'TOOL_DECLARATIONS', 'find_app', 'list_apps', 'app_inventory',
+    'open_app', 'open_apps', 'close_app', 'close_apps', 'list_open_apps', 'json_schema',
+]

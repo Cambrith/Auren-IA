@@ -1120,3 +1120,250 @@ def test_listen_live_error_message_uses_minerva_not_gemini(monkeypatch):
         assert 'Gemini' not in errs[0]
 
     asyncio.run(go())
+
+
+def test_parse_exec_and_app_classification(monkeypatch, tmp_path):
+    """Classifica PWAs (inclusive customizados), Flatpaks, Waydroid, env/Path e descarta .desktop quebrados."""
+    import json
+    from minerva_voice import actions
+
+    app_dir = tmp_path / 'apps'
+    app_dir.mkdir()
+    ffpwa_cfg = tmp_path / 'ffpwa.json'
+    ffpwa_cfg.write_text(json.dumps({
+        'sites': {
+            '01AAA': {'config': {'name': 'YouTube', 'document_url': 'https://www.youtube.com/'}, 'manifest': {}},
+            '01BBB': {'config': {'name': 'DeepSeek Harness', 'document_url': 'http://127.0.0.1:3080/'}, 'manifest': {}},
+            '01CCC': {'config': {'name': 'Coursera', 'document_url': 'https://www.coursera.org/'}, 'manifest': {'short_name': 'Coursera'}},
+        }
+    }), encoding='utf-8')
+
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    scripts = {}
+    for bname in ('ffpwa-launch', 'deepseek-harness-app', 'flatpak', 'waydroid', 'tabby', 'scrcpy'):
+        p = bin_dir / bname
+        p.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        p.chmod(0o755)
+        scripts[bname] = str(p)
+
+    # 1. Firefox PWA normal (--protocol %u)
+    (app_dir / 'FFPWA-01AAA.desktop').write_text(
+        f'[Desktop Entry]\nType=Application\nName=YouTube\nStartupWMClass=FFPWA-01AAA\n'
+        f'Exec={scripts["ffpwa-launch"]} site launch 01AAA --protocol %u\n',
+        encoding='utf-8',
+    )
+    # 2. Firefox PWA com lançador próprio (DeepSeek Harness)
+    (app_dir / 'FFPWA-01BBB.desktop').write_text(
+        f'[Desktop Entry]\nType=Application\nName=DeepSeek Harness\nStartupWMClass=FFPWA-01BBB\n'
+        f'Exec={scripts["deepseek-harness-app"]}\n',
+        encoding='utf-8',
+    )
+    # 3. Duplicado oculto (não deve impedir a síntese de 01CCC via config.json)
+    (app_dir / 'FFPWA-01CCC (1).desktop').write_text(
+        f'[Desktop Entry]\nType=Application\nName=Coursera\nNoDisplay=true\n'
+        f'Exec={scripts["ffpwa-launch"]} site launch 01CCC --protocol %u\n',
+        encoding='utf-8',
+    )
+    # 4. Flatpak com @@u %U @@ e trailing --
+    (app_dir / 'org.vinegarhq.Sober.desktop').write_text(
+        f'[Desktop Entry]\nType=Application\nName=Roblox\n'
+        f'Exec={scripts["flatpak"]} run --branch=stable --arch=x86_64 --command=sober --file-forwarding org.vinegarhq.Sober -- @@u %u @@\n',
+        encoding='utf-8',
+    )
+    # 5. Waydroid
+    (app_dir / 'waydroid.com.ninjakiwi.bloonstd6.desktop').write_text(
+        f'[Desktop Entry]\nType=Application\nName=Bloons TD 6\n'
+        f'Exec={scripts["waydroid"]} app launch com.ninjakiwi.bloonstd6\n',
+        encoding='utf-8',
+    )
+    # 6. Terminal=true + sh -c e Tabby com Path=
+    (app_dir / 'tabby-tabby-bin.desktop').write_text(
+        f'[Desktop Entry]\nType=Application\nName=Tabby\nStartupWMClass=tabby\nPath={tmp_path}\n'
+        f'Exec=env GTK_THEME=dark {scripts["tabby"]} %U\n',
+        encoding='utf-8',
+    )
+    # 7. .desktop morto (binário inexistente) e TryExec inexistente
+    (app_dir / 'morto.desktop').write_text(
+        '[Desktop Entry]\nType=Application\nName=Fantasma\nExec=/nao/existe/binario-xyz %U\n',
+        encoding='utf-8',
+    )
+    (app_dir / 'tryexec-falha.desktop').write_text(
+        '[Desktop Entry]\nType=Application\nName=SemTryExec\nTryExec=/nao/existe/try\nExec=sh -c true\n',
+        encoding='utf-8',
+    )
+
+    monkeypatch.setattr(actions, '_desktop_dirs', lambda: [app_dir])
+    monkeypatch.setattr(actions, '_PWA_CONFIG', ffpwa_cfg)
+    monkeypatch.setenv('PATH', f'{bin_dir}:/usr/bin:/bin')
+    monkeypatch.setattr(actions, '_CACHE', {'at': 0.0, 'apps': []})
+
+    apps = {a.name: a for a in actions.list_apps(force=True)}
+    assert 'Fantasma' not in apps
+    assert 'SemTryExec' not in apps
+    assert apps['YouTube'].pwa_id == '01AAA'
+    assert apps['YouTube'].exec_argv == [scripts['ffpwa-launch'], 'site', 'launch', '01AAA']
+    assert apps['YouTube'].match_classes == ['ffpwa-01aaa']
+    assert apps['DeepSeek Harness'].pwa_id == '01BBB'
+    assert 'PWA Firefox' in apps['DeepSeek Harness'].kind
+    assert apps['Roblox'].flatpak_id == 'org.vinegarhq.Sober'
+    assert apps['Roblox'].exec_argv == [scripts['flatpak'], 'run', '--branch=stable', '--arch=x86_64', '--command=sober', '--file-forwarding', 'org.vinegarhq.Sober']
+    assert apps['Bloons TD 6'].waydroid_pkg == 'com.ninjakiwi.bloonstd6'
+    assert 'Waydroid' in apps['Bloons TD 6'].kind
+    assert apps['Tabby'].working_dir == str(tmp_path)
+    assert apps['Tabby'].exec_argv == ['env', 'GTK_THEME=dark', scripts['tabby']]
+
+
+def test_open_app_direct_exec_and_batch_focus(monkeypatch):
+    """open_apps foca os já abertos em 1 chamada ao KWin e lança os demais direto sem wrapper."""
+    from minerva_voice import actions
+
+    launched = []
+    focus_calls = []
+
+    def fake_spawn(args, cwd=None):
+        launched.append((list(args), cwd))
+
+    def fake_focus(apps):
+        focus_calls.append([a.name for a in apps])
+        # Simula só o Tabby já estar aberto (índice 0)
+        return {0: True}
+
+    tabby = actions.App(
+        id='tabby-tabby-bin.desktop', path='/x/tabby.desktop', name='Tabby', names=['tabby'],
+        exec_argv=['/usr/bin/env', 'tabby'], match_classes=['tabby'],
+    )
+    yt = actions.App(
+        id='FFPWA-01AAA.desktop', path='/x/yt.desktop', name='YouTube', names=['youtube'],
+        exec_argv=['/bin/sh', '-c', 'true'], pwa_id='01AAA', match_classes=['ffpwa-01aaa'],
+    )
+    discord = actions.App(
+        id='com.discordapp.Discord.desktop', path='/x/discord.desktop', name='Discord', names=['discord'],
+        exec_argv=['/bin/sh', '-c', 'true'], flatpak_id='com.discordapp.Discord',
+        match_classes=['discord', 'com.discordapp.discord'],
+    )
+
+    monkeypatch.setattr(actions, 'list_apps', lambda force=False: [tabby, yt, discord])
+    monkeypatch.setattr(actions, '_exec_exists', lambda argv: True)
+    monkeypatch.setattr(actions, '_kwin_focus_apps', fake_focus)
+    monkeypatch.setattr(actions, '_spawn', fake_spawn)
+
+    # terminal resolve para Tabby quando Konsole não existe
+    app_t, sc = actions.find_app('terminal')
+    assert app_t is tabby and sc >= 0.9
+
+    msg = actions.open_apps(['terminal', 'YouTube', 'Discord'])
+    assert len(focus_calls) == 1
+    assert focus_calls[0] == ['Tabby', 'YouTube', 'Discord']
+    # Tabby foi focado; apenas YouTube e Discord foram lançados diretamente
+    assert launched == [(['/bin/sh', '-c', 'true'], None), (['/bin/sh', '-c', 'true'], None)]
+    assert 'YouTube' in msg and 'Discord' in msg and 'Tabby' in msg
+
+    # new_window=True ignora o foco no KWin e abre janela nova direto
+    launched.clear()
+    focus_calls.clear()
+    assert actions.open_app('Tabby', new_window=True) == 'Abrindo Tabby.'
+    assert focus_calls == []
+    assert launched == [(['/usr/bin/env', 'tabby'], None)]
+
+
+def test_close_apps_batch_safe_isolation(monkeypatch):
+    """close_apps fecha vários em 1 chamada KWin com isolamento estrito de PWAs e sem SIGTERM por padrão."""
+    from minerva_voice import actions
+
+    captured_specs = []
+    forced_calls = []
+
+    yt = actions.App(
+        id='FFPWA-01AAA.desktop', path='/x/yt.desktop', name='YouTube', names=['youtube'],
+        pwa_id='01AAA', match_classes=['ffpwa-01aaa'],
+    )
+    ff = actions.App(
+        id='firefox-esr.desktop', path='/x/ff.desktop', name='Firefox', names=['firefox', 'firefox esr'],
+        match_classes=['firefox', 'firefox-esr', 'navigator'],
+    )
+    disc = actions.App(
+        id='com.discordapp.Discord.desktop', path='/x/disc.desktop', name='Discord', names=['discord'],
+        flatpak_id='com.discordapp.Discord', match_classes=['discord', 'com.discordapp.discord'],
+    )
+
+    monkeypatch.setattr(actions, 'list_apps', lambda force=False: [yt, ff, disc])
+    monkeypatch.setattr(actions, '_safe_force_stop', lambda a: forced_calls.append(a.name) or False)
+
+    def fake_close(specs):
+        captured_specs.extend(specs)
+        # YouTube (1) e Discord (2) fechados; Firefox (0) não estava aberto
+        return {0: 1, 1: 0, 2: 1}
+
+    monkeypatch.setattr(actions, '_kwin_close_specs', fake_close)
+
+    msg = actions.close_apps(['YouTube', 'Firefox', 'Discord'])
+    assert len(captured_specs) == 3
+    # PWA YouTube: estrito apenas ao próprio ffpwa-01aaa
+    assert captured_specs[0]['pwa'] is True
+    assert captured_specs[0]['classes'] == ['ffpwa-01aaa']
+    assert captured_specs[0]['names'] == []
+    # Firefox: nunca encosta em FFPWA-*
+    assert captured_specs[1]['pwa'] is False
+    assert captured_specs[1]['exclude_ffpwa'] is True
+    assert forced_calls == []
+    assert 'YouTube e Discord' in msg and 'Firefox' in msg
+    # PWA nunca pode sofrer force_stop (mataria o runtime firefox-bin compartilhado)
+    assert actions._safe_force_stop(yt) is False
+
+
+def test_live_tools_run_multiple_app_calls_in_parallel(monkeypatch):
+    """Múltiplas chamadas open_app/close_app na mesma resposta rodam juntas em paralelo sem abrir MCP."""
+    import time
+    from minerva_voice import actions
+    from minerva_voice.live import GeminiLive
+
+    sent = []
+
+    class FakeComputer:
+        async def call(self, *a, **kw):
+            raise AssertionError('não deve chamar computer-use-linux para open_app')
+
+    d, _ = make_daemon()
+    d.computer = FakeComputer()
+    live = GeminiLive(d, 'models/x', 'Kore', 'k', False)
+
+    async def fake_send(msg):
+        sent.append(msg)
+
+    monkeypatch.setattr(live, '_send', fake_send)
+
+    def slow_run_tool(name, args):
+        time.sleep(0.08)
+        return f'{name}:{args.get("name")}'
+
+    monkeypatch.setattr(actions, 'run_tool', slow_run_tool)
+
+    async def go():
+        t0 = time.monotonic()
+        await live._tools([
+            {'id': '1', 'name': 'open_app', 'args': {'name': 'YouTube'}},
+            {'id': '2', 'name': 'open_app', 'args': {'name': 'Discord'}},
+            {'id': '3', 'name': 'close_app', 'args': {'name': 'Tabby'}},
+        ])
+        return time.monotonic() - t0
+
+    elapsed = asyncio.run(go())
+    assert elapsed < 0.20, f'chamadas parecem sequenciais ({elapsed:.3f}s)'
+    resps = sent[0]['toolResponse']['functionResponses']
+    assert [r['response']['result'] for r in resps] == ['open_app:YouTube', 'open_app:Discord', 'close_app:Tabby']
+
+
+def test_minerva_os_mcp_exposes_app_tools():
+    """O servidor MCP do OpenJarvis também expõe open_app, close_app e list_open_apps."""
+    import importlib.util
+    from pathlib import Path
+
+    mcp_path = Path(__file__).resolve().parents[2] / 'tools/minerva-os-mcp/minerva_os_mcp.py'
+    spec = importlib.util.spec_from_file_location('minerva_os_mcp', mcp_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    names = {t['name'] for t in mod.TOOLS}
+    assert {'open_app', 'close_app', 'list_open_apps'}.issubset(names)
+    assert {'open_app', 'close_app', 'list_open_apps'}.issubset(mod.HANDLERS.keys())
