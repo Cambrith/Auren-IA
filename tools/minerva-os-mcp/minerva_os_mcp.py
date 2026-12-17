@@ -158,7 +158,10 @@ def system_telemetry(_args: dict) -> str:
 # -- ações do computador (mesma lógica do Modo Voz: minerva_voice/actions.py) ------------------
 from minerva_voice import actions as _actions  # noqa: E402
 
-_ACTION_TOOLS = ('open_app', 'close_app', 'list_open_apps', 'open_url', 'open_web_search', 'volume', 'lock_screen')
+_ACTION_TOOLS = (
+    'open_app', 'close_app', 'list_open_apps', 'open_url', 'open_web_search',
+    'volume', 'lock_screen', 'desktop_widgets', 'wallpaper_music', 'ai_agents_status',
+)
 TOOLS += [
     {'name': d['name'], 'description': d['description'], 'inputSchema': _actions.json_schema(d)}
     for d in _actions.TOOL_DECLARATIONS

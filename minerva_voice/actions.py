@@ -26,6 +26,13 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from minerva_voice.desktop_widgets import (
+    DesktopWidgetError,
+    ai_agents_status,
+    desktop_widgets,
+    wallpaper_music,
+)
+
 # -- utilidades de texto ------------------------------------------------------------------
 
 
@@ -1125,6 +1132,11 @@ def media(action: str) -> str:
         raise ActionError('playerctl não está instalado.')
     res = subprocess.run(['playerctl', *cmds[action]], capture_output=True, text=True, timeout=4)
     if res.returncode != 0:
+        res = subprocess.run(
+            ['playerctl', '-p', 'cambrith_wallpaper', *cmds[action]],
+            capture_output=True, text=True, timeout=4,
+        )
+    if res.returncode != 0:
         raise ActionError('Nenhum player de mídia respondeu.')
     return {
         'play': 'Tocando.', 'pause': 'Pausado.', 'toggle': 'Pronto.',
@@ -1347,6 +1359,84 @@ TOOL_DECLARATIONS = [
         },
     },
     {
+        'name': 'desktop_widgets',
+        'description': (
+            'Consulta, ativa, desativa e configura todos os widgets e efeitos da área de trabalho do KDE Plasma '
+            '(cambrith.wallpaper.interativo): Relógio, Clima, Player de Música, Visualizador, Letras, Equalizador, '
+            'Pomodoro, Ruído Branco, Modo Foco/Não Perturbe, Cartão do Sistema, Painel de Agentes de IA, '
+            'Chuva, Vinheta, Grão, Luz Ambiente, Luz Reativa e Cor de Destaque. '
+            'Também lista os widgets dos painéis do Plasma com action="list_plasma".'
+        ),
+        'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+                'action': {
+                    'type': 'STRING',
+                    'enum': ['status', 'enable', 'disable', 'toggle', 'configure', 'list_plasma'],
+                    'description': 'O que fazer nos widgets da área de trabalho',
+                },
+                'widget': {
+                    'type': 'STRING',
+                    'description': (
+                        'Nome do widget ou efeito (ex.: relogio, clima, musica, visualizador, letras, equalizador, '
+                        'pomodoro, ruido branco, nao perturbe, sistema, agentes, chuva, vinheta, grao, luz reativa, todos). '
+                        'Pode listar vários separados por vírgula.'
+                    ),
+                },
+                'settings': {
+                    'type': 'STRING',
+                    'description': (
+                        'JSON com os ajustes para action="configure", ex.: '
+                        '{"WeatherCity":"São Paulo","Rain":true,"ClockSize":120,"EqPreset":"rock","AccentColor":"#7fc4ff"}'
+                    ),
+                },
+            },
+            'required': ['action'],
+        },
+    },
+    {
+        'name': 'wallpaper_music',
+        'description': (
+            'Controla e toca músicas no widget de música da área de trabalho (cambrith_wallpaper): '
+            'lista playlists e faixas, toca uma música ou playlist específica pelo nome, pausa, alterna, '
+            'pula faixa, ajusta volume, modo aleatório, repetição e equalizador.'
+        ),
+        'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+                'action': {
+                    'type': 'STRING',
+                    'enum': [
+                        'status', 'list', 'play', 'pause', 'toggle', 'next', 'previous', 'stop',
+                        'play_track', 'play_playlist', 'volume', 'shuffle', 'repeat', 'eq',
+                    ],
+                },
+                'query': {'type': 'STRING', 'description': 'Nome ou trecho da música para tocar ou buscar'},
+                'playlist': {'type': 'STRING', 'description': 'Nome da playlist (ex.: Linkin Park, Lo-Fi, NCS - Nostalgia, Slipknot, todas, favoritas)'},
+                'volume': {'type': 'INTEGER', 'description': 'Volume de 0 a 100 para action="volume"'},
+                'shuffle': {'type': 'BOOLEAN', 'description': 'true/false para action="shuffle"'},
+                'repeat': {'type': 'STRING', 'description': 'Para action="repeat": off, track, 0, -1 ou número'},
+                'preset': {'type': 'STRING', 'description': 'Para action="eq": padrao, graves, voz, noite, rock ou desligar'},
+            },
+            'required': ['action'],
+        },
+    },
+    {
+        'name': 'ai_agents_status',
+        'description': (
+            'Consulta em tempo real o painel de agentes de IA da área de trabalho (Claude, Antigravity, Codex, '
+            'Minerva, Cursor, Copilot…): informa quem está trabalhando, esperando resposta ou parado, '
+            'qual tarefa/projeto cada um faz e se algum agente está usando o computador (Computer Use / cursor / captura de tela) agora.'
+        ),
+        'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+                'agent': {'type': 'STRING', 'description': 'Filtrar por um agente específico (ex.: claude, antigravity, codex, minerva)'},
+                'include_recent': {'type': 'BOOLEAN', 'description': 'Se true, inclui também sessões encerradas recentes'},
+            },
+        },
+    },
+    {
         'name': 'lock_screen',
         'description': 'Bloqueia a tela do computador.',
         'parameters': {'type': 'OBJECT', 'properties': {}},
@@ -1388,6 +1478,29 @@ def run_tool(name: str, args: dict) -> str:
         if name == 'volume':
             raw = args.get('value')
             return volume(str(args.get('action') or ''), int(raw) if isinstance(raw, (int, float)) else None)
+        if name == 'desktop_widgets':
+            return desktop_widgets(
+                str(args.get('action') or ''),
+                widget=args.get('widget'),
+                settings=args.get('settings'),
+            )
+        if name == 'wallpaper_music':
+            raw_vol = args.get('volume')
+            raw_shuf = args.get('shuffle')
+            return wallpaper_music(
+                str(args.get('action') or ''),
+                query=args.get('query'),
+                playlist=args.get('playlist'),
+                volume=int(raw_vol) if isinstance(raw_vol, (int, float)) else None,
+                shuffle=raw_shuf if isinstance(raw_shuf, bool) else None,
+                repeat=args.get('repeat'),
+                preset=args.get('preset'),
+            )
+        if name == 'ai_agents_status':
+            return ai_agents_status(
+                agent=args.get('agent'),
+                include_recent=bool(args.get('include_recent')),
+            )
         if name == 'lock_screen':
             return lock_screen()
         if name == 'get_datetime':
@@ -1395,7 +1508,7 @@ def run_tool(name: str, args: dict) -> str:
         if name == 'run_command':
             return run_command(str(args.get('command') or ''))
         return f'Ferramenta desconhecida: {name}'
-    except ActionError as exc:
+    except (ActionError, DesktopWidgetError) as exc:
         return f'Erro: {exc}'
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return f'Erro: {type(exc).__name__}'
@@ -1416,5 +1529,6 @@ def json_schema(decl: dict) -> dict:
 
 __all__ = [
     'run_tool', 'TOOL_DECLARATIONS', 'find_app', 'list_apps', 'app_inventory',
-    'open_app', 'open_apps', 'close_app', 'close_apps', 'list_open_apps', 'json_schema',
+    'open_app', 'open_apps', 'close_app', 'close_apps', 'list_open_apps',
+    'desktop_widgets', 'wallpaper_music', 'ai_agents_status', 'json_schema',
 ]

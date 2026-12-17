@@ -185,6 +185,7 @@ _SCREEN = {'ver_tela', 'clicar', 'digitar', 'apertar_tecla', 'rolar', 'janelas',
 _PARALLEL_TOOLS = {
     'open_app', 'close_app', 'open_url', 'open_web_search',
     'list_open_apps', 'media', 'volume', 'get_datetime',
+    'desktop_widgets', 'wallpaper_music', 'ai_agents_status',
 }
 
 
@@ -224,6 +225,18 @@ def friendly(name: str, a: dict, computer=None) -> str:
         return 'Bloqueando a tela'
     if name == 'plasma_script':
         return 'Mexendo na área de trabalho'
+    if name == 'desktop_widgets':
+        act = str(a.get('action') or '').strip().lower()
+        return 'Vendo widgets da área de trabalho' if act in ('status', 'list_plasma') else 'Ajustando widgets da área de trabalho'
+    if name == 'wallpaper_music':
+        act = str(a.get('action') or '').strip().lower()
+        if act in ('status', 'list'):
+            return 'Vendo a música'
+        if act in ('play', 'play_track', 'play_playlist'):
+            return 'Tocando música'
+        return 'Ajustando a música'
+    if name == 'ai_agents_status':
+        return f'Vendo o agente {a["agent"]}' if a.get('agent') else 'Vendo os agentes de IA'
     if name == 'ask_minerva':
         return 'Consultando a memória'
     if name == 'ver_tela':
@@ -308,6 +321,17 @@ class GeminiLive:
             '- PWAs do Firefox ([PWA Firefox · ...]) são aplicativos independentes com janela própria: sempre abra '
             'com open_app e feche com close_app, nunca como aba do navegador; fechar um PWA não fecha o Firefox nem outros PWAs.\n'
             '- Para saber quais aplicativos estão abertos agora ou procurar apps recém-instalados: use list_open_apps().'
+            + '\n\nWidgets da área de trabalho, Música do Desktop e Painel de Agentes de IA:\n'
+            '- Para consultar, ligar, desligar ou configurar widgets e efeitos da área de trabalho do KDE Plasma '
+            '(Relógio, Clima, Player de Música, Visualizador, Letras, Equalizador, Pomodoro, Ruído Branco, '
+            'Modo Foco/Não Perturbe, Sistema, Painel de Agentes de IA, Chuva, Vinheta, Grão, Luz Reativa, Cor): '
+            'use desktop_widgets.\n'
+            '- Quando o Mestre pedir para tocar uma música, escolher uma playlist ou controlar a música da '
+            'área de trabalho: use sempre wallpaper_music (ele acessa a biblioteca local com as playlists '
+            'configuradas no widget da área de trabalho e o player cambrith_wallpaper).\n'
+            '- Quando o Mestre perguntar sobre os agentes de IA (Claude, Antigravity, Codex, Minerva, Cursor, '
+            'Copilot…), o que cada um está fazendo, ou se algum está usando o computador (Computer Use / '
+            'controlando a tela/cursor): use ai_agents_status.'
             + '\n\nUsar o computador: prefira o caminho direto (open_app, open_url, run_command). Para mexer '
             'na tela: 1) ver_tela (com janela= o app, se não estiver em foco); 2) ache na lista o número do '
             'campo ou botão certo; 3) digitar/clicar com esse número (sem número, clicar com o texto exato '

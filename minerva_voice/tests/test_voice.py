@@ -1525,3 +1525,237 @@ def test_hud_format_answer_html_and_speech_parts():
     )
     res = subprocess.run([str(hud_py), '-c', code], cwd=str(root), capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
+
+
+def test_desktop_widgets_status_and_defaults(monkeypatch, tmp_path):
+    """readConfig vazio cai nos defaults de WIDGET_SCHEMA e status formata resumo em pt-BR."""
+    import json
+    from minerva_voice import desktop_widgets as dw
+
+    monkeypatch.setattr(dw.shutil, 'which', lambda cmd: '/usr/bin/qdbus6' if cmd == 'qdbus6' else None)
+
+    def fake_run(cmd, **_kw):
+        script = cmd[-1]
+        assert 'org.kde.PlasmaShell.evaluateScript' in cmd
+        assert 'readConfig' in script
+        # Simula Plasma retornando strings vazias para chaves ainda no default e um valor alterado
+        payload = {k: '' for k in dw._SUMMARY_KEYS}
+        payload['MusicPlaylist'] = 'Linkin Park'
+        payload['ShowPlayer'] = 'true'
+        payload['Rain'] = 'false'
+        return type('R', (), {'returncode': 0, 'stdout': json.dumps(payload), 'stderr': ''})()
+
+    monkeypatch.setattr(dw.subprocess, 'run', fake_run)
+    pomo_file = tmp_path / 'estado.json'
+    pomo_file.write_text(json.dumps({
+        'phase': 'focus', 'running': True, 'remainingMs': 600000, 'completedToday': 2,
+    }), encoding='utf-8')
+    monkeypatch.setattr(dw, 'POMODORO_STATE_FILE', pomo_file)
+    monkeypatch.setattr(dw, '_run_foco', lambda flag: {'ok': True, 'active': True, 'dbus_inhibited': True})
+
+    out = dw.desktop_widgets('status')
+    assert 'Relógio: ligado' in out
+    assert 'playlist "Linkin Park"' in out
+    assert 'Não Perturbe: ligado' in out
+    assert 'Pomodoro: ligado (foco, rodando, 10 min restantes, 2 hoje)' in out
+
+    sub = dw.desktop_widgets('status', widget='relogio, nao perturbe')
+    assert 'Relógio: ligado' in sub
+    assert 'Modo Foco / Não Perturbe: ligado' in sub
+
+
+def test_desktop_widgets_toggle_configure_and_dnd(monkeypatch):
+    """Aliasing em pt-BR, validação/clamping de config, preset de EQ e toggle do foco.py funcionam."""
+    import json
+    from minerva_voice import actions, desktop_widgets as dw
+
+    writes: list[dict] = []
+    foco_calls: list[str] = []
+
+    monkeypatch.setattr(dw, 'read_wallpaper_config', lambda keys=None: {
+        k: (False if k == 'Rain' else dw.WIDGET_SCHEMA[k][1]) for k in (keys or [])
+    })
+
+    def fake_write(updates):
+        coerced = {}
+        for k, v in updates.items():
+            _, clean = dw._coerce_value(k, v)
+            coerced[k] = clean
+        writes.append(coerced)
+        return coerced
+
+    monkeypatch.setattr(dw, 'write_wallpaper_config', fake_write)
+    monkeypatch.setattr(dw, '_run_foco', lambda flag: (foco_calls.append(flag), {'ok': True, 'active': flag == '--enable'})[1])
+
+    out_toggle = actions.run_tool('desktop_widgets', {'action': 'toggle', 'widget': 'chuva, agentes, nao perturbe'})
+    assert foco_calls == ['--status', '--enable']
+    assert writes[-1] == {'Rain': True, 'ShowAgents': False}
+    assert 'Chuva ligado' in out_toggle and 'Painel de agentes de IA desligado' in out_toggle
+
+    out_cfg = actions.run_tool('desktop_widgets', {
+        'action': 'configure',
+        'settings': json.dumps({'equalizador': 'rock', 'tamanho_relogio': 999, 'cidade': 'Campinas'}),
+    })
+    assert writes[-1]['EqPreset'] == 'rock'
+    assert writes[-1]['EqBands'] == dw.EQ_PRESETS['rock']
+    assert writes[-1]['EqEnabled'] is True
+    assert writes[-1]['ClockSize'] == 180  # clamped ao teto 180
+    assert writes[-1]['WeatherCity'] == 'Campinas'
+    assert 'Ajustes aplicados' in out_cfg
+
+
+def test_wallpaper_music_library_track_and_playlist(monkeypatch, tmp_path):
+    """Biblioteca local resolve playlists e faixas, envia Playlist e playerctl open file://..."""
+    from minerva_voice import actions, desktop_widgets as dw
+
+    (tmp_path / 'Linkin Park').mkdir()
+    (tmp_path / 'Lo-Fi').mkdir()
+    track1 = tmp_path / 'Linkin Park' / 'Linkin Park - In The End.opus'
+    track2 = tmp_path / 'Lo-Fi' / 'Centz - Neon Noir.mp3'
+    track1.write_bytes(b'0')
+    track2.write_bytes(b'0')
+
+    calls: list[list[str]] = []
+    writes: list[dict] = []
+
+    monkeypatch.setattr(dw, 'get_music_folder', lambda: tmp_path)
+    monkeypatch.setattr(dw, 'read_wallpaper_config', lambda keys=None: {
+        'ShowPlayer': False, 'MusicPlaylist': 'Lo-Fi', 'MprisEnabled': True,
+        'MusicVolume': 60, 'Shuffle': True, 'RepeatCount': 0, 'EqEnabled': False, 'EqPreset': 'padrao',
+    })
+    monkeypatch.setattr(dw, 'write_wallpaper_config', lambda u: (writes.append(dict(u)), u)[1])
+    monkeypatch.setattr(dw.time, 'sleep', lambda _s: None)
+    monkeypatch.setattr(dw.shutil, 'which', lambda cmd: '/usr/bin/playerctl' if cmd == 'playerctl' else None)
+
+    def fake_run(cmd, **_kw):
+        calls.append(cmd)
+        if 'status' in cmd:
+            return type('R', (), {'returncode': 0, 'stdout': 'Paused\n', 'stderr': ''})()
+        return type('R', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+
+    monkeypatch.setattr(dw.subprocess, 'run', fake_run)
+
+    listed = dw.wallpaper_music('list', music_dir=tmp_path)
+    assert 'Linkin Park (1)' in listed and 'Lo-Fi (1)' in listed
+
+    played_pl = dw.wallpaper_music('play_playlist', playlist='linkin', music_dir=tmp_path)
+    assert 'Linkin Park' in played_pl
+    assert any(w.get('MusicPlaylist') == 'Linkin Park' and w.get('ShowPlayer') is True for w in writes)
+    assert ['playerctl', '-p', 'cambrith_wallpaper', 'play'] in calls
+
+    played_tr = dw.wallpaper_music('play_track', query='in the end', music_dir=tmp_path)
+    assert 'In The End' in played_tr
+    open_calls = [c for c in calls if 'open' in c]
+    assert open_calls and open_calls[-1][-1] == track1.as_uri()
+
+    vol_out = actions.run_tool('wallpaper_music', {'action': 'volume', 'volume': 45})
+    assert '45%' in vol_out
+    eq_out = actions.run_tool('wallpaper_music', {'action': 'eq', 'preset': 'graves'})
+    assert 'graves' in eq_out
+
+
+def test_ai_agents_status_with_computer_use(monkeypatch, tmp_path):
+    """ai_agents_status combina agentes.py com detecção real de Computer Use (cursor e MCP)."""
+    import json
+    from minerva_voice import actions, desktop_widgets as dw
+
+    # Config falsa do computer-use-linux
+    cu_cfg = tmp_path / 'agentes.json'
+    cu_cfg.write_text(json.dumps([
+        {'id': 'claude', 'nome': 'Claude', 'padroes': ['claude']},
+        {'id': 'antigravity', 'nome': 'Antigravity', 'padroes': ['antigravity']},
+        {'id': 'minerva', 'nome': 'Minerva', 'padroes': ['minerva', 'auren']},
+    ]), encoding='utf-8')
+    kcm = tmp_path / 'kcminputrc'
+    kcm.write_text('[Mouse]\ncursorTheme=cambrith-agente-claude\n', encoding='utf-8')
+
+    # Árvore falsa /proc com claude pai (100) -> computer-use-linux.bin (200) + indicator (300)
+    proc_root = tmp_path / 'proc'
+    for pid, ppid, comm, cmdline, env in [
+        (100, 1, 'claude', b'/usr/bin/claude\x00', b''),
+        (200, 100, 'computer-use-li', b'/opt/computer-use-linux.bin\x00mcp\x00', b'COMPUTER_USE_LINUX_AGENT_NAME=Claude\x00'),
+        (300, 1, 'computer-use-li', b'/opt/computer-use-linux-indicator\x00', b''),
+    ]:
+        pdir = proc_root / str(pid)
+        pdir.mkdir(parents=True)
+        (pdir / 'stat').write_text(f'{pid} ({comm}) S {ppid} 1 1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0\n')
+        (pdir / 'cmdline').write_bytes(cmdline)
+        (pdir / 'environ').write_bytes(env)
+
+    cu = dw.detect_computer_use(
+        proc_root=proc_root, kcminputrc=kcm, agents_cfg=cu_cfg,
+        runtime_dir=tmp_path, prev_cursor_path=tmp_path / 'missing-prev',
+    )
+    assert cu['active_now'] is True
+    assert cu['active_agent_id'] == 'claude'
+    assert cu['indicator_running'] is True
+    assert cu['mcp_counts'] == {'claude': 1}
+
+    fake_script = tmp_path / 'agentes.py'
+    fake_script.write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+    monkeypatch.setattr(dw, '_agentes_script', lambda: fake_script)
+
+    fake_payload = {
+        'ok': True,
+        'summary': {'working': 1, 'waiting': 1, 'idle': 2, 'sessions': 4, 'sessions_today': 7},
+        'agents': [
+            {
+                'id': 'claude', 'name': 'Claude', 'state': 'run', 'state_label': 'Editando arquivo',
+                'focus': 'Corrigindo shader', 'title': 'Hyprland', 'project': 'hypr3d',
+                'meta': 'Opus 5.5', 'count': 2, 'active_count': 1,
+            },
+            {
+                'id': 'antigravity', 'name': 'Antigravity', 'state': 'wait', 'state_label': 'Aguardando usuário',
+                'focus': 'Revisão de plano', 'title': 'Widgets KDE', 'project': 'minerva',
+                'meta': 'Gemini 4', 'count': 1, 'active_count': 0,
+            },
+        ],
+        'recent': [{'id': 'codex', 'name': 'Codex', 'title': 'Build test'}],
+    }
+    monkeypatch.setattr(
+        dw.subprocess, 'run',
+        lambda *a, **kw: type('R', (), {'returncode': 0, 'stdout': json.dumps(fake_payload), 'stderr': ''})(),
+    )
+    monkeypatch.setattr(dw, 'detect_computer_use', lambda: cu)
+
+    report = actions.run_tool('ai_agents_status', {'include_recent': True})
+    assert '1 trabalhando, 1 esperando resposta' in report
+    assert 'Claude está controlando o computador agora' in report
+    assert 'Claude [usando o computador agora]' in report
+    assert 'Antigravity' in report and 'esperando sua resposta' in report
+    assert 'Recentes: Codex: Build test.' in report
+
+    filtered = actions.run_tool('ai_agents_status', {'agent': 'antigravity'})
+    assert 'Antigravity' in filtered and 'Editando arquivo' not in filtered
+
+
+def test_mcp_and_live_expose_desktop_widget_tools():
+    """As 3 novas ferramentas estão em actions, Gemini Live (_PARALLEL_TOOLS/friendly) e minerva_os_mcp."""
+    import sys
+    from pathlib import Path
+    from minerva_voice import actions, live
+
+    names = {d['name'] for d in actions.TOOL_DECLARATIONS}
+    for tname in ('desktop_widgets', 'wallpaper_music', 'ai_agents_status'):
+        assert tname in names
+        assert tname in live._PARALLEL_TOOLS
+        decl = next(d for d in actions.TOOL_DECLARATIONS if d['name'] == tname)
+        # Gemini Live rejeita OBJECT sem properties
+        for pname, prop in (decl.get('parameters', {}).get('properties') or {}).items():
+            if prop.get('type') == 'OBJECT':
+                assert prop.get('properties'), f'{tname}.{pname} OBJECT sem properties'
+
+    assert 'widgets' in live.friendly('desktop_widgets', {'action': 'enable', 'widget': 'chuva'}).lower()
+    assert 'música' in live.friendly('wallpaper_music', {'action': 'play_track', 'query': 'Numb'}).lower()
+    assert 'claude' in live.friendly('ai_agents_status', {'agent': 'Claude'}).lower()
+
+    mcp_dir = str(Path(__file__).resolve().parents[2] / 'tools' / 'minerva-os-mcp')
+    if mcp_dir not in sys.path:
+        sys.path.insert(0, mcp_dir)
+    import minerva_os_mcp
+
+    mcp_names = {t['name'] for t in minerva_os_mcp.TOOLS}
+    for tname in ('desktop_widgets', 'wallpaper_music', 'ai_agents_status'):
+        assert tname in mcp_names
+        assert tname in minerva_os_mcp.HANDLERS
+
