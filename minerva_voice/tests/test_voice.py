@@ -1069,3 +1069,54 @@ def test_live_retries_transient_dns_error_before_giving_up(monkeypatch):
         assert 'listening' in states
 
     asyncio.run(go())
+
+
+def test_live_fresh_subprocess_has_no_websockets_attribute_error():
+    """Processo Python limpo não pode falhar com AttributeError em websockets.exceptions."""
+    import subprocess
+
+    code = (
+        "import asyncio, json\n"
+        "import websockets\n"
+        "from minerva_voice.live import GeminiLive\n"
+        "class D:\n"
+        "    class brain: briefing = ''\n"
+        "    def log(self, *a): pass\n"
+        "    def set_state(self, *a): pass\n"
+        "    def emit(self, *a): pass\n"
+        "class M:\n"
+        "    async def read(self): return None\n"
+        "class WS:\n"
+        "    async def __aenter__(self): return self\n"
+        "    async def __aexit__(self, *a): return False\n"
+        "    async def send(self, _): pass\n"
+        "    async def recv(self): return json.dumps({'setupComplete': {}})\n"
+        "    def __aiter__(self): return self\n"
+        "    async def __anext__(self): raise StopAsyncIteration\n"
+        "websockets.connect = lambda *a, **kw: WS()\n"
+        "asyncio.run(GeminiLive(D(), 'models/x', 'Kore', 'k', False).run(M()))\n"
+    )
+    res = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+
+def test_listen_live_error_message_uses_minerva_not_gemini(monkeypatch):
+    """Em falha do Gemini Live, o cartão mostra 'A Minerva está com problemas…' (sem 'O Gemini')."""
+    from minerva_voice import live as live_mod
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    monkeypatch.setattr(live_mod, 'run_live', lambda d, m, s, on_err: on_err('RuntimeError: falha'))
+
+    async def go():
+        d = VoiceDaemon(Settings(gemini_api_key='teste', wake=False), vad=FakeVAD())
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        events = []
+        d.emit = events.append
+        await d.listen()
+        await asyncio.sleep(0.05)
+        errs = [e['msg'] for e in events if e.get('t') == 'error']
+        assert errs and 'A Minerva está com problemas' in errs[0]
+        assert 'Gemini' not in errs[0]
+
+    asyncio.run(go())

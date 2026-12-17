@@ -332,11 +332,12 @@ class GeminiLive:
 
     async def run(self, mic) -> None:
         import websockets
+        from websockets.exceptions import WebSocketException
 
         t0 = time.monotonic()
         pre_frames: deque[np.ndarray] = deque(maxlen=120)
         pre_task = asyncio.create_task(self._prebuffer(mic, pre_frames))
-        transient = (OSError, TimeoutError, asyncio.TimeoutError, websockets.exceptions.WebSocketException)
+        transient = (OSError, TimeoutError, asyncio.TimeoutError, WebSocketException)
         try:
             for attempt, retry_wait in enumerate((0.5, 1.0, 0.0)):
                 connected = False

@@ -242,9 +242,9 @@ class VoiceDaemon:
             self.log('error', f'Gemini Live falhou ({msg}).')
             net_err = 'gaierror' in msg or 'Name resolution' in msg
             user_msg = (
-                'Sem conexão com a internet agora. Tente de novo em instantes.'
+                'A Minerva está sem conexão agora. Tente de novo em instantes.'
                 if net_err
-                else 'O Gemini não respondeu agora. Tente de novo em instantes.'
+                else 'A Minerva está com problemas no momento. Tente de novo em instantes.'
             )
             self.emit({'t': 'error', 'msg': user_msg})
             self.live_task = None
@@ -252,7 +252,7 @@ class VoiceDaemon:
             await (self.standby() if self.s.wake else self.pause())
 
         await self.mic.start()
-        self.set_state('starting', 'Conectando ao Gemini Live…')
+        self.set_state('starting', 'Conectando…')
         self.live_task = asyncio.create_task(run_live(self, self.mic, self.s, failed))
 
     async def _listen_unlocked(self, *, allow_no_mic: bool = False) -> None:
