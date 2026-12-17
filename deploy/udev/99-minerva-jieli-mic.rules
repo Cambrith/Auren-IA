@@ -1,0 +1,5 @@
+# Evita autosuspend no receptor USB do microfone sem fio (Jieli Technology) usado pela Minerva.
+# Instalação no sistema:
+#   sudo cp deploy/udev/99-minerva-jieli-mic.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=usb
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="4c4a", ATTR{idProduct}=="4155", ATTR{power/control}="on", ATTR{power/autosuspend}="-1"
