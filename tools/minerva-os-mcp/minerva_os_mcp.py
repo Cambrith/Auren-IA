@@ -160,7 +160,8 @@ from minerva_voice import actions as _actions  # noqa: E402
 
 _ACTION_TOOLS = (
     'open_app', 'close_app', 'list_open_apps', 'open_url', 'open_web_search',
-    'volume', 'lock_screen', 'desktop_widgets', 'wallpaper_music', 'ai_agents_status',
+    'volume', 'lock_screen', 'desktop_widgets', 'desktop_weather', 'wallpaper_music',
+    'ai_agents_status', 'abrir_local', 'rotina', 'kwin_windows', 'kde_settings',
 )
 TOOLS += [
     {'name': d['name'], 'description': d['description'], 'inputSchema': _actions.json_schema(d)}

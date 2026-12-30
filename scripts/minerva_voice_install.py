@@ -43,7 +43,7 @@ def install(python: Path, kde: bool, app_env: list[str] | None = None, always: b
     unit = unit.replace('@ROOT@', str(ROOT)).replace('@PYTHON@', str(python))
     if always:
         # sempre ligada: volta sozinha mesmo se sair "limpa", e espera o áudio do usuário existir
-        unit = unit.replace('Restart=no', 'Restart=always\nRestartSec=3')
+        unit = unit.replace('Restart=no', 'Restart=always\nRestartSec=3\nWatchdogSec=60s\nWatchdogSignal=SIGTERM')
         unit = unit.replace('After=pipewire-pulse.service', 'Wants=pipewire-pulse.service\nAfter=pipewire-pulse.service')
         unit += '\n[Install]\nWantedBy=graphical-session.target\n'
     UNIT.write_text(unit)

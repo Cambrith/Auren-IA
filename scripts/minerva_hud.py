@@ -1189,10 +1189,12 @@ class Hud(QWidget):
             shown = self.steps[-MAX_STEPS:]
             for i, step in enumerate(shown):
                 text = html.escape(fm.elidedText(step, Qt.TextElideMode.ElideRight, width))
-                if live and i == len(shown) - 1:
+                if step.startswith('Erro:'):
+                    rows.append(f"<span style='color:#ffad94'>{text}</span>")
+                elif live and i == len(shown) - 1:
                     rows.append(f"<span style='color:{ACCENT}'>•</span>&nbsp;&nbsp;<span style='color:#cbd5e1'>{text}</span>")
                 else:
-                    rows.append(f"<span style='color:#5eead4'>✓</span>&nbsp;&nbsp;{text}")
+                    rows.append(f"<span style='color:#5eead4'>·</span>&nbsp;&nbsp;{text}")
             self.steps_lbl.setText("<div style='line-height:150%'>" + '<br>'.join(rows) + '</div>')
             self.steps_lbl.show()
         else:
@@ -1289,6 +1291,8 @@ class Hud(QWidget):
         elif t == 'bye':  # "desligue": encerra na hora, sem deixar o cartão na tela
             self.reply, self.steps = '', []
             self._fold()
+        elif t == 'action_error':
+            self._add_step(str(ev.get('msg') or 'Ação não confirmada'))
         elif t == 'error':
             self._show_answer(ev.get('msg') or 'Desculpe, Mestre, não consegui agora. Pode repetir?')
 

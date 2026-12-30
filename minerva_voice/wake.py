@@ -25,10 +25,16 @@ from minerva_voice.audio import MIC_RATE
 
 # Variações que o Whisper costuma escrever para "Minerva".
 _KNOWN = {
-    'minerva', 'minerba', 'menerva', 'minerv', 'minerval', 'minelva', 'miniva',
-    'mineva', 'minheva', 'minerve', 'minervas',
+    'minerva', 'minerba', 'menerva', 'minerv', 'minelva', 'miniva',
+    'mineva', 'minerve', 'minervas',
 }
-_LEADING = {'ei', 'ey', 'hey', 'oi', 'ok', 'okay', 'o', 'a', 'e', 'alo', 'ola'}
+_NOT_NAME = {
+    'minera', 'minerar', 'mineral', 'minerais', 'minerau', 'mineira', 'mineiro', 'minerio',
+    'menina', 'menino', 'minuto', 'minutos', 'minha', 'minhas', 'nirvana', 'ninguem',
+    'nervo', 'nervosa', 'nervoso', 'enerva', 'enervar', 'meenerva',
+    'conserva', 'reserva', 'observa', 'preserva', 'conversa',
+}
+_LEADING = {'ei', 'ey', 'hey', 'oi', 'ok', 'okay', 'o', 'a', 'e', 'em', 'eh', 'alo', 'ola', 'vem'}
 MAX_WAKE_AUDIO_S = 2.4  # o nome vem no começo: só os primeiros segundos de cada fala são analisados
 _OFF_BLOCKED_OBJECTS = {
     'computador', 'pc', 'sistema', 'notebook', 'maquina', 'tela', 'som', 'audio', 'musica',
@@ -60,18 +66,22 @@ def _norm(text: str) -> list[str]:
     return re.findall(r"[a-z]+", text)
 
 
-def _is_name(word: str, words: tuple[str, ...], cutoff: float = 0.84) -> bool:
+def _is_name(word: str, words: tuple[str, ...], cutoff: float = 0.86) -> bool:
+    if word in _NOT_NAME:
+        return False
     if word in _KNOWN or any(word == w for w in words):
         return True
     if word.startswith('a') and word[1:] in _KNOWN:  # "Aminerva" (artigo grudado)
         return True
+    if len(word) < 6 or not (word.startswith('m') or word.startswith('am')):
+        return False
     return any(difflib.SequenceMatcher(None, word, w).ratio() >= cutoff for w in words)
 
 
 def _lead_ok(tokens: list[str]) -> bool:
-    """O que vem antes do nome só pode ser chamamento curto ("ei", "ok", "oi"…), do jeito que o
-    Whisper escreve: "Em Minerva", "Vem Minerva", "O que é Minerva" (= "Ok Minerva")."""
-    return all(t in _LEADING or len(t) <= 3 for t in tokens)
+    """O que vem antes do nome só pode ser chamamento curto da whitelist vocativa ("ei", "ok", "oi"…)
+    ou o caso clássico de "Ok Minerva" transcrito como "O que é Minerva"."""
+    return tokens == ['o', 'que', 'e'] or (len(tokens) <= 2 and all(t in _LEADING for t in tokens))
 
 
 def match(text: str, words: tuple[str, ...] = ('minerva',)) -> tuple[bool, str]:
@@ -79,13 +89,21 @@ def match(text: str, words: tuple[str, ...] = ('minerva',)) -> tuple[bool, str]:
     tokens = _norm(text)
     raw = re.split(r'\s+', text.strip())
     for i, tok in enumerate(tokens[:4]):
-        if not _lead_ok(tokens[:i]):
+        prefix = tokens[:i]
+        if not _lead_ok(prefix):
+            if prefix == ['o', 'que']:
+                continue
             break
         span = 0
         if _is_name(tok, words):
             span = 1
-        elif i + 1 < len(tokens) and _is_name(tok + tokens[i + 1], words, 0.8):
-            span = 2  # nome partido em duas palavras: "Mi nerva", "Me enerva"
+        elif (
+            i + 1 < len(tokens)
+            and tok not in _NOT_NAME
+            and tokens[i + 1] not in _NOT_NAME
+            and _is_name(tok + tokens[i + 1], words, 0.88)
+        ):
+            span = 2  # nome partido em duas palavras: "Mi nerva"
         if span:
             # recupera o resto com a pontuação original, a partir da palavra seguinte ao nome
             rest = ' '.join(raw[i + span:]).lstrip(' ,.!?;:-') if len(raw) > i + span else ''
@@ -172,7 +190,11 @@ class WakeDetector:
                 condition_on_previous_text=False,
                 hotwords='Minerva' if hint else None,  # a dica ajuda a ouvir o nome, mas também o inventa
             )
-            return ' '.join(s.text for s in segments).strip()
+            return ' '.join(
+                s.text
+                for s in segments
+                if getattr(s, 'no_speech_prob', 0.0) < 0.70 and getattr(s, 'avg_logprob', 0.0) >= -1.35
+            ).strip()
 
     def check(
         self, audio: np.ndarray, max_s: float = MAX_WAKE_AUDIO_S, *, strict_verify: bool | None = None
@@ -205,15 +227,35 @@ class FastSpotter:
     "Minerva" enquanto o nome ainda está sendo falado, sem esperar a fala acabar.
 
     Duas gramáticas fechadas rodam juntas:
-    - rígida: o nome disputa com palavras parecidas ("menina", "minuto"…); quando ainda assim
-      dá "minerva", é ela (0 alarmes falsos nos testes) → o orbe abre na hora;
-    - solta: só "minerva" contra o resto; pega quase tudo, mas também parecidas → só serve de
-      gatilho para o Whisper conferir imediatamente.
+    - rígida: o nome disputa com ~40 distratores fonéticos reais do português; exige
+      estabilidade por quadros consecutivos ou confiança/duração válida em `Result()`;
+    - solta: só "minerva" contra o resto; pega quase tudo, mas só serve de gatilho 'weak' para
+      conferência do VoicePrint + Whisper.
     """
 
-    STRICT = ['minerva', 'ei', 'oi', 'ok', 'menina', 'mineração', 'minuto', 'ninguém', 'vem', 'venha', '[unk]']
+    STRICT = [
+        'minerva', 'ei', 'oi', 'ok',
+        'menina', 'menino', 'mineral', 'mineração', 'minério', 'mineiro', 'mineira',
+        'minuto', 'minutos', 'minha', 'minhas', 'mínimo', 'ministro', 'miranda',
+        'mídia', 'milênio', 'milhão',
+        'nirvana', 'ninguém', 'nervoso', 'nervosa', 'enerva',
+        'reserva', 'observa', 'preserva', 'conversa', 'inverso', 'universo', 'inverno', 'interno',
+        'moderno', 'governo', 'melhoria', 'maneira', 'melhor', 'primeiro', 'vem', 'venha',
+        '[unk]',
+    ]
     LOOSE = ['minerva', '[unk]']
-    CONFUSABLES = {'menina', 'mineração', 'minuto', 'ninguém', 'vem', 'venha'}
+    CONFUSABLES = {
+        'menina', 'menino', 'mineral', 'mineração', 'minério', 'mineiro', 'mineira',
+        'minuto', 'minutos', 'minha', 'minhas', 'mínimo', 'ministro', 'miranda',
+        'mídia', 'milênio', 'milhão',
+        'nirvana', 'ninguém', 'nervoso', 'nervosa', 'enerva',
+        'reserva', 'observa', 'preserva', 'conversa', 'inverso', 'universo', 'inverno', 'interno',
+        'moderno', 'governo', 'melhoria', 'maneira', 'melhor', 'primeiro', 'vem', 'venha',
+    }
+    STRICT_STABLE_FRAMES = 2
+    STRICT_MIN_CONF = 0.58
+    STRICT_MIN_DUR_S = 0.25
+    STRICT_MAX_DUR_S = 1.20
 
     def __init__(self, model_dir: Path = VOSK_MODEL) -> None:
         import vosk
@@ -226,7 +268,9 @@ class FastSpotter:
         self._agc = FrameAGC()
         self._strict_fired = False
         self._loose_fired = False
+        self._strict_streak = 0
         self.saw_confusable = False
+        self.saw_lead = False
 
     @classmethod
     def create(cls) -> 'FastSpotter | None':
@@ -237,15 +281,18 @@ class FastSpotter:
             return None
 
     def _rec(self, words: list[str]):
-        return self._vosk.KaldiRecognizer(self._model, MIC_RATE, json.dumps(words, ensure_ascii=False))
+        rec = self._vosk.KaldiRecognizer(self._model, MIC_RATE, json.dumps(words, ensure_ascii=False))
+        if hasattr(rec, 'SetWords'):
+            rec.SetWords(True)
+        return rec
 
     @staticmethod
-    def _name_first(text: str) -> bool:
+    def _name_first(text: str, allow_unk_lead: bool = False) -> bool:
         lead = 0
         for word in text.split()[:3]:
             if word == 'minerva':
                 return True
-            if word in _SPOT_LEAD or (word == '[unk]' and lead == 0):
+            if word in _SPOT_LEAD or (allow_unk_lead and word == '[unk]' and lead == 0):
                 lead += 1
                 continue
             return False
@@ -256,26 +303,68 @@ class FastSpotter:
         if 'minerva' not in tokens and any(t in self.CONFUSABLES for t in tokens):
             self.saw_confusable = True
 
-    def _heard(self, rec, pcm: bytes, track_confusable: bool = False) -> bool:
+    def _check_word_result(self, payload: dict) -> str:
+        text = payload.get('text', '')
+        if not self._name_first(text, allow_unk_lead=False):
+            return ''
+        tokens = text.split()
+        if tokens and tokens[0] in _SPOT_LEAD:
+            self.saw_lead = True
+        res = payload.get('result')
+        if not res:
+            return 'strong'
+        for item in res[:2]:
+            if item.get('word') == 'minerva':
+                dur = float(item.get('end', 0.0)) - float(item.get('start', 0.0))
+                conf = float(item.get('conf', 0.0))
+                if self.STRICT_MIN_DUR_S <= dur <= self.STRICT_MAX_DUR_S:
+                    if conf >= self.STRICT_MIN_CONF:
+                        return 'strong'
+                    if conf >= 0.40:
+                        return 'weak'
+                return ''
+        return ''
+
+    def _heard(self, rec, pcm: bytes, track_confusable: bool = False, allow_unk_lead: bool = False) -> bool:
         done = rec.AcceptWaveform(pcm)
         text = json.loads(rec.Result())['text'] if done else json.loads(rec.PartialResult())['partial']
         if track_confusable:
             self._note_confusable(text)
-        return self._name_first(text)
+        return self._name_first(text, allow_unk_lead=allow_unk_lead)
 
     def push(self, frame: np.ndarray) -> str:
         """'strong' (é ela), 'weak' (talvez: confira já) ou '' — weak nunca bloqueia strong."""
         agc = getattr(self, '_agc', None)
         scaled = agc.apply(frame) if agc is not None else frame
         pcm = (np.clip(scaled, -1, 1) * 32767).astype('<i2').tobytes()
-        strong = False
+        strict_res = ''
         if not self._strict_fired:
-            strong = self._heard(self._strict, pcm, track_confusable=True)
-        if strong:
+            if self._strict.AcceptWaveform(pcm):
+                payload = json.loads(self._strict.Result())
+                self._note_confusable(payload.get('text', ''))
+                self._strict_streak = 0
+                strict_res = self._check_word_result(payload)
+            else:
+                partial = json.loads(self._strict.PartialResult()).get('partial', '')
+                self._note_confusable(partial)
+                if self._name_first(partial, allow_unk_lead=False):
+                    tokens = partial.split()
+                    if tokens and tokens[0] in _SPOT_LEAD:
+                        self.saw_lead = True
+                    self._strict_streak = getattr(self, '_strict_streak', 0) + 1
+                    if self._strict_streak >= self.STRICT_STABLE_FRAMES:
+                        strict_res = 'strong'
+                else:
+                    self._strict_streak = 0
+        if strict_res == 'strong':
             self._strict_fired = True
             self._loose_fired = True
+            self.saw_confusable = False
             return 'strong'
-        if not self._loose_fired and self._heard(self._loose, pcm):
+        if strict_res == 'weak' and not self._loose_fired:
+            self._loose_fired = True
+            return 'weak'
+        if not self._loose_fired and self._heard(self._loose, pcm, allow_unk_lead=True):
             self._loose_fired = True
             return 'weak'
         return ''
@@ -283,15 +372,20 @@ class FastSpotter:
     def finish(self) -> str:
         """Fecha a fala atual no Kaldi para capturar o nome caso o último frame não tenha fechado."""
         if not self._strict_fired:
-            strict_text = json.loads(self._strict.FinalResult()).get('text', '')
-            self._note_confusable(strict_text)
-            if self._name_first(strict_text):
+            payload = json.loads(self._strict.FinalResult())
+            self._note_confusable(payload.get('text', ''))
+            res = self._check_word_result(payload)
+            if res == 'strong':
                 self._strict_fired = True
                 self._loose_fired = True
+                self.saw_confusable = False
                 return 'strong'
+            if res == 'weak' and not self._loose_fired:
+                self._loose_fired = True
+                return 'weak'
         if not self._loose_fired:
             loose_text = json.loads(self._loose.FinalResult()).get('text', '')
-            if self._name_first(loose_text):
+            if self._name_first(loose_text, allow_unk_lead=True):
                 self._loose_fired = True
                 return 'weak'
         return ''
@@ -302,7 +396,9 @@ class FastSpotter:
         self._loose.Reset()
         self._strict_fired = False
         self._loose_fired = False
+        self._strict_streak = 0
         self.saw_confusable = False
+        self.saw_lead = False
         agc = getattr(self, '_agc', None)
         if agc is not None:
             agc.reset()

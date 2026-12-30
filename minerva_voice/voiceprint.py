@@ -83,24 +83,48 @@ def _load(path: Path) -> np.ndarray:
         return np.frombuffer(w.readframes(w.getnframes()), '<i2').astype(np.float32) / 32768
 
 
+def _signature(mfcc: np.ndarray) -> np.ndarray:
+    # Doze intervalos preservam a ordem das sílabas independentemente da duração.
+    frames = mfcc[:72, :13]
+    if len(frames) < 24:
+        return np.zeros(156)
+    v = np.concatenate([part.mean(axis=0) for part in np.array_split(frames, 12)])
+    return v / max(float(np.linalg.norm(v)), 1e-6)
+
+
 class VoicePrint:
     def __init__(self, names: list[np.ndarray], others: list[np.ndarray]) -> None:
         self.templates = [features(a) for a in names]
         own = [self._score(features(a[: int(HEAD_S * MIC_RATE)]), skip=i) for i, a in enumerate(names)]
         alien = [self.score(a) for a in others]
+        self.keyword_weights = None
+        if len(names) >= 6 and len(others) >= 4:
+            # Regressão ridge local. Os pedidos não participam do treino.
+            x = np.stack([_signature(f) for f in self.templates + [features(a) for a in others]])
+            y = np.r_[np.ones(len(names)), -np.ones(len(others))]
+            self.keyword_weights = x.T @ np.linalg.solve(x @ x.T + 0.25 * np.eye(len(x)), y)
         self.own = own
         self.closest_other = min(alien) if alien else float('inf')
         # aceita direto só bem abaixo do não-nome mais parecido; instantâneo, mais abaixo ainda
         if alien:
             self.accept = self.closest_other - 0.08
             self.instant = self.closest_other - 0.25
+            # Para dupla confirmação (quando o Vosk 'strong' já descartou todas as confusáveis):
+            # cobre variações naturais da voz do Mestre (~2.80–3.18) ficando bem abaixo da fala casual (3.38–4.16).
+            self.strong_accept = min(self.closest_other + 0.18, self.accept * 1.10)
         else:  # sem frases sem o nome gravadas: só aceita o que for tão parecido quanto os moldes entre si
             self.accept = float(np.median(own))
             self.instant = float(np.min(own))
+            self.strong_accept = self.accept
 
     def _score(self, cand: np.ndarray, skip: int | None = None) -> float:
         ds = sorted(distance(t, cand) for i, t in enumerate(self.templates) if i != skip)
         return float(np.mean(ds[:3])) if ds else float('inf')
+
+    def keyword_margin(self, audio: np.ndarray) -> float:
+        if self.keyword_weights is None:
+            return 0.0
+        return float(_signature(features(audio[:int(HEAD_S * MIC_RATE)])) @ self.keyword_weights)
 
     def score(self, audio: np.ndarray) -> float:
         """Distância do começo da fala até o jeito do Mestre dizer "Minerva" (menor = mais parecido)."""

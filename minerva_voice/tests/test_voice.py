@@ -671,14 +671,18 @@ def test_fast_spotter_weak_does_not_block_strong():
             self.resets += 1
 
     spot = FastSpotter.__new__(FastSpotter)
-    spot._strict = FakeRec(['', 'minerva'], final='minerva')
-    spot._loose = FakeRec(['minerva', 'minerva'], final='minerva')
+    spot._strict = FakeRec(['', 'minerva', 'minerva'], final='minerva')
+    spot._loose = FakeRec(['minerva', 'minerva', 'minerva'], final='minerva')
     spot._strict_fired = False
     spot._loose_fired = False
+    spot._strict_streak = 0
+    spot.saw_confusable = False
+    spot.saw_lead = False
 
     frame = np.zeros(FRAME, dtype=np.float32)
     assert spot.push(frame) == 'weak'
-    assert spot.push(frame) == 'strong'
+    assert spot.push(frame) == ''  # 1/2 parcial consecutivo ainda não é 'strong'
+    assert spot.push(frame) == 'strong'  # 2/2 estável dispara 'strong'
     assert spot.push(frame) == ''
 
     # Também testa finish() no fim da fala quando o último quadro não fechou o parcial.
@@ -1892,7 +1896,7 @@ def test_mcp_and_live_expose_desktop_widget_tools():
     from minerva_voice import actions, live
 
     names = {d['name'] for d in actions.TOOL_DECLARATIONS}
-    for tname in ('desktop_widgets', 'wallpaper_music', 'ai_agents_status'):
+    for tname in ('desktop_widgets', 'desktop_weather', 'wallpaper_music', 'ai_agents_status'):
         assert tname in names
         assert tname in live._PARALLEL_TOOLS
         decl = next(d for d in actions.TOOL_DECLARATIONS if d['name'] == tname)
@@ -1904,6 +1908,7 @@ def test_mcp_and_live_expose_desktop_widget_tools():
     assert 'widgets' in live.friendly('desktop_widgets', {'action': 'enable', 'widget': 'chuva'}).lower()
     assert 'música' in live.friendly('wallpaper_music', {'action': 'play_track', 'query': 'Numb'}).lower()
     assert 'claude' in live.friendly('ai_agents_status', {'agent': 'Claude'}).lower()
+    assert 'tempo' in live.friendly('desktop_weather', {'action': 'status'}).lower()
 
     mcp_dir = str(Path(__file__).resolve().parents[2] / 'tools' / 'minerva-os-mcp')
     if mcp_dir not in sys.path:
@@ -1911,9 +1916,70 @@ def test_mcp_and_live_expose_desktop_widget_tools():
     import minerva_os_mcp
 
     mcp_names = {t['name'] for t in minerva_os_mcp.TOOLS}
-    for tname in ('desktop_widgets', 'wallpaper_music', 'ai_agents_status'):
+    for tname in ('desktop_widgets', 'desktop_weather', 'wallpaper_music', 'ai_agents_status'):
         assert tname in mcp_names
         assert tname in minerva_os_mcp.HANDLERS
+
+
+def test_desktop_weather_reads_snapshot_provider_and_switches_provider(monkeypatch, tmp_path):
+    """desktop_weather lê snapshot ao vivo (provedor, votos, alertas INMET) e troca provedor no Plasma."""
+    import json
+    import time
+    from minerva_voice import actions, desktop_widgets as dw
+
+    snap = tmp_path / 'clima_atual.json'
+    cache = tmp_path / 'clima.json'
+    snap.write_text(json.dumps({
+        'ok': True, 'v': 5, 'cidade': 'Petrópolis, Rio de Janeiro', 'provider_id': 'consenso',
+        'fonte': 'Consenso (ECMWF IFS · Open-Meteo · MET Norway)',
+        'temp': 19, 'feels_like': 21, 'humidity': 98, 'dew_point': 19,
+        'wind_kmh': 7, 'wind_gusts_kmh': 16, 'wind_dir_cardinal': 'SE',
+        'pressure_hpa': 1014, 'cloud_cover': 100, 'uv_text': '2 · Baixo',
+        'aqi_eu': 35, 'aqi_label': 'Razoável', 'pm2_5': 4.4,
+        'sun_label': 'Pôr do sol', 'sun_time': '18:34',
+        'rain_headline': 'Chuva fraca · 0,4 mm/h', 'rain_detail': 'Deve seguir pelas próximas 2h · acumulado hoje 25 mm',
+        'rain_confidence': 'Alta', 'rain_votes': {'agree': 3, 'total': 3, 'label': '3/3 fontes'},
+        'precip_today': '25 mm', 'today_min': 17, 'today_max': 22,
+        'sources_used': [
+            {'id': 'ecmwf', 'name': 'ECMWF IFS', 'temp': 19.3, 'precip_mmh': 0.44, 'raining': True, 'desc': 'Chuva'},
+            {'id': 'metno', 'name': 'MET Norway', 'temp': 19.7, 'precip_mmh': 1.2, 'raining': True, 'desc': 'Chuva forte'},
+        ],
+        'minutely_15': [{'hora': '14:45', 'mm': 0.4}, {'hora': '15:00', 'mm': 0.3}],
+        'alerts': [{'title': 'Tempestade', 'severity': 'Perigo', 'level': 2, 'until': '23:59'}],
+        'hourly': [{'hora': '15h', 'temp': 19, 'prob': 95}],
+        'daily': [{'dia': 'Sex', 'min': 18, 'max': 27, 'prob': 98, 'desc': 'Chuva'}],
+        'updated_at': '14:50', 'ts': round(time.time()),
+    }, ensure_ascii=False), encoding='utf-8')
+
+    monkeypatch.setattr(dw, 'WEATHER_CURRENT_FILE', snap)
+    monkeypatch.setattr(dw, 'WEATHER_CACHE_FILE', cache)
+    cfg = {'WeatherCity': 'Petrópolis, Rio de Janeiro', 'WeatherProvider': 'consenso', 'WeatherRefreshMin': 15, 'WeatherShowAlerts': True, 'ClockShowWeather': True}
+    monkeypatch.setattr(dw, 'read_wallpaper_config', lambda keys=None: {k: cfg.get(k) for k in (keys or cfg)})
+    writes = []
+    monkeypatch.setattr(dw, 'write_wallpaper_config', lambda upd: (cfg.update(upd), writes.append(upd), upd)[-1])
+    monkeypatch.setattr(dw, '_run_sistema_clima', lambda city, prov, force=False, include_alerts=True, ttl_sec=900: {
+        'ok': True, 'v': 5, 'cidade': city, 'provider_id': prov, 'fonte': dw.WEATHER_PROVIDERS[prov],
+        'temp': 20, 'feels_like': 22, 'humidity': 95, 'dew_point': 19, 'wind_kmh': 8, 'wind_gusts_kmh': 14,
+        'wind_dir_cardinal': 'S', 'pressure_hpa': 1014, 'cloud_cover': 90, 'uv_text': '2 · Baixo',
+        'aqi_eu': 0, 'aqi_label': '', 'pm2_5': 0, 'sun_label': 'Pôr do sol', 'sun_time': '18:34',
+        'rain_headline': 'Chuva fraca', 'rain_detail': 'Chuva nas próximas horas', 'rain_confidence': 'Alta',
+        'rain_votes': {}, 'precip_today': '12 mm', 'today_min': 17, 'today_max': 22,
+        'sources_used': [], 'minutely_15': [], 'alerts': [], 'hourly': [], 'daily': [], 'updated_at': '14:52',
+    })
+
+    report = actions.run_tool('desktop_weather', {'action': 'status'})
+    assert 'Petrópolis, Rio de Janeiro' in report
+    assert 'Consenso (ECMWF IFS · Open-Meteo · MET Norway)' in report
+    assert '3/3 fontes' in report
+    assert 'Alertas oficiais INMET: Tempestade (Perigo até 23:59)' in report
+    assert 'Qualidade do ar: 35 (Razoável' in report
+
+    provs = actions.run_tool('desktop_weather', {'action': 'providers'})
+    assert 'consenso:' in provs and '(ativo agora)' in provs
+
+    switched = actions.run_tool('desktop_weather', {'action': 'set_provider', 'provider': 'yr.no'})
+    assert writes[-1] == {'WeatherProvider': 'metno'}
+    assert 'MET Norway (Yr.no)' in switched
 
 
 def test_is_off_command_ptbr_variants_and_safety():
@@ -2097,4 +2163,713 @@ def test_closing_chime_waveform_and_standby_plays_chime_from_active():
 
     asyncio.run(go())
 
+
+def test_wake_match_blocks_false_positives_and_loose_leads():
+    """Palavras parecidas e falas soltas antes do nome são rejeitadas; chamamentos reais continuam aceitos."""
+    from minerva_voice.wake import match
+
+    for false_phrase in (
+        'minera',
+        'mineral',
+        'me enerva muito isso',
+        'que não dá Minerva',
+        'mas eu vi Minerva',
+        'conversa',
+        'reserva agora',
+        'eu estava falando da Minerva ontem',
+    ):
+        assert match(false_phrase)[0] is False, false_phrase
+
+    assert match('Minerva') == (True, '')
+    assert match('Ei Minerva, abre o navegador') == (True, 'abre o navegador')
+    assert match('O que é Minerva, que horas são?') == (True, 'que horas são?')
+    assert match('Mi nerva, pausa') == (True, 'pausa')
+    assert match('Aminerva, toca música') == (True, 'toca música')
+
+
+def test_fast_spotter_requires_stability_confidence_and_no_unk_lead():
+    """Exige estabilidade em parciais, recusa [unk] antes do nome e valida conf/duração no Result."""
+    import json
+    from minerva_voice.wake import FastSpotter
+
+    class Rec:
+        def __init__(self, steps, final=None):
+            self.steps = list(steps)
+            self.final = final or {'text': ''}
+
+        def AcceptWaveform(self, _pcm):
+            return bool(self.steps and self.steps[0][0] == 'res')
+
+        def PartialResult(self):
+            kind, val = self.steps.pop(0) if self.steps else ('par', '')
+            return json.dumps({'partial': val})
+
+        def Result(self):
+            kind, val = self.steps.pop(0)
+            return json.dumps(val)
+
+        def FinalResult(self):
+            return json.dumps(self.final)
+
+        def Reset(self):
+            pass
+
+    def make_spot(strict_steps, final=None):
+        spot = FastSpotter.__new__(FastSpotter)
+        spot._strict = Rec(strict_steps, final=final)
+        spot._loose = Rec([])
+        spot._strict_fired = False
+        spot._loose_fired = False
+        spot._strict_streak = 0
+        spot.saw_confusable = False
+        spot.saw_lead = False
+        return spot
+
+    frame = np.zeros(FRAME, dtype=np.float32)
+
+    # 1) 1 parcial isolado + mudança para 'minha': não dispara 'strong'
+    s1 = make_spot([('par', 'minerva'), ('par', 'minha')])
+    assert [s1.push(frame) for _ in range(2)] == ['', '']
+
+    # 2) '[unk] minerva' em STRICT é recusado
+    s2 = make_spot([('par', '[unk] minerva'), ('par', '[unk] minerva')])
+    assert [s2.push(frame) for _ in range(2)] == ['', '']
+
+    # 3) Result com conf < 0.58 (>= 0.40) rebaixa para 'weak'
+    s3 = make_spot([('res', {'text': 'minerva', 'result': [{'word': 'minerva', 'conf': 0.48, 'start': 0.1, 'end': 0.65}]})])
+    assert s3.push(frame) == 'weak'
+
+    # 4) Result com duração muito curta (0.12 s) é ignorado
+    s4 = make_spot([('res', {'text': 'minerva', 'result': [{'word': 'minerva', 'conf': 0.99, 'start': 0.1, 'end': 0.22}]})])
+    assert s4.push(frame) == ''
+
+    # 5) Result com conf >= 0.58 e duração 0.55 s dispara 'strong'
+    s5 = make_spot([('res', {'text': 'minerva', 'result': [{'word': 'minerva', 'conf': 0.92, 'start': 0.1, 'end': 0.65}]})])
+    assert s5.push(frame) == 'strong'
+
+    # 6) Parcial transitório de confusável ('minha') seguido de 2 parciais estáveis 'minerva'
+    # dispara 'strong' e limpa saw_confusable; já uma fala que fica em 'minha' preserva saw_confusable.
+    s6 = make_spot([('par', 'minha'), ('par', 'minerva'), ('par', 'minerva')])
+    assert [s6.push(frame) for _ in range(3)] == ['', '', 'strong']
+    assert s6.saw_confusable is False
+
+    s7 = make_spot([('par', 'minha'), ('res', {'text': 'minha', 'result': []})])
+    assert [s7.push(frame) for _ in range(2)] == ['', '']
+    assert s7.saw_confusable is True
+
+
+def test_daemon_gates_vosk_strong_with_voiceprint():
+    """Vosk 'strong' passa pelo VoicePrint: rejeita voz fora do perfil, aprova voz do Mestre,
+    e usa Whisper estrito na faixa limítrofe."""
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    class SpotStrong:
+        def __init__(self):
+            self.n = 0
+            self.saw_confusable = False
+            self.saw_lead = False
+
+        def reset(self):
+            self.n = 0
+
+        def push(self, _f):
+            self.n += 1
+            return 'strong' if self.n == 10 else ''
+
+        def finish(self):
+            return ''
+
+    async def run_case(vp_score, whisper_ok):
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True), vad=FakeVAD())
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.spotter = SpotStrong()
+        whisper_calls = []
+
+        class VP:
+            accept = 2.94
+            instant = 2.77
+            strong_accept = 3.20
+
+            def score(self, _a):
+                return vp_score
+
+        class Det:
+            voiceprint = VP()
+
+            def check(self, _a, max_s=2.4, *, strict_verify=None):
+                whisper_calls.append(strict_verify)
+                return (True, '', 'Minerva') if whisper_ok else (False, '', 'outra coisa')
+
+        d.detector = Det()
+        woke = []
+
+        async def fake_wake(request='', audio=None, announced=False):
+            woke.append(announced)
+
+        d.wake = fake_wake
+        d._announce_wake = lambda heard: None
+        await d.mic.start()
+        for p in [0.9] * 14 + [0.0] * 26:
+            d.mic.queue.put_nowait(np.full(FRAME, p, np.float32))
+        loop_t = asyncio.create_task(d._wake_loop())
+        d.wake_task = loop_t
+        await asyncio.sleep(0.12)
+        if not loop_t.done():
+            loop_t.cancel()
+            try:
+                await loop_t
+            except asyncio.CancelledError:
+                pass
+        return woke, whisper_calls
+
+    # Perfil distante e sinal forte exigem confirmação independente do nome.
+    for confirmed in (True, False):
+        woke1, w1 = asyncio.run(run_case(3.80, confirmed))
+        assert woke1 == ([True] if confirmed else []) and w1 == [True]
+
+    # Caso 2: voz dentro do perfil (2.20 e 3.05 < strong_accept=3.20) -> acorda na hora sem Whisper
+    for own_score in (2.20, 3.05):
+        woke2, w2 = asyncio.run(run_case(own_score, False))
+        assert woke2 == [True] and w2 == []
+
+    # Caso 3: faixa limítrofe (3.28 entre strong_accept=3.20 e 3.38) -> chama Whisper e só acorda se confirmar
+    woke3_no, w3_no = asyncio.run(run_case(3.28, False))
+    assert woke3_no == [] and w3_no == [None]
+    woke3_yes, w3_yes = asyncio.run(run_case(3.28, True))
+    assert woke3_yes == [True] and w3_yes == [None]
+
+
+def test_daemon_never_wakes_on_weak_without_strict_whisper():
+    """Sinal 'weak' nunca acorda apenas via VoicePrint (sem vp.instant); exige Whisper (strict se saw_confusable)."""
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    class SpotWeak:
+        def __init__(self, confusable=False):
+            self.n = 0
+            self.saw_confusable = confusable
+            self.saw_lead = False
+
+        def reset(self):
+            self.n = 0
+
+        def push(self, _f):
+            self.n += 1
+            return 'weak' if self.n == 10 else ''
+
+        def finish(self):
+            return ''
+
+    async def go(whisper_ok, confusable=False):
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True), vad=FakeVAD())
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.spotter = SpotWeak(confusable=confusable)
+        whisper_calls = []
+
+        class VP:
+            accept = 2.94
+            instant = 2.77
+            strong_accept = 3.20
+
+            def score(self, _a):
+                return 1.20  # bem abaixo do antigo vp.instant
+
+        class Det:
+            voiceprint = VP()
+
+            def check(self, _a, max_s=2.4, *, strict_verify=None):
+                whisper_calls.append(strict_verify)
+                return (True, '', 'Minerva') if whisper_ok else (False, '', 'Menina')
+
+        d.detector = Det()
+        woke = []
+
+        async def fake_wake(request='', audio=None, announced=False):
+            woke.append(announced)
+
+        d.wake = fake_wake
+        d._announce_wake = lambda heard: None
+        await d.mic.start()
+        for p in [0.9] * 14 + [0.0] * 26:
+            d.mic.queue.put_nowait(np.full(FRAME, p, np.float32))
+        loop_t = asyncio.create_task(d._wake_loop())
+        d.wake_task = loop_t
+        await asyncio.sleep(0.12)
+        if not loop_t.done():
+            loop_t.cancel()
+            try:
+                await loop_t
+            except asyncio.CancelledError:
+                pass
+        return woke, whisper_calls
+
+    woke_no, calls_no = asyncio.run(go(False, confusable=False))
+    assert woke_no == [] and calls_no == [None]
+    woke_yes, calls_yes = asyncio.run(go(True, confusable=False))
+    assert woke_yes == [True] and calls_yes == [None]
+    woke_conf, calls_conf = asyncio.run(go(False, confusable=True))
+    assert woke_conf == [] and calls_conf == [True]
+
+
+def test_wake_detector_filters_high_no_speech_prob_hallucinations():
+    """Segmentos do Whisper com no_speech_prob alto ou avg_logprob muito baixo são descartados."""
+    from types import SimpleNamespace
+    from minerva_voice.wake import WakeDetector
+
+    det = WakeDetector()
+    fake_segs = [
+        SimpleNamespace(text='Minerva', no_speech_prob=0.82, avg_logprob=-0.4),
+        SimpleNamespace(text='Minerva', no_speech_prob=0.12, avg_logprob=-1.60),
+    ]
+    det._model = SimpleNamespace(transcribe=lambda *a, **kw: (fake_segs, None))
+    assert det.transcribe(np.ones(16000, np.float32)) == ''
+
+    valid_segs = [SimpleNamespace(text=' Minerva.', no_speech_prob=0.15, avg_logprob=-0.45)]
+    det._model = SimpleNamespace(transcribe=lambda *a, **kw: (valid_segs, None))
+    assert det.transcribe(np.ones(16000, np.float32)) == 'Minerva.'
+
+
+def test_kwin_build_tile_tree_presets_ratios_and_custom():
+    """Construtor nativo de árvore Super+T normaliza pesos, suporta todos os presets e valida árvore custom."""
+    from minerva_voice.kwin_windows import KWinWindowError, build_tile_tree
+
+    t50 = build_tile_tree('halves', ratios=[50, 50])
+    assert t50 == {'layoutDirection': 'horizontal', 'tiles': [{'width': 0.5}, {'width': 0.5}]}
+
+    t60 = build_tile_tree('metades', ratios=[60, 40])
+    assert t60['tiles'] == [{'width': 0.6}, {'width': 0.4}]
+
+    tuw = build_tile_tree('ultrawide')
+    assert tuw['tiles'] == [{'width': 0.25}, {'width': 0.5}, {'width': 0.25}]
+
+    t3 = build_tile_tree('thirds')
+    assert len(t3['tiles']) == 3 and abs(sum(x['width'] for x in t3['tiles']) - 1.0) < 1e-4
+
+    tms = build_tile_tree('master_stack', ratios=[70, 30], count=3)
+    assert tms['layoutDirection'] == 'horizontal'
+    assert tms['tiles'][0]['width'] == 0.7 and tms['tiles'][1]['layoutDirection'] == 'vertical'
+    assert len(tms['tiles'][1]['tiles']) == 2
+
+    tgrid = build_tile_tree('grid_2x2')
+    assert len(tgrid['tiles']) == 2 and all(len(col['tiles']) == 2 for col in tgrid['tiles'])
+
+    trows = build_tile_tree('rows', ratios=[30, 70])
+    assert trows['layoutDirection'] == 'vertical' and trows['tiles'] == [{'height': 0.3}, {'height': 0.7}]
+
+    custom = build_tile_tree(
+        'custom',
+        layout_tree={
+            'layoutDirection': 'horizontal',
+            'tiles': [
+                {'width': 2},
+                {'layoutDirection': 'vertical', 'width': 1, 'tiles': [{'height': 1}, {'height': 3}]},
+            ],
+        },
+    )
+    assert abs(custom['tiles'][0]['width'] - 0.666667) < 1e-4
+    assert custom['tiles'][1]['tiles'] == [{'height': 0.25}, {'height': 0.75}]
+
+    with pytest.raises(KWinWindowError):
+        build_tile_tree('inexistente')
+    with pytest.raises(KWinWindowError):
+        build_tile_tree('halves', ratios=[0, 50])
+
+
+def test_kwin_windows_tile_layout_arrange_snap_swap_and_actions(monkeypatch):
+    """Gerenciador de janelas resolve monitores via kscreen-doctor, grava KWin Tiling e aplica ações."""
+    import json
+    from minerva_voice import actions, kwin_windows
+
+    kscreen_out = (
+        '\x1b[32mOutput: 1 HDMI-A-1 uuid-hdmi\x1b[0m\n\tenabled\n\tconnected\n\tpriority 1\n'
+        '\tGeometry: 0,0 1920x1080\n\tScale: 1\n'
+        'Output: 2 eDP-1 uuid-edp\n\tenabled\n\tconnected\n\tpriority 2\n'
+        '\tGeometry: 1920,0 1536x864\n\tScale: 1.25\n'
+    )
+    cmds = []
+    js_calls = []
+
+    def fake_run(cmd, **_kw):
+        cmds.append(cmd)
+        if cmd[:2] == ['kscreen-doctor', '-o']:
+            return type('R', (), {'returncode': 0, 'stdout': kscreen_out, 'stderr': ''})()
+        if len(cmd) >= 4 and cmd[0] == 'qdbus6' and cmd[3] == 'org.kde.KWin.activeOutputName':
+            return type('R', (), {'returncode': 0, 'stdout': 'HDMI-A-1\n', 'stderr': ''})()
+        return type('R', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+
+    def fake_kwin_run(js, expect_tag=None, timeout=2.5):
+        js_calls.append(js)
+        if expect_tag and expect_tag.startswith('MCD_'):
+            return json.dumps({'desktopId': 'desk-1', 'desktopName': 'Área 1', 'activeScreen': 'HDMI-A-1'})
+        if expect_tag and expect_tag.startswith('MWT_'):
+            return json.dumps({
+                'ok': True, 'shape': True, 'screen': 'HDMI-A-1', 'padding': 6,
+                'slots': [{'slot': 1, 'wPct': 50, 'hPct': 100}, {'slot': 2, 'wPct': 50, 'hPct': 100}],
+                'placed': [
+                    {'id':'a','tile':[0,0,960,1042],'app': 'Firefox', 'title': 'Mozilla Firefox', 'slot': 1, 'relW': 50, 'relH': 100, 'geom': {'x': 0, 'y': 38, 'w': 960, 'h': 1042}},
+                    {'id':'b','tile':[960,0,960,1042],'app': 'Konsole', 'title': 'Konsole', 'slot': 2, 'relW': 50, 'relH': 100, 'geom': {'x': 960, 'y': 38, 'w': 960, 'h': 1042}},
+                ],
+                'missing': [],
+            })
+        if expect_tag and expect_tag.startswith('MCHECK_'):
+            return json.dumps({'a':{'min':False,'tile':[0,0,960,1042],'geom':[0,0,960,1042]},
+                               'b':{'min':False,'tile':[960,0,960,1042],'geom':[960,0,960,1042]}})
+        if expect_tag and expect_tag.startswith('MWSI_'):
+            return json.dumps({'ok': True, 'id':'b', 'tile':[960,0,960,1042], 'geom':[960,0,960,1042], 'title': 'Konsole', 'slot': 2, 'total': 3})
+        if expect_tag and expect_tag.startswith('MWSN_'):
+            return json.dumps({'ok': True, 'id':'b', 'tile':[960,0,960,1042], 'geom':[960,0,960,1042], 'title': 'Konsole'})
+        if expect_tag and expect_tag.startswith('MWSW_'):
+            return json.dumps({'ok': True, 'ids':['a','b'],'goals':[[0,0,960,1042],[960,0,960,1042]], 'a': 'Firefox', 'b': 'Konsole'})
+        if expect_tag and expect_tag.startswith('MWWA_'):
+            return json.dumps({'ok': True, 'checks':{'a':{'min':False}}, 'msg': 'Ação aplicada.'})
+        if expect_tag and expect_tag.startswith('MVD_'):
+            return json.dumps({'cur': 'desk-1', 'list': [[1, 'desk-1', 'Área 1'], [2, 'desk-2', 'Trabalho']]})
+        if expect_tag and expect_tag.startswith('MGT_'):
+            return json.dumps([{'screen': 'HDMI-A-1', 'padding': 4, 'tree': {'dir': 'horizontal', 'wPct': 100, 'hPct': 100, 'windows': [], 'tiles': []}}])
+        return '{}'
+
+    fake_apps = [
+        actions.App(id='firefox.desktop', path='/x/ff.desktop', name='Firefox', names=['firefox'], match_classes=['firefox']),
+        actions.App(id='org.kde.konsole.desktop', path='/x/k.desktop', name='Konsole', names=['konsole'], match_classes=['org.kde.konsole']),
+    ]
+    monkeypatch.setattr(kwin_windows.subprocess, 'run', fake_run)
+    monkeypatch.setattr(kwin_windows.shutil, 'which', lambda x: f'/usr/bin/{x}')
+    monkeypatch.setattr(actions, '_kwin_run', fake_kwin_run)
+    monkeypatch.setattr(actions, '_kwin_list_windows', lambda: [{'cls': 'firefox', 'desktop': 'firefox', 'name': 'firefox', 'title': 'Mozilla Firefox', 'min': False}, {'cls': 'org.kde.konsole', 'desktop': 'org.kde.konsole', 'name': 'konsole', 'title': 'Konsole', 'min': False}])
+    monkeypatch.setattr(actions, 'list_apps', lambda force=False: fake_apps)
+
+    out = actions.run_tool('kwin_windows', {
+        'action': 'tile_layout', 'screen': 'externo', 'preset': 'halves', 'ratios': [50, 50], 'padding': 6,
+        'assignments': [{'app': 'Firefox', 'slot': 'esquerda'}, {'app': 'Konsole', 'slot': 'direita'}],
+    })
+    assert 'HDMI-A-1' in out and 'Firefox no espaço 1 (50%×100%)' in out and 'Konsole no espaço 2 (50%×100%)' in out
+    assert any(c[:6] == ['kwriteconfig6', '--file', 'kwinrc', '--group', 'Tiling', '--group'] and 'uuid-hdmi' in c for c in cmds)
+    assert any(c[-1] == 'org.kde.KWin.reconfigure' for c in cmds)
+
+    assert 'espaço 2 de 3' in actions.run_tool('kwin_windows', {'action': 'snap', 'app': 'Konsole', 'tile_index': 2})
+    assert 'posicionada' in actions.run_tool('kwin_windows', {'action': 'snap', 'app': 'Konsole', 'position': 'right'})
+    assert 'Troquei' in actions.run_tool('kwin_windows', {'action': 'swap', 'app': 'Firefox', 'target_app': 'Konsole'})
+    assert 'Ação aplicada' in actions.run_tool('kwin_windows', {'action': 'window_action', 'app': 'current', 'subaction': 'move_resize', 'x': '10%', 'width': '80%'})
+    assert 'Área 1 (atual)' in actions.run_tool('kwin_windows', {'action': 'desktops', 'subaction': 'list'})
+    assert 'Edit Tiles' in actions.run_tool('kwin_windows', {'action': 'workspace_action', 'subaction': 'tile_editor'})
+    assert 'HDMI-A-1' in actions.run_tool('kwin_windows', {'action': 'get_tiling'})
+
+
+def test_kde_settings_domains_and_kconfig_security(monkeypatch):
+    """Testa domínios principais do KDE Plasma 6, recarga D-Bus, guarda de monitor e bloqueio de path traversal."""
+    from minerva_voice import actions, kde_settings
+
+    executed = []
+
+    def fake_run(cmd, **_kw):
+        executed.append(cmd)
+        if cmd[:2] == ['kscreen-doctor', '-o']:
+            return type('R', (), {'returncode': 0, 'stdout': 'Output: 1 HDMI-A-1 uuid-1\n\tenabled\n\tpriority 1\n\tGeometry: 0,0 1920x1080\n\tScale: 1\n', 'stderr': ''})()
+        if cmd[:2] == ['plasma-apply-colorscheme', '--list-schemes']:
+            return type('R', (), {'returncode': 0, 'stdout': ' * BreezeDark\n* BreezeLight (atual)\n', 'stderr': ''})()
+        if cmd[:2] == ['wpctl', 'status']:
+            return type('R', (), {'returncode': 0, 'stdout': 'Audio\n ├─ Sinks:\n │  *   45. Headphones [vol: 0.70]\n │      50. HDMI [vol: 1.00]\n ├─ Sources:\n │  *   55. Mic USB\n', 'stderr': ''})()
+        if cmd[:2] == ['kcmshell6', '--list']:
+            return type('R', (), {'returncode': 0, 'stdout': 'kcm_nightlight - Luz Noturna\nkcm_colors - Cores\n', 'stderr': ''})()
+        if cmd[0] == 'qdbus6' and 'DisplaysDBusNames' in cmd:
+            return type('R', (), {'returncode': 0, 'stdout': 'display0\n', 'stderr': ''})()
+        if cmd[0] == 'qdbus6' and any('GetAll' in c for c in cmd) and 'org.kde.ScreenBrightness.Display' in cmd:
+            return type('R', (), {'returncode': 0, 'stdout': 'Brightness: 50\nIsInternal: true\nLabel: Tela Interna\nMaxBrightness: 100\n', 'stderr': ''})()
+        if cmd[0] == 'qdbus6' and 'loadedEffects' in cmd:
+            return type('R', (), {'returncode': 0, 'stdout': 'blur\nkscreen\n', 'stderr': ''})()
+        if cmd[0] == 'kreadconfig6':
+            return type('R', (), {'returncode': 0, 'stdout': '2200\n', 'stderr': ''})()
+        return type('R', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+
+    monkeypatch.setattr(kde_settings.subprocess, 'run', fake_run)
+    monkeypatch.setattr(kde_settings.shutil, 'which', lambda x: f'/usr/bin/{x}')
+    monkeypatch.setattr(kde_settings, '_eval_plasma', lambda js: 'OK:painel bottom atualizado.')
+    monkeypatch.setattr(kde_settings, '_run_foco', lambda flag: {'active': flag == '--enable'})
+
+    # Aparência com alias escuro -> BreezeDark
+    res_app = actions.run_tool('kde_settings', {'domain': 'appearance', 'action': 'set', 'settings': '{"color_scheme":"escuro"}'})
+    assert 'BreezeDark' in res_app
+    assert ['plasma-apply-colorscheme', 'BreezeDark'] in executed
+
+    # Display: brilho + guarda contra desligar único monitor
+    res_br = actions.run_tool('kde_settings', {'domain': 'display', 'action': 'brightness', 'target': 'interno', 'value': '+20'})
+    assert '70%' in res_br
+    assert any(any('SetBrightness' in tok for tok in c) and '70' in c for c in executed)
+    err_dis = actions.run_tool('kde_settings', {'domain': 'display', 'action': 'disable', 'target': 'HDMI-A-1'})
+    assert 'único monitor' in err_dis
+
+    # Night Light + KWin reconfigure
+    res_nl = actions.run_tool('kde_settings', {'domain': 'night_light', 'action': 'set', 'settings': '{"temperature":3400}'})
+    assert 'ativada' in res_nl
+    assert any(c[:5] == ['kwriteconfig6', '--file', 'kwinrc', '--group', 'NightColor'] and '3400' in c for c in executed)
+
+    # Power + Connectivity + Panels + Input
+    assert 'power-saver' in actions.run_tool('kde_settings', {'domain': 'power', 'action': 'set_profile', 'value': 'economia'})
+    assert 'HDMI' in actions.run_tool('kde_settings', {'domain': 'connectivity', 'action': 'set_audio_output', 'target': 'hdmi'})
+    assert 'Não Perturbe ativado' in actions.run_tool('kde_settings', {'domain': 'connectivity', 'action': 'dnd_on'})
+    assert 'atualizado' in actions.run_tool('kde_settings', {'domain': 'panels', 'action': 'configure', 'target': 'bottom', 'settings': '{"height":44}'})
+    assert 'rolagem natural' in actions.run_tool('kde_settings', {'domain': 'input', 'action': 'configure', 'settings': '{"natural_scroll":true}'})
+
+    # KConfig universal + bloqueio de path traversal
+    res_cfg = actions.run_tool('kde_settings', {'domain': 'config', 'action': 'config_set', 'file': 'kwinrc', 'group': 'Windows', 'key': 'FocusPolicy', 'value': 'FocusFollowsMouse'})
+    assert 'KWin recarregado' in res_cfg
+    bad_cfg = actions.run_tool('kde_settings', {'domain': 'config', 'action': 'config_get', 'file': '../passwd', 'group': 'x', 'key': 'y'})
+    assert 'inválido' in bad_cfg
+
+
+def test_kwin_windows_and_kde_settings_exposed_in_mcp_and_live():
+    """Ambas ferramentas devem estar declaradas em actions, MCP minerva-os e GeminiLive."""
+    import minerva_os_mcp
+    from minerva_voice import actions, live
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    decl_names = {d['name'] for d in actions.TOOL_DECLARATIONS}
+    assert {'kwin_windows', 'kde_settings'} <= decl_names
+
+    mcp_names = {t['name'] for t in minerva_os_mcp.TOOLS}
+    assert {'kwin_windows', 'kde_settings'} <= mcp_names
+    assert {'kwin_windows', 'kde_settings'} <= set(minerva_os_mcp.HANDLERS)
+
+    assert {'kwin_windows', 'kde_settings'} <= live._PARALLEL_TOOLS
+    assert 'Organizando janelas' in live.friendly('kwin_windows', {'action': 'tile_layout'})
+    assert 'brilho' in live.friendly('kde_settings', {'domain': 'display', 'action': 'brightness'})
+
+    d = VoiceDaemon(Settings(gemini_api_key='x'), vad=FakeVAD())
+    setup = live.GeminiLive(d, 'models/x', 'Kore', 'k', False)._setup()
+    sys_txt = setup['setup']['systemInstruction']['parts'][0]['text']
+    assert 'kwin_windows' in sys_txt and 'kde_settings' in sys_txt
+
+
+
+
+
+
+def test_window_confirmation_rejected_and_delayed(monkeypatch):
+    from minerva_voice import actions
+    monkeypatch.setattr(actions, '_kwin_run', lambda *a, **kw: '{"x":{"min":false}}')
+    for target in (None, {'min':True}):
+        with pytest.raises(actions.ActionError):
+            actions._verify_windows({'x': target}, timeout=0)
+    samples = iter([None, '{"x":{"min":true}}'])
+    monkeypatch.setattr(actions, '_kwin_run', lambda *a, **kw: next(samples))
+    actions._verify_windows({'x': {'min':True}})
+
+
+def test_partial_transcript_precedes_reply_and_late_input_keeps_caption():
+    from minerva_voice.live import GeminiLive
+    d = VoiceDaemon(Settings(gemini_api_key='x'), vad=FakeVAD())
+    events = []
+    d.emit = events.append
+    live = GeminiLive(d, 'models/x', 'Kore', 'k', False)
+    live._user_chunk('Abra')
+    live._user_chunk(' a janela')
+    assert [e['text'] for e in events] == ['Abra','Abra a janela']
+    assert not d.transcript
+    live._begin_reply()
+    assert len(d.transcript) == 1
+    live = GeminiLive(d, 'models/x', 'Kore', 'k', False)
+    live._begin_reply()
+    live._user_chunk('Teste')
+    assert events[-1]['update'] and d.transcript[-1]['text'] == 'Teste'
+
+
+def test_web_alias_keeps_pwa_identity(monkeypatch):
+    from minerva_voice import actions
+    app = actions.App(id='FFPWA-X.desktop', path='/x', name='Gmail', names=['gmail'], pwa_id='X')
+    monkeypatch.setattr(actions, 'list_apps', lambda: [app])
+    assert actions.find_app('Gmail (Web)') == (app, 1.0)
+
+
+def test_open_checked_cold_start_loading_is_not_error(monkeypatch):
+    """App lento (PWA) com processo vivo retorna 'carregando' sem falso Erro; falha real (rc=1) levanta ActionError."""
+    from types import SimpleNamespace
+    from minerva_voice import actions
+
+    pwa = actions.App(
+        id='FFPWA-NETFLIX.desktop', path='/x', name='Netflix', names=['netflix'],
+        kind='PWA Firefox (netflix.com)', wm_class='FFPWA-NETFLIX',
+        pwa_id='NETFLIX', pwa_domain='netflix.com', match_classes=['ffpwa-netflix'],
+    )
+    monkeypatch.setattr(actions, 'find_app', lambda q, **_kw: (pwa, 1.0))
+    monkeypatch.setattr(actions, '_window_matches', lambda _specs: [set()])
+
+    clock = {'t': 0.0}
+    monkeypatch.setattr(actions.time, 'monotonic', lambda: clock['t'])
+
+    def fake_sleep(dt):
+        clock['t'] += dt
+
+    monkeypatch.setattr(actions.time, 'sleep', fake_sleep)
+
+    # Caso 1: cold launch vivo (poll() is None) -> sem falso erro!
+    def fake_open_alive(_queries, new_window=False):
+        tracker = actions._LAUNCH_PROCS.get()
+        if tracker is not None:
+            tracker['Netflix'] = SimpleNamespace(poll=lambda: None)
+        return 'Abrindo Netflix.'
+
+    monkeypatch.setattr(actions, 'open_apps', fake_open_alive)
+    out = actions.run_tool('open_app', {'name': 'Netflix'})
+    assert not out.startswith('Erro:')
+    assert 'Netflix' in out and 'carregando' in out
+
+    # Caso 2: processo morreu com código 1 sem janela -> ActionError real!
+    clock['t'] = 0.0
+
+    def fake_open_dead(_queries, new_window=False):
+        tracker = actions._LAUNCH_PROCS.get()
+        if tracker is not None:
+            tracker['Netflix'] = SimpleNamespace(poll=lambda: 1)
+        return 'Abrindo Netflix.'
+
+    monkeypatch.setattr(actions, 'open_apps', fake_open_dead)
+    out_err = actions.run_tool('open_app', {'name': 'Netflix'})
+    assert out_err.startswith('Erro:') and 'código 1' in out_err
+
+
+def test_list_apps_auto_refreshes_on_mtime_change_and_new_aliases(monkeypatch, tmp_path):
+    """Catálogo recarrega imediatamente quando um novo .desktop é criado e resolve aliases dos apps novos."""
+    import os
+    from minerva_voice import actions
+
+    apps_dir = tmp_path / 'applications'
+    apps_dir.mkdir()
+    monkeypatch.setattr(actions, '_desktop_dirs', lambda: [apps_dir])
+    monkeypatch.setattr(actions, '_PWA_CONFIG', tmp_path / 'missing_pwa.json')
+    monkeypatch.setattr(actions, '_CACHE', {'at': 0.0, 'sig': None, 'apps': [], 'inventory': ''})
+
+    d1 = apps_dir / 'app1.desktop'
+    d1.write_text('[Desktop Entry]\nType=Application\nName=Bitwarden\nExec=/bin/sh\n', encoding='utf-8')
+    names_1 = {a.name for a in actions.list_apps()}
+    assert 'Bitwarden' in names_1
+
+    d2 = apps_dir / 'ferretto.desktop'
+    d2.write_text('[Desktop Entry]\nType=Application\nName=Plataforma Professor Ferretto\nExec=/bin/sh\n', encoding='utf-8')
+    # Força avanço de mtime no diretório para sistemas de arquivo com granularidade grossa
+    st = apps_dir.stat()
+    os.utime(apps_dir, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+    app_f, sc_f = actions.find_app('ferretto')
+    assert app_f is not None and app_f.name == 'Plataforma Professor Ferretto' and sc_f >= 0.85
+
+    app_bw, sc_bw = actions.find_app('cofre de senhas')
+    assert app_bw is not None and app_bw.name == 'Bitwarden' and sc_bw >= 0.9
+
+
+def test_media_toggle_from_paused_and_volume_rounding_no_false_error(monkeypatch):
+    """media('toggle') calcula goal pelo estado anterior (Playing→Paused / Paused→Playing); volume tolera ±1%."""
+    from types import SimpleNamespace
+    from minerva_voice import actions
+
+    monkeypatch.setattr(actions.shutil, 'which', lambda cmd: f'/usr/bin/{cmd}')
+    monkeypatch.setattr(actions.time, 'sleep', lambda _s: None)
+
+    wp_calls = []
+    monkeypatch.setattr(actions, 'wallpaper_music', lambda act: (wp_calls.append(act), 'Tocando.')[1])
+
+    state = {'st': 'Playing'}
+
+    def fake_playerctl(cmd, **_kw):
+        if '-l' in cmd:
+            return SimpleNamespace(returncode=0, stdout='spotify\n', stderr='')
+        if 'status' in cmd:
+            return SimpleNamespace(returncode=0, stdout=state['st'] + '\n', stderr='')
+        if 'play-pause' in cmd:
+            state['st'] = 'Paused' if state['st'] == 'Playing' else 'Playing'
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+        return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+    monkeypatch.setattr(actions.subprocess, 'run', fake_playerctl)
+    # Player externo tocando -> pausa com confirmação
+    assert actions.media('toggle') == 'Pausado.'
+    # Player externo pausado -> delega para wallpaper_music (nunca toca o desktop real no teste)
+    assert actions.media('toggle') == 'Tocando.'
+    assert wp_calls == ['toggle']
+
+    # Volume com arredondamento ±1% passa; volume travado em 40% para pedido 30% continua dando ActionError
+    reads = iter(['Volume: 0.40', 'Volume: 0.49'])
+
+    def fake_wpctl(cmd, **_kw):
+        if 'get-volume' in cmd:
+            return SimpleNamespace(returncode=0, stdout=next(reads) + '\n', stderr='')
+        return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+    monkeypatch.setattr(actions.subprocess, 'run', fake_wpctl)
+    assert '49 por cento' in actions.volume('set', 50)
+
+    monkeypatch.setattr(
+        actions.subprocess, 'run',
+        lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout='Volume: 0.40\n', stderr=''),
+    )
+    with pytest.raises(actions.ActionError):
+        actions.volume('set', 30)
+
+
+def test_live_echo_aware_barge_in_cuts_playback_and_ignores_echo():
+    """Eco moderado não interrompe nem vaza para o WebSocket; fala sustentada corta playback e envia pre_roll."""
+    from minerva_voice.live import BargeInGate, GeminiLive
+
+    gate = BargeInGate()
+    quiet_echo = np.full(512, 0.04, dtype=np.float32)
+    loud_user = np.full(512, 0.25, dtype=np.float32)
+
+    # Eco moderado durante voice_level=0.35 nunca dispara
+    for _ in range(15):
+        assert gate.feed(quiet_echo, mic_rms=0.04, vad_prob=0.80, voice_level=0.35, elapsed_speaking_s=1.0) is None
+
+    # Fala sustentada do Mestre acima do eco dispara após 6 quadros e devolve pre_roll
+    triggered = None
+    for _ in range(8):
+        out = gate.feed(loud_user, mic_rms=0.25, vad_prob=0.95, voice_level=0.35, elapsed_speaking_s=1.0)
+        if out is not None:
+            triggered = out
+            break
+    assert triggered is not None and len(triggered) >= 6
+
+    async def go():
+        d, states = make_daemon()
+        d.vad = lambda _f: 0.95
+        d.current_voice_level = lambda: 0.35
+        live = GeminiLive(d, 'models/x', 'Kore', 'k', True)
+        sent = []
+
+        async def fake_send(msg):
+            sent.append(msg)
+
+        live._send = fake_send
+        live.ws = object()
+        live.speaking = True
+        live.play_task = asyncio.create_task(asyncio.sleep(10))
+        live._barge_gate.speak_started_at = 0.0  # elapsed >> 0.35 s
+        stopped = []
+
+        async def fake_stop():
+            stopped.append(True)
+
+        d.player.stop = fake_stop
+        d.set_state('speaking')
+
+        await d.mic.start()
+        # 1) Eco moderado: não corta nem envia
+        for _ in range(8):
+            d.mic.queue.put_nowait(quiet_echo)
+        # 2) Fala forte do Mestre: corta playback e envia pre_roll
+        for _ in range(7):
+            d.mic.queue.put_nowait(loud_user)
+
+        sender = asyncio.create_task(live._mic_sender(d.mic))
+        await wait_for(lambda: bool(stopped) and len(sent) >= 3, timeout=2.0)
+        live.ws = None
+        sender.cancel()
+        import contextlib
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await sender
+        assert stopped, 'Barge-in devia interromper player.stop()'
+        assert not live.speaking
+        assert d.state == 'listening'
+        assert len(sent) >= 3
+
+    asyncio.run(go())
 

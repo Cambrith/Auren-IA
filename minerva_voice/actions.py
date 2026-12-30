@@ -10,6 +10,7 @@ Só biblioteca padrão. Nada aqui apaga, envia ou compra coisa alguma.
 from __future__ import annotations
 
 import configparser
+import contextvars
 import difflib
 import json
 import os
@@ -29,9 +30,12 @@ from pathlib import Path
 from minerva_voice.desktop_widgets import (
     DesktopWidgetError,
     ai_agents_status,
+    desktop_weather,
     desktop_widgets,
     wallpaper_music,
 )
+from minerva_voice.kde_settings import KDESettingsError, kde_settings
+from minerva_voice.kwin_windows import KWinWindowError, kwin_windows
 
 # -- utilidades de texto ------------------------------------------------------------------
 
@@ -43,7 +47,7 @@ def norm(text: str) -> str:
     return re.sub(r'[^a-z0-9+.# ]+', ' ', text).strip()
 
 
-def _spawn(args: list[str], cwd: str | None = None) -> None:
+def _spawn(args: list[str], cwd: str | None = None) -> subprocess.Popen:
     kw: dict = {
         'stdin': subprocess.DEVNULL,
         'stdout': subprocess.DEVNULL,
@@ -52,7 +56,12 @@ def _spawn(args: list[str], cwd: str | None = None) -> None:
     }
     if cwd and os.path.isdir(cwd):
         kw['cwd'] = cwd
-    subprocess.Popen(args, **kw)
+    return subprocess.Popen(args, **kw)
+
+
+_LAUNCH_PROCS: contextvars.ContextVar[dict[str, subprocess.Popen] | None] = contextvars.ContextVar(
+    '_minerva_launch_procs', default=None
+)
 
 
 # -- catálogo de aplicativos ----------------------------------------------------------------
@@ -113,9 +122,24 @@ def _desktop_dirs() -> list[Path]:
     return out
 
 
-_CACHE: dict = {'at': 0.0, 'apps': [], 'inventory': ''}
+_CACHE: dict = {'at': 0.0, 'sig': None, 'apps': [], 'inventory': ''}
 _CACHE_S = 120.0
 _PWA_CONFIG = Path.home() / '.local/share/firefoxpwa/config.json'
+
+
+def _catalog_signature() -> tuple:
+    """Assinatura rápida (< 1 ms) dos diretórios de .desktop e do config.json do FirefoxPWA."""
+    parts: list[tuple[str, int]] = []
+    for d in _desktop_dirs():
+        try:
+            parts.append((str(d), d.stat().st_mtime_ns))
+        except OSError:
+            pass
+    try:
+        parts.append((str(_PWA_CONFIG), _PWA_CONFIG.stat().st_mtime_ns))
+    except OSError:
+        parts.append((str(_PWA_CONFIG), 0))
+    return tuple(parts)
 _CATEGORIES = [
     ('Game', 'jogo'), ('Development', 'programação'), ('Office', 'escritório'), ('Graphics', 'gráficos'),
     ('AudioVideo', 'áudio e vídeo'), ('Audio', 'áudio'), ('Video', 'vídeo'), ('Education', 'estudos'),
@@ -297,7 +321,8 @@ def _category(cats: str) -> str:
 
 
 def list_apps(force: bool = False) -> list[App]:
-    if not force and time.monotonic() - _CACHE['at'] < _CACHE_S and _CACHE['apps']:
+    sig = _catalog_signature()
+    if not force and _CACHE.get('sig') == sig and time.monotonic() - _CACHE['at'] < _CACHE_S and _CACHE['apps']:
         return _CACHE['apps']
     apps: dict[str, App | None] = {}
     pwa_map = _load_pwa_sites()
@@ -421,9 +446,19 @@ def list_apps(force: bool = False) -> list[App]:
                 match_classes=[f'ffpwa-{ulid.lower()}'],
             )
 
-    result = [a for a in apps.values() if a is not None]
-    _CACHE.update(at=time.monotonic(), apps=result, inventory='')
-    return result
+    # Deduplica entradas equivalentes (ex.: whatsapp.desktop e zapzap.desktop) mantendo a primeira
+    deduped: list[App] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for a in apps.values():
+        if a is None:
+            continue
+        pair = (norm(a.name), a.short_cmd)
+        if a.short_cmd and pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+        deduped.append(a)
+    _CACHE.update(at=time.monotonic(), sig=sig, apps=deduped, inventory='')
+    return deduped
 
 
 def app_inventory() -> str:
@@ -486,6 +521,54 @@ ALIASES = {
     'obs': 'obs studio',
     'email': 'gmail',
     'e-mail': 'gmail',
+    'ferretto': 'plataforma professor ferretto',
+    'professor ferretto': 'plataforma professor ferretto',
+    'plataforma ferretto': 'plataforma professor ferretto',
+    'sae': 'portal sae',
+    'livro digital': 'livro digital',
+    'bitwarden': 'bitwarden',
+    'cofre': 'bitwarden',
+    'cofre de senhas': 'bitwarden',
+    'senhas': 'bitwarden',
+    'gerenciador de senhas': 'bitwarden',
+    'netflix': 'netflix',
+    'outlook': 'outlook',
+    'linkedin': 'linkedin',
+    'elevenlabs': 'elevenlabs',
+    'penpot': 'penpot',
+    'photopea': 'photopea',
+    'curso em video': 'curso em video',
+    'kultivi': 'kultivi',
+    'coursera': 'coursera',
+    'edx': 'edx',
+    'pomofocus': 'pomofocus',
+    'crazy games': 'crazy games',
+    'deepseek': 'deepseek',
+    'deepseek harness': 'deepseek harness',
+    'perplexity': 'perplexity',
+    'gamma': 'gamma',
+    'supabase': 'supabase',
+    'vercel': 'vercel',
+    'firebase': 'firebase',
+    'reddit': 'reddit',
+    'antigravity': 'antigravity',
+    'obsidian': 'obsidian',
+    'codium': 'vscodium',
+    'discord': 'discord',
+    'steam': 'steam',
+    'roblox': 'roblox',
+    'anki': 'anki',
+    'blender': 'blender',
+    'audacity': 'audacity',
+    'qbittorrent': 'qbittorrent',
+    'virt manager': 'virt-manager',
+    'xournal': 'xournal++',
+    'claude': 'claude',
+    'claude desktop': 'claude',
+    'claude web': 'claude (web)',
+    'chatgpt': 'chatgpt',
+    'chatgpt desktop': 'chatgpt',
+    'chatgpt web': 'chatgpt (web)',
     'vscode': ('code', 'vscodium', 'codium'),
     'vs code': ('code', 'vscodium', 'codium'),
     'visual studio code': ('code', 'vscodium', 'codium'),
@@ -502,17 +585,29 @@ def _default_browser() -> str:
     return out or 'firefox'
 
 
-def find_app(query: str) -> tuple[App | None, float]:
+def _refresh_apps() -> list[App]:
+    try:
+        return list_apps(force=True)
+    except TypeError:
+        return list_apps()
+
+
+def find_app(query: str, *, _refreshed: bool = False) -> tuple[App | None, float]:
     """Melhor app para o que foi dito, com uma nota de 0 a 1 (≥ 0,8 = confiável)."""
     q = norm(query)
     q = re.sub(r'^(o|a|os|as|meu|minha|app|aplicativo|programa)\s+', '', q).strip()
     if not q:
         return None, 0.0
     target = ALIASES.get(q, q)
-    apps = list_apps()
+    apps = _refresh_apps() if _refreshed else list_apps()
+    if q.endswith((' web', ' pwa')):
+        base = q.rsplit(' ', 1)[0].strip()
+        exact = [app for app in apps if app.pwa_id and base in app.names]
+        if len(exact) == 1:
+            return exact[0], 1.0
     if isinstance(target, tuple):  # vários candidatos: o primeiro instalado vence
         for cand in target:
-            app, sc = find_app(cand)
+            app, sc = find_app(cand, _refreshed=_refreshed)
             if app is not None and sc >= 0.9:
                 return app, sc
         target = target[0]
@@ -530,15 +625,24 @@ def find_app(query: str) -> tuple[App | None, float]:
             elif t.startswith(target + ' ') or (len(target) >= 4 and t.startswith(target)):
                 s = 0.9
             elif len(target) >= 4 and re.search(rf'\b{re.escape(target)}\b', t):
-                s = 0.84
+                s = 0.88
             else:
                 s = difflib.SequenceMatcher(None, target, t).ratio() * 0.9
             if s > score:
                 best, score = app, s
+        if app.pwa_domain:
+            dom_norm = re.sub(r'[^a-z0-9]+', '', app.pwa_domain.lower())
+            tgt_compact = re.sub(r'[^a-z0-9]+', '', target)
+            if len(tgt_compact) >= 4 and tgt_compact in dom_norm:
+                s = 0.86
+                if s > score:
+                    best, score = app, s
         for k in app.keywords:  # palavra-chave exata ajuda, mas nunca vence um nome
             s = 0.8 if k == target else 0.0
             if s > score:
                 best, score = app, s
+    if (best is None or score < 0.72) and not _refreshed:
+        return find_app(query, _refreshed=True)
     return best, min(score, 1.0)
 
 
@@ -660,7 +764,7 @@ function matchesSpec(w, spec) {
     if (!isBrowser && spec.names) {
         for (var j = 0; j < spec.names.length; j++) {
             var n = spec.names[j];
-            if (n.length >= 3 && (nTitle === n || nTitle.indexOf(n + " ") === 0 || nTitle.lastIndexOf(" " + n) === nTitle.length - n.length - 1)) {
+            if (n.length >= 3 && (nTitle === n || nTitle.indexOf(n + " ") === 0 || (nTitle.length > n.length && nTitle.lastIndexOf(" " + n) === nTitle.length - n.length - 1))) {
                 return true;
             }
         }
@@ -674,7 +778,7 @@ def _kwin_list_windows() -> list[dict] | None:
     tag = f'MWL_{uuid.uuid4().hex[:8]}'
     js = _KWIN_HELPERS_JS + f'''
 var out = [];
-var wins = workspace.windowList();
+var wins = Array.prototype.slice.call(workspace.stackingOrder || workspace.windowList()).reverse();
 for (var i = 0; i < wins.length; i++) {{
     var w = wins[i];
     if (!w.normalWindow || isProtected(w)) continue;
@@ -684,6 +788,10 @@ for (var i = 0; i < wins.length; i++) {{
         desktop: String(w.desktopFileName || ""),
         pid: Number(w.pid || 0),
         title: String(w.caption || ""),
+        id: String(w.internalId), screen:String(w.output.name),
+        active: w===workspace.activeWindow,
+        here: (w.onAllDesktops || w.desktops.indexOf(workspace.currentDesktop)>=0)
+              && (!w.activities || !w.activities.length || w.activities.indexOf(workspace.currentActivity)>=0),
         min: Boolean(w.minimized)
     }});
 }}
@@ -735,7 +843,7 @@ for (var s = 0; s < specs.length; s++) {{
     }}
     if (hit !== null) {{
         workspace.activeWindow = hit;
-        res[String(s)] = true;
+        res[String(s)] = String(hit.internalId);
     }}
 }}
 print("{tag}:" + JSON.stringify(res));
@@ -745,9 +853,111 @@ print("{tag}:" + JSON.stringify(res));
         return {}
     try:
         parsed = json.loads(raw)
+        if parsed:
+            try:
+                _verify_windows({wid: {'min': False} for wid in parsed.values()}, timeout=0.6)
+            except ActionError:
+                pass
         return {int(k): bool(v) for k, v in parsed.items()}
     except (ValueError, TypeError):
         return {}
+
+
+def _retry_layout(changes):
+    """Reaplica só as coordenadas por ID após a restauração assíncrona do Plasma."""
+    from minerva_voice.kwin_windows import _KWIN_TILE_ENGINE_JS
+    js = _KWIN_HELPERS_JS + _KWIN_TILE_ENGINE_JS + """
+var pending=%s;
+workspace.windowList().forEach(function(w){
+    var s=pending[String(w.internalId)];
+    if (!s || !w.normalWindow || isProtected(w) || w.fullScreen || w.maximizeMode ||
+        w.move || w.resize || (s.screen && String(w.output.name)!==s.screen)) return;
+    if (s.tile) {
+        var leaves=[];
+        collectLeafTiles(workspace.tilingForScreen(w.output).rootTile,leaves);
+        var t=leaves.find(function(x){return JSON.stringify(coords(x.absoluteGeometry))===JSON.stringify(s.tile);});
+        if (t) {w.tile=null; w.tile=t;}
+    } else if (s.geom && !w.tile) {
+        var g=s.geom;
+        w.frameGeometry=rect(g[0],g[1],g[2],g[3]);
+    }
+});
+""" % json.dumps(changes)
+    _kwin_run(js)
+
+
+def _verify_windows(expected: dict, timeout: float = 1.35) -> None:
+    # Uma leitura independente, depois de o cliente Wayland processar a solicitação.
+    if not expected:
+        return
+    from minerva_voice.workspaces import record_ids
+    record_ids(expected)
+    tag = 'MCHECK_' + uuid.uuid4().hex
+    js = '''
+var ids = %s, out = {};
+var wins = workspace.windowList();
+for (var i=0; i<wins.length; i++) {
+    var w=wins[i], id=String(w.internalId);
+    if (ids.indexOf(id)<0) continue;
+    var g=w.frameGeometry;
+    out[id]={min:w.minimized, active:workspace.activeWindow===w, max:w.maximizeMode,
+        full:w.fullScreen, above:w.keepAbove, below:w.keepBelow, borderless:w.noBorder,
+        all:w.onAllDesktops, opacity:w.opacity, screen:String(w.output.name),
+        desk:w.desktops.map(function(d){return String(d.id);}),
+        geom:[g.x,g.y,g.width,g.height], tiled:!!w.tile,
+        tile:w.tile ? [w.tile.absoluteGeometry.x,w.tile.absoluteGeometry.y,
+                       w.tile.absoluteGeometry.width,w.tile.absoluteGeometry.height] : null};
+}
+print("%s:"+JSON.stringify(out));
+''' % (json.dumps(list(expected)), tag)
+    start = time.monotonic()
+    layout = any(v and ('geom' in v or v.get('tile')) for v in expected.values())
+    # restaurar-posicao-fixa aplica uma geometria 200 ms depois de desmaximizar.
+    # Aguarde o temporizador mesmo que o primeiro quadro pareça correto.
+    if layout:
+        time.sleep(min(.32, timeout))
+    retried = False
+    stable = False
+    actual = {}
+    while True:
+        raw = _kwin_run(js, expect_tag=tag)
+        if raw:
+            actual = json.loads(raw)
+            pending = {wid: want for wid, want in expected.items()
+                       if not _matches_state(actual.get(wid), want)}
+            if not pending and (not layout or stable):
+                return
+            stable = not pending
+            if layout and pending and not retried:
+                changes = {wid: want for wid, want in pending.items()
+                           if want and (want.get('geom') or want.get('tile'))
+                           and not want.get('max') and not want.get('full')
+                           and wid in actual and not actual[wid].get('max')}
+                if changes:
+                    _retry_layout(changes)
+                    retried = True
+        if time.monotonic() - start >= timeout:
+            for wid, want in expected.items():
+                state = actual.get(wid)
+                if want and want.get('geom') and state and not _matches_state(state, want):
+                    raise ActionError(f"KWin não confirmou a posição. Pedido {want['geom']}, observado {state.get('geom')}.")
+            raise ActionError('KWin não confirmou a mudança. Confira se há diálogo aberto ou restrição do aplicativo.')
+        time.sleep(0.09)
+
+
+def _matches_state(state, want):
+    if state is None or want is None:
+        return state is want
+    for key, value in want.items():
+        if key == 'geom':
+            if len(state.get(key, [])) != 4 or any(abs(a-b)>4 for a,b in zip(state[key], value)):
+                return False
+        elif key == 'opacity':
+            if abs(state.get(key, -1)-value)>0.01:
+                return False
+        elif state.get(key) != value:
+            return False
+    return bool(want)
 
 
 def _kwin_close_specs(specs: list[dict]) -> dict[int, int] | None:
@@ -776,33 +986,43 @@ for (var s = 0; s < specs.length; s++) {{
     }}
     counts[String(s)] = c;
 }}
-print("{tag}:" + JSON.stringify(counts));
+print("{tag}:" + JSON.stringify([counts,Object.keys(closedIds)]));
 '''
     raw = _kwin_run(js, expect_tag=tag)
     if not raw:
         return None
     try:
-        parsed = json.loads(raw)
+        parsed, ids = json.loads(raw)
+        if ids:
+            try:
+                _verify_windows({wid: None for wid in ids}, timeout=2.5)
+            except ActionError:
+                pass
         return {int(k): int(v) for k, v in parsed.items()}
     except (ValueError, TypeError):
         return None
 
 
-def _launch_direct(app: App) -> None:
+def _launch_direct(app: App) -> subprocess.Popen | None:
     """Abre o aplicativo pelo comando direto do .desktop (sem passar pelo wrapper lento), com fallback."""
+    proc: subprocess.Popen | None = None
     if app.exec_argv and not app.terminal and _exec_exists(app.exec_argv):
         if app.working_dir:
-            _spawn(app.exec_argv, cwd=app.working_dir)
+            proc = _spawn(app.exec_argv, cwd=app.working_dir)
         else:
-            _spawn(app.exec_argv)
-        return
-    desktop_id = app.id
-    if shutil.which('gtk-launch'):
-        _spawn(['gtk-launch', desktop_id])
-    elif shutil.which('kioclient'):
-        _spawn(['kioclient', 'exec', app.path])
+            proc = _spawn(app.exec_argv)
     else:
-        _spawn(['gio', 'launch', app.path])
+        desktop_id = app.id
+        if shutil.which('gtk-launch'):
+            proc = _spawn(['gtk-launch', desktop_id])
+        elif shutil.which('kioclient'):
+            proc = _spawn(['kioclient', 'exec', app.path])
+        else:
+            proc = _spawn(['gio', 'launch', app.path])
+    tracker = _LAUNCH_PROCS.get()
+    if tracker is not None and proc is not None:
+        tracker[app.name] = proc
+    return proc
 
 
 def _normalize_name_list(raw: list[str] | str) -> list[str]:
@@ -832,6 +1052,135 @@ def _format_pt_list(items: list[str]) -> str:
     if len(items) == 1:
         return items[0]
     return ', '.join(items[:-1]) + ' e ' + items[-1]
+
+
+def _local_target(app_name, raw):
+    """Abre um caminho local existente sem shell e sem transmitir seu conteúdo."""
+    home = Path.home()
+    vault = home / 'Documentos/Obsidian Vault'
+    if not raw.strip() or app_name not in ('Obsidian','VSCodium','Dolphin'):
+        raise ActionError('Indique o aplicativo e o caminho ou nome da nota.')
+    path = Path(raw).expanduser()
+    if app_name == 'Obsidian':
+        if path.suffix.lower() != '.md':
+            path = Path(str(path)+'.md')
+        if not path.is_absolute():
+            if len(path.parts)==1:
+                hits = [f for f in vault.rglob('*.md') if f.name.casefold()==path.name.casefold()]
+                if len(hits)!=1:
+                    raise ActionError('Não há uma nota única com esse nome. Informe o caminho dentro do cofre.')
+                path = hits[0]
+            else:
+                path = vault / path
+    elif not path.is_absolute():
+        path = home / path
+    path = path.resolve()
+    if not path.is_relative_to(home) or not (path.is_file() or path.is_dir()):
+        raise ActionError('Use um caminho existente na pasta pessoal.')
+    label = path.name
+    if app_name=='Obsidian':
+        if not path.is_relative_to(vault.resolve()) or not path.is_file() or path.suffix.lower()!='.md':
+            raise ActionError('Nota fora do cofre.')
+        argv = ['xdg-open','obsidian://open?' + urllib.parse.urlencode({'path':str(path)},quote_via=urllib.parse.quote)]
+        label = path.stem
+    elif app_name=='Dolphin':
+        if not path.is_dir():
+            raise ActionError('Informe uma pasta para o Dolphin.')
+        argv = ['dolphin',str(path)]
+    else:
+        argv = ['codium','--reuse-window','--',str(path)]
+    app, score = find_app(app_name)
+    if not app or score<.9:
+        raise ActionError('Aplicativo não encontrado.')
+    proc = _spawn(argv)
+    deadline = time.monotonic() + 5
+    classes = {x.lower() for x in app.match_classes}
+    while time.monotonic() < deadline:
+        for win in _kwin_list_windows() or []:
+            if win['cls'].lower() not in classes or win['min']:
+                continue
+            if re.search(r'(?<!\w)' + re.escape(label) + r'(?!\w)', win['title'], re.I):
+                return f'O título da janela de {app_name} mostra {label}.'
+        time.sleep(.25)
+    rc = proc.poll() if proc is not None and hasattr(proc, 'poll') else None
+    if rc not in (None, 0):
+        raise ActionError(f'Falha ao abrir {app_name} com {label} (código {rc}).')
+    return f'Iniciei {app_name} com {label} (carregando).'
+
+
+def _window_matches(specs):
+    tag = 'MOPEN_' + uuid.uuid4().hex
+    js = _KWIN_HELPERS_JS + """
+var specs=%s, wins=workspace.windowList(), ids=[];
+specs.forEach(function(sp){
+    ids.push(wins.filter(function(w){return w.normalWindow && !isProtected(w) && matchesSpec(w,sp);})
+                 .map(function(w){return String(w.internalId);}));
+});
+print("%s:"+JSON.stringify(ids));
+""" % (json.dumps(specs),tag)
+    raw = _kwin_run(js, expect_tag=tag)
+    if raw is None:
+        raise ActionError('KWin indisponível para verificar abertura.')
+    return [set(group) for group in json.loads(raw)]
+
+
+def _is_slow_launch_app(app: App) -> bool:
+    if getattr(app, 'pwa_id', '') or getattr(app, 'flatpak_id', '') or getattr(app, 'waydroid_pkg', ''):
+        return True
+    low = (str(getattr(app, 'id', '')) + ' ' + str(getattr(app, 'short_cmd', ''))).lower()
+    return any(tok in low for tok in ('firefox', 'chrom', 'brave', 'electron', 'discord', 'steam', 'obsidian', 'claude', 'chatgpt'))
+
+
+def _open_checked(names, new_window):
+    queries = _normalize_name_list(names)
+    specs = []
+    labels = []
+    apps = []
+    for q in queries:
+        app, score = find_app(q)
+        if not app or score < .72:
+            raise ActionError(f'Aplicativo não identificado: {q}.')
+        specs.append(_app_match_spec(app))
+        labels.append(app.name)
+        apps.append(app)
+    if not queries:
+        raise ActionError('Informe o nome de um aplicativo.')
+    try:
+        old = _window_matches(specs) if new_window else [set() for _ in specs]
+        kwin_ok = True
+    except ActionError:
+        old = [set() for _ in specs]
+        kwin_ok = False
+    procs: dict[str, subprocess.Popen] = {}
+    token = _LAUNCH_PROCS.set(procs)
+    try:
+        open_apps(queries, new_window=new_window)
+    finally:
+        _LAUNCH_PROCS.reset(token)
+    if not kwin_ok:
+        return f'Iniciei {_format_pt_list(labels)}.'
+    timeout = 6.0 if any(_is_slow_launch_app(a) for a in apps) else 3.5
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            current = _window_matches(specs)
+        except ActionError:
+            return f'Iniciei {_format_pt_list(labels)} (carregando a janela).'
+        ready = [label for label, now, before in zip(labels, current, old) if now - before]
+        absent = [label for label, now, before in zip(labels, current, old) if not now - before]
+        if len(current) == len(specs) and not absent:
+            return f'Janelas confirmadas pelo KWin: {_format_pt_list(labels)}.'
+        for label in absent:
+            proc = procs.get(label)
+            if proc is not None and hasattr(proc, 'poll'):
+                rc = proc.poll()
+                if rc not in (None, 0):
+                    raise ActionError(f'Falha ao abrir {label} (código {rc}).')
+        if time.monotonic() >= deadline:
+            if ready:
+                return f'Janelas confirmadas: {_format_pt_list(ready)}. Iniciei {_format_pt_list(absent)} (carregando a janela).'
+            return f'Iniciei {_format_pt_list(absent or labels)} (carregando a janela).'
+        time.sleep(.18)
 
 
 def open_app(name: str, *, new_window: bool = False) -> str:
@@ -891,7 +1240,7 @@ def open_apps(names: list[str] | str, *, new_window: bool = False) -> str:
     if opened:
         parts.append(f'Abrindo {_format_pt_list(opened)}.')
     if brought:
-        parts.append(f'Trouxe para a frente: {_format_pt_list(brought)}.')
+        parts.append(f'Janelas desminimizadas: {_format_pt_list(brought)}.')
     if missing:
         parts.append(f'Não achei: {_format_pt_list(missing)}.')
     return ' '.join(parts)
@@ -1008,12 +1357,12 @@ def close_apps(names: list[str] | str, *, force: bool = False) -> str:
     if closed:
         parts.append(f'Fechei {_format_pt_list(closed)}.')
     if forced:
-        parts.append(f'Encerrei {_format_pt_list(forced)}.')
+        parts.append(f'Solicitei encerramento de {_format_pt_list(forced)}. Saída do processo não confirmada.')
     if not_open:
         if len(not_open) == 1 and not closed and not forced:
-            parts.append(f'{not_open[0]} não estava aberto.')
+            parts.append(f'Não encontrei janela de {not_open[0]}.')
         else:
-            parts.append(f'Não estavam abertos: {_format_pt_list(not_open)}.')
+            parts.append(f'Não encontrei janelas de {_format_pt_list(not_open)}.')
     return ' '.join(parts)
 
 
@@ -1139,36 +1488,89 @@ def media(action: str) -> str:
         if p == 'cambrith_wallpaper':
             wp_playing = (st == 'playing')
         elif st == 'playing':
+            if not ext_playing:
+                target = p
             ext_playing = True
     if wp_playing or not ext_playing:
         return wallpaper_music(action)
-    res = subprocess.run(['playerctl', *cmds[action]], capture_output=True, text=True, timeout=4, check=False)
-    if res.returncode != 0:
-        return wallpaper_music(action)
-    return {
-        'play': 'Tocando.', 'pause': 'Pausado.', 'toggle': 'Pronto.',
-        'next': 'Próxima.', 'previous': 'Anterior.', 'stop': 'Parado.',
-    }[action]
+    # Mantenha o mesmo player durante toda a operação.
+    def query(*args):
+        res = subprocess.run(['playerctl', '-p', target, *args], capture_output=True,
+                             text=True, timeout=2, check=False)
+        if res.returncode:
+            raise ActionError('O reprodutor não confirmou a operação.')
+        return res.stdout.strip()
+
+    track = ('metadata', '--format', '{{mpris:trackid}} {{xesam:title}}')
+    changing = action in ('next', 'previous')
+    old = query(*track) if changing else ''
+    old_status = query('status') if action == 'toggle' else ''
+    query(*cmds[action])
+    if action == 'toggle':
+        goal = 'Paused' if old_status == 'Playing' else 'Playing'
+    else:
+        goal = {'play': 'Playing', 'pause': 'Paused', 'stop': 'Stopped'}.get(action)
+    for _ in range(10):
+        try:
+            observed = query(*track) if changing else query('status')
+        except ActionError:
+            observed = ''
+        if changing:
+            if old and observed and observed != old:
+                return 'Faixa alterada.'
+            if action == 'previous':
+                try:
+                    pos = float(query('position') or 99)
+                    if pos < 4.0:
+                        return 'Faixa reiniciada.'
+                except (ActionError, ValueError):
+                    pass
+        elif observed == goal:
+            return {'Paused': 'Pausado.', 'Playing': 'Tocando.', 'Stopped': 'Parado.'}[goal]
+        time.sleep(0.1)
+    return 'Comando enviado ao reprodutor.'
 
 
 def volume(action: str, value: int | None = None) -> str:
     sink = '@DEFAULT_AUDIO_SINK@'
     if not shutil.which('wpctl'):
         raise ActionError('wpctl não está disponível.')
-    if action == 'up':
-        args, msg = ['set-volume', '-l', '1.0', sink, f'{value or 10}%+'], 'Volume aumentado.'
-    elif action == 'down':
-        args, msg = ['set-volume', sink, f'{value or 10}%-'], 'Volume diminuído.'
-    elif action == 'set' and value is not None and 0 <= value <= 100:
-        args, msg = ['set-volume', sink, f'{value}%'], f'Volume em {value} por cento.'
-    elif action == 'mute':
-        args, msg = ['set-mute', sink, '1'], 'Som desligado.'
-    elif action == 'unmute':
-        args, msg = ['set-mute', sink, '0'], 'Som ligado.'
-    else:
+
+    def command(*args):
+        res = subprocess.run(['wpctl', *args], capture_output=True, text=True, timeout=3, check=False,
+                             env={**os.environ,'LC_ALL':'C'})
+        if res.returncode:
+            raise ActionError('O PipeWire não respondeu ao controle de áudio.')
+        return res.stdout
+
+    def read():
+        output = command('get-volume', sink)
+        match = re.search(r'Volume:\s*([0-9.]+)',output)
+        if not match:
+            raise ActionError('Volume não disponível.')
+        return round(float(match[1])*100), '[MUTED]' in output
+
+    level, muted = read()
+    if action in ('mute','unmute'):
+        muted = action=='mute'
+        command('set-mute',sink,'1' if muted else '0')
+    elif action in ('up','down','set'):
+        if value is None and action!='set':
+            value=10
+        if value is None or not 0<=value<=100:
+            raise ActionError('Escolha um valor de 0 a 100.')
+        if action == 'up' and level>100:
+            raise ActionError('A saída já está amplificada.')
+        level = value if action=='set' else (min(100,level+value) if action=='up' else max(0,level-value))
+        command('set-volume',sink,f'{level}%')
+    elif action!='status':
         raise ActionError('Ação de volume inválida.')
-    subprocess.run(['wpctl', *args], capture_output=True, timeout=3, check=False)
-    return msg
+    for _ in range(6):
+        actual, silent = read()
+        if abs(actual - level) <= 1 and silent == muted:
+            return f'Volume em {actual} por cento.' + (' Som silenciado.' if silent else ' Som ligado.')
+        time.sleep(.06)
+    raise ActionError(f'Ajuste não confirmado. Volume observado de {actual}%.')
 
 
 def lock_screen() -> str:
@@ -1239,6 +1641,26 @@ def run_command(command: str, timeout: float = 60) -> str:
 # -- ferramentas (Gemini Live e MCP) -----------------------------------------------------------------
 
 TOOL_DECLARATIONS = [
+    {
+        'name':'abrir_local',
+        'description':'Abre pasta no Dolphin, arquivo ou projeto no VSCodium ou nota existente no Obsidian. Confere o nome no título da janela.',
+        'parameters':{'type':'OBJECT','required':['app','path'],'properties':{
+            'app':{'type':'STRING','enum':['Dolphin','VSCodium','Obsidian']},
+            'path':{'type':'STRING','description':'Caminho local na pasta pessoal ou nome exato da nota do cofre'},
+        }},
+    },
+    {
+        'name':'rotina',
+        'description':'Lista (list), salva (save), executa (run) rotinas de janelas ou desfaz (undo) a última organização temporária. Não fecha apps nem desfaz mudanças permanentes no Meta+T.',
+        'parameters':{'type':'OBJECT','required':['action'],'properties':{
+            'action':{'type':'STRING','enum':['list','run','save','undo']},
+            'name':{'type':'STRING','description':'Nome da rotina, como estudo, pesquisa, desenvolvimento ou arquivos'},
+            'apps':{'type':'ARRAY','items':{'type':'STRING'},'description':'Dois a seis apps instalados, ao salvar'},
+            'preset':{'type':'STRING','enum':['halves','columns','rows','master_stack','stack_master','top_stack','grid_2x2','thirds']},
+            'ratios':{'type':'ARRAY','items':{'type':'NUMBER'}},
+            'screen':{'type':'STRING'},
+        }},
+    },
     {
         'name': 'open_app',
         'description': (
@@ -1324,7 +1746,7 @@ TOOL_DECLARATIONS = [
         'parameters': {
             'type': 'OBJECT',
             'properties': {
-                'action': {'type': 'STRING', 'enum': ['up', 'down', 'set', 'mute', 'unmute']},
+                'action': {'type': 'STRING', 'enum': ['up', 'down', 'set', 'mute', 'unmute', 'status']},
                 'value': {'type': 'INTEGER', 'description': 'Porcentagem (0 a 100) para set, ou passo para up/down'},
             },
             'required': ['action'],
@@ -1451,6 +1873,144 @@ TOOL_DECLARATIONS = [
         },
     },
     {
+        'name': 'desktop_weather',
+        'description': (
+            'Consulta todos os dados ao vivo do widget de clima da área de trabalho (temperatura, sensação, chuva e trajetória '
+            'de 15 em 15 min, votos/leitura de cada fonte no consenso, umidade, orvalho, vento, pressão, UV, qualidade do ar AQI, '
+            'nascer/pôr do sol, alertas oficiais INMET, previsão horária e de 5 dias e qual provedor está ativo), '
+            'além de permitir atualizar, listar provedores ou trocar cidade/provedor.'
+        ),
+        'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+                'action': {
+                    'type': 'STRING',
+                    'enum': ['status', 'refresh', 'set_provider', 'set_city', 'providers'],
+                    'description': 'Ação: status (ler tudo do widget), refresh (atualizar agora), set_provider, set_city ou providers',
+                },
+                'city': {'type': 'STRING', 'description': 'Nome da cidade (opcional em status/refresh; obrigatório em set_city)'},
+                'provider': {
+                    'type': 'STRING',
+                    'description': 'Provedor de clima: consenso, ecmwf, metno, openmeteo, icon ou gfs',
+                },
+                'force': {'type': 'BOOLEAN', 'description': 'Se true, ignora o cache e força consulta nova nos provedores'},
+            },
+        },
+    },
+    {
+        'name': 'kwin_windows',
+        'description': (
+            'Gerenciamento profissional de janelas e Tiling customizado do KDE Plasma / KWin (Super+T e Shift+arrastar), '
+            'áreas de trabalho virtuais e visão geral. Permite criar qualquer grade/divisão proporcional (metades 50/50, '
+            '60/40, terços, ultrawide 25/50/25, master_stack, stack_master, top_stack, grade 2x2, colunas, linhas ou '
+            'árvore custom) e encaixar aplicativos em lados/espaços específicos (abrindo apps faltantes se open_missing=true), '
+            'organizar todas as janelas visíveis (arrange), fazer snap rápido, trocar janelas de lugar (swap), '
+            'maximizar/minimizar/tela cheia/sempre no topo/transparência/mover de monitor e gerenciar desktops virtuais.'
+        ),
+        'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+                'action': {
+                    'type': 'STRING',
+                    'enum': [
+                        'tile_layout', 'get_tiling', 'arrange', 'list_windows',
+                        'snap', 'swap', 'window_action', 'desktops', 'workspace_action',
+                    ],
+                    'description': 'Ação principal no gerenciador de janelas KWin',
+                },
+                'screen': {'type': 'STRING', 'description': 'Monitor alvo (ex.: principal, externo, notebook, HDMI-A-1, eDP-1, atual)'},
+                'preset': {
+                    'type': 'STRING',
+                    'description': 'Layout para tile_layout/arrange: halves, thirds, ultrawide, columns, rows, master_stack, stack_master, top_stack, grid_2x2 ou custom',
+                },
+                'ratios': {
+                    'type': 'ARRAY',
+                    'items': {'type': 'NUMBER'},
+                    'description': 'Proporções opcionais (ex.: [50, 50], [60, 40], [25, 50, 25])',
+                },
+                'layout_tree': {'type': 'STRING', 'description': 'JSON de árvore KWin customizada quando preset="custom"'},
+                'padding': {'type': 'INTEGER', 'description': 'Espaçamento entre janelas em pixels (0 a 48)'},
+                'assignments': {
+                    'type': 'ARRAY',
+                    'items': {
+                        'type': 'OBJECT',
+                        'properties': {
+                            'app': {'type': 'STRING'},
+                            'slot': {'type': 'STRING'},
+                        },
+                    },
+                    'description': 'Lista de janelas e posições no layout, ex.: [{"app":"Firefox","slot":"left"},{"app":"Tabby","slot":"right"}]',
+                },
+                'apps': {
+                    'type': 'ARRAY',
+                    'items': {'type': 'STRING'},
+                    'description': 'Lista ordenada de apps para encaixar em tile_layout ou organizar automaticamente em arrange',
+                },
+                'app': {'type': 'STRING', 'description': 'App ou janela alvo (use "current" para a janela ativa)'},
+                'target_app': {'type': 'STRING', 'description': 'Segundo app para action="swap"'},
+                'position': {'type': 'STRING', 'description': 'Posição para snap: left, right, top, bottom, top_left, top_right, bottom_left, bottom_right, center, float ou número do slot'},
+                'tile_index': {'type': 'INTEGER', 'description': 'Índice 1..N do espaço no layout Super+T atual para snap'},
+                'subaction': {'type': 'STRING', 'description': 'Para window_action (maximize, minimize, minimize_others, fullscreen, keep_above, opacity, center, move_resize, move_to_screen, move_to_desktop, close), desktops (list, switch, create, remove, rename, set_rows) ou workspace_action (show_desktop, restore_desktop, overview, present_windows, grid, tile_editor)'},
+                'desktop': {'type': 'STRING', 'description': 'Número, nome, next ou previous da área de trabalho virtual'},
+                'name': {'type': 'STRING', 'description': 'Nome para criar ou renomear área de trabalho virtual'},
+                'rows': {'type': 'INTEGER', 'description': 'Número de linhas para desktops set_rows'},
+                'opacity': {'type': 'NUMBER', 'description': 'Opacidade para window_action="opacity" (0.15 a 1.0 ou 15 a 100)'},
+                'x': {'type': 'STRING', 'description': 'Posição X em px ou % para move_resize'},
+                'y': {'type': 'STRING', 'description': 'Posição Y em px ou % para move_resize'},
+                'width': {'type': 'STRING', 'description': 'Largura em px ou % para move_resize'},
+                'height': {'type': 'STRING', 'description': 'Altura em px ou % para move_resize'},
+                'open_missing': {'type': 'BOOLEAN', 'description': 'Se true (padrão), abre automaticamente apps da lista que não tiverem janela aberta'},
+                'count': {'type': 'INTEGER', 'description': 'Número de divisões para columns/rows'},
+            },
+            'required': ['action'],
+        },
+    },
+    {
+        'name': 'kde_settings',
+        'description': (
+            'Controle pleno sobre qualquer configuração do KDE Plasma 6 com recarga ao vivo via D-Bus e CLI oficial: '
+            'appearance (tema claro/escuro, esquema de cores, cor de destaque, cursor, ícones, wallpaper, fonte), '
+            'display (brilho de monitores, escala, resolução, taxa Hz, monitor principal, rotação, HDR, VRR), '
+            'night_light (Luz Noturna e temperatura K), power (perfil power-saver/balanced/performance, bateria, tempos de energia), '
+            'effects (efeitos KWin, velocidade de animação, foco, padding de tiling), panels (painéis/dock: altura, posição, auto-ocultar, flutuante, widgets), '
+            'input (layout teclado, velocidade mouse, rolagem natural, toque para clicar, clique único), '
+            'connectivity (saída de áudio/microfone, Wi-Fi, Bluetooth, Não Perturbe, bloqueio de tela), '
+            'shortcuts (listar/disparar atalhos globais), kcm (listar/abrir páginas das Configurações do Sistema) e '
+            'config (motor universal kreadconfig6/kwriteconfig6 em qualquer arquivo ~/.config/*rc ou kdeglobals).'
+        ),
+        'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+                'domain': {
+                    'type': 'STRING',
+                    'enum': [
+                        'appearance', 'display', 'night_light', 'power',
+                        'effects', 'panels', 'input', 'connectivity',
+                        'shortcuts', 'kcm', 'config',
+                    ],
+                    'description': 'Domínio de configuração do KDE Plasma',
+                },
+                'action': {
+                    'type': 'STRING',
+                    'description': 'Ação no domínio: status, list, set, configure, enable, disable, toggle, brightness, set_profile, audio_status, set_audio_output, set_audio_input, wifi_on, wifi_off, wifi_connect, bluetooth_on, bluetooth_off, bluetooth_connect, dnd_on, dnd_off, dnd_toggle, trigger, open, list_configs, config_get, config_set, config_delete',
+                },
+                'target': {'type': 'STRING', 'description': 'Alvo opcional (monitor, efeito, painel, dispositivo Bluetooth/áudio, módulo KCM, nome do atalho ou filtro)'},
+                'key': {'type': 'STRING', 'description': 'Chave específica (ou componente no domínio shortcuts)'},
+                'value': {'type': 'STRING', 'description': 'Valor direto para a configuração ou brilho/perfil/dispositivo'},
+                'settings': {'type': 'STRING', 'description': 'JSON com múltiplos ajustes para o domínio (ex.: {"scale":1.25,"primary":true} ou {"color_scheme":"escuro"})'},
+                'file': {'type': 'STRING', 'description': 'Nome do arquivo em ~/.config para domain="config" (ex.: kwinrc, kdeglobals, plasma-org.kde.plasma.desktop-appletsrc)'},
+                'group': {'type': 'STRING', 'description': 'Nome do grupo para domain="config" (ex.: NightColor)'},
+                'groups': {
+                    'type': 'ARRAY',
+                    'items': {'type': 'STRING'},
+                    'description': 'Lista de grupos aninhados para kreadconfig6/kwriteconfig6 (ex.: ["Tiling","uuid1","uuid2"])',
+                },
+                'val_type': {'type': 'STRING', 'description': 'Tipo opcional do kwriteconfig6: bool, int, path'},
+            },
+            'required': ['domain'],
+        },
+    },
+    {
         'name': 'lock_screen',
         'description': 'Bloqueia a tela do computador.',
         'parameters': {'type': 'OBJECT', 'properties': {}},
@@ -1461,17 +2021,19 @@ TOOL_DECLARATIONS = [
 def run_tool(name: str, args: dict) -> str:
     """Executa uma ferramenta e devolve o texto do resultado (erros viram texto, nunca exceção)."""
     try:
+        if name == 'abrir_local':
+            return _local_target(str(args.get('app') or ''), str(args.get('path') or ''))
+        if name == 'rotina':
+            from minerva_voice.workspaces import routine
+            return routine(str(args.get('action') or 'list'), str(args.get('name') or ''),
+                           args.get('apps'), str(args.get('preset') or ''), args.get('ratios'), args.get('screen'))
         if name == 'plasma_script':
             return plasma_script(str(args.get('script') or ''))
         if name == 'open_app':
             new_win = bool(args.get('new_window'))
             raw_names = args.get('names')
-            if isinstance(raw_names, list) and raw_names:
-                return open_apps([str(x) for x in raw_names], new_window=new_win)
-            raw_name = str(args.get('name') or '')
-            if not raw_name and isinstance(raw_names, str):
-                raw_name = raw_names
-            return open_apps(raw_name, new_window=new_win) if ',' in raw_name or ';' in raw_name else open_app(raw_name, new_window=new_win)
+            names = raw_names if isinstance(raw_names, (list,str)) and raw_names else str(args.get('name') or '')
+            return _open_checked(names,new_win)
         if name == 'close_app':
             force = bool(args.get('force'))
             raw_names = args.get('names')
@@ -1518,6 +2080,52 @@ def run_tool(name: str, args: dict) -> str:
                 agent=args.get('agent'),
                 include_recent=bool(args.get('include_recent')),
             )
+        if name == 'desktop_weather':
+            return desktop_weather(
+                action=str(args.get('action') or 'status'),
+                city=args.get('city'),
+                provider=args.get('provider'),
+                force=bool(args.get('force')),
+            )
+        if name == 'kwin_windows':
+            return kwin_windows(
+                str(args.get('action') or 'list_windows'),
+                screen=args.get('screen'),
+                preset=str(args.get('preset') or ''),
+                ratios=args.get('ratios'),
+                layout_tree=args.get('layout_tree'),
+                padding=int(args['padding']) if isinstance(args.get('padding'), (int, float)) else None,
+                assignments=args.get('assignments'),
+                apps=args.get('apps'),
+                app=args.get('app'),
+                target_app=args.get('target_app'),
+                position=str(args.get('position') or 'left'),
+                tile_index=int(args['tile_index']) if isinstance(args.get('tile_index'), (int, float)) else None,
+                subaction=args.get('subaction'),
+                desktop=args.get('desktop'),
+                name=args.get('name'),
+                rows=int(args['rows']) if isinstance(args.get('rows'), (int, float)) else None,
+                opacity=float(args['opacity']) if isinstance(args.get('opacity'), (int, float)) else None,
+                x=args.get('x'),
+                y=args.get('y'),
+                width=args.get('width'),
+                height=args.get('height'),
+                open_missing=bool(args.get('open_missing', True)),
+                count=int(args['count']) if isinstance(args.get('count'), (int, float)) else None,
+            )
+        if name == 'kde_settings':
+            return kde_settings(
+                str(args.get('domain') or ''),
+                str(args.get('action') or 'status'),
+                target=str(args.get('target') or ''),
+                key=str(args.get('key') or ''),
+                value=args.get('value'),
+                settings=args.get('settings'),
+                file=str(args.get('file') or ''),
+                group=str(args.get('group') or ''),
+                groups=args.get('groups'),
+                val_type=args.get('val_type'),
+            )
         if name == 'lock_screen':
             return lock_screen()
         if name == 'get_datetime':
@@ -1525,7 +2133,7 @@ def run_tool(name: str, args: dict) -> str:
         if name == 'run_command':
             return run_command(str(args.get('command') or ''))
         return f'Ferramenta desconhecida: {name}'
-    except (ActionError, DesktopWidgetError) as exc:
+    except (ActionError, DesktopWidgetError, KWinWindowError, KDESettingsError) as exc:
         return f'Erro: {exc}'
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return f'Erro: {type(exc).__name__}'
@@ -1547,5 +2155,6 @@ def json_schema(decl: dict) -> dict:
 __all__ = [
     'run_tool', 'TOOL_DECLARATIONS', 'find_app', 'list_apps', 'app_inventory',
     'open_app', 'open_apps', 'close_app', 'close_apps', 'list_open_apps',
-    'desktop_widgets', 'wallpaper_music', 'ai_agents_status', 'json_schema',
+    'desktop_widgets', 'desktop_weather', 'wallpaper_music', 'ai_agents_status',
+    'kwin_windows', 'kde_settings', 'json_schema',
 ]

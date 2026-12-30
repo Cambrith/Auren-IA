@@ -107,7 +107,7 @@ class Settings:
     gemini_api_key: str = field(default='', repr=False)
     live_model: str = 'gemini-4-live'
     live_voice: str = 'Kore'
-    live_barge_in: bool = False
+    live_barge_in: bool = True
     # Ciclo de vida: sem nenhum cliente por watchdog_s, o pipeline encerra (modelos saem da memória)
     watchdog_s: float = 600
     startup_grace_s: float = 20
@@ -141,7 +141,7 @@ def load_settings() -> Settings:
         gemini_api_key=_env('GEMINI_API_KEY') or _env('GOOGLE_API_KEY') or _auren_key('generativelanguage.googleapis.com'),
         live_model=_env('MINERVA_LIVE_MODEL', 'gemini-4-live'),
         live_voice=_env('MINERVA_LIVE_VOICE', 'Kore'),
-        live_barge_in=_env('MINERVA_LIVE_BARGE_IN', '0').lower() in ('1', 'true', 'yes', 'on'),
+        live_barge_in=_env('MINERVA_LIVE_BARGE_IN', '1').lower() in ('1', 'true', 'yes', 'on'),
         wake=_env('MINERVA_WAKE', '0').lower() in ('1', 'true', 'yes', 'on'),
         wake_words=tuple(w.strip().lower() for w in _env('MINERVA_WAKE_WORDS', 'minerva').split(',') if w.strip()),
         wake_model=_env('MINERVA_WAKE_MODEL', 'base'),

@@ -202,7 +202,9 @@ class MicStream:
                 sources = await list_real_sources()
                 muted = any(s.get('name') == self.active_source and s.get('mute') for s in sources)
                 ok, cur_src, _ = await self.check_available()
-                if not muted and (not ok or (cur_src and cur_src != self.active_source)):
+                if not muted and (not ok or (cur_src and cur_src != self.active_source)
+                                  or time.monotonic() - getattr(self, '_zero_retry', -90) >= 60):
+                    self._zero_retry = time.monotonic()
                     self.reopening = True
                     return None
         else:

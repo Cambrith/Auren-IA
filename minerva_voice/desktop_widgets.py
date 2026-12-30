@@ -28,6 +28,8 @@ MPRIS_PLAYER = 'cambrith_wallpaper'
 WALLPAPER_DIR = Path.home() / '.local' / 'share' / 'plasma' / 'wallpapers' / WALLPAPER_PLUGIN / 'contents'
 POMODORO_STATE_FILE = Path.home() / '.local' / 'share' / 'cambrith-wallpaper' / 'pomodoro' / 'estado.json'
 MPRIS_STATE_FILE = Path.home() / '.cache' / 'cambrith-wallpaper' / 'mpris.json'
+WEATHER_CACHE_FILE = Path.home() / '.cache' / 'cambrith-wallpaper' / 'clima.json'
+WEATHER_CURRENT_FILE = Path.home() / '.cache' / 'cambrith-wallpaper' / 'clima_atual.json'
 TAGS_CACHE_FILE = Path.home() / '.cache' / 'cambrith-wallpaper' / 'tags.json'
 FAVORITES_FILE = Path.home() / '.config' / 'cambrith-wallpaper' / 'favorites.json'
 DEFAULT_MUSIC_DIR = Path.home() / 'Músicas' / 'Papel de Parede'
@@ -57,6 +59,9 @@ WIDGET_SCHEMA: dict[str, tuple[type, object, object]] = {
     'ClockShowSystem': (bool, False, None),
     'ClockShowWeather': (bool, True, None),
     'WeatherCity': (str, '', None),
+    'WeatherProvider': (str, 'consenso', {'consenso', 'ecmwf', 'metno', 'openmeteo', 'icon', 'gfs'}),
+    'WeatherRefreshMin': (int, 15, (5, 180)),
+    'WeatherShowAlerts': (bool, True, None),
     # Player de música
     'ShowPlayer': (bool, True, None),
     'PlayerStyle': (str, 'completo', {'completo', 'compacto'}),
@@ -134,6 +139,7 @@ WIDGET_SCHEMA: dict[str, tuple[type, object, object]] = {
     'MusicReactiveStrength': (float, 0.55, (0.0, 1.0)),
     'MusicReactiveMode': (str, 'teclado', None),
     'AccentColor': (str, '#7fc4ff', None),
+    'CornerPos': (str, 'inferior', {'inferior', 'superior'}),
 }
 
 EQ_PRESETS: dict[str, str] = {
@@ -242,6 +248,14 @@ _DND_ALIASES = {'nao perturbe', 'não perturbe', 'dnd', 'modo foco', 'foco'}
 _SETTING_ALIASES: dict[str, str] = {
     'cidade': 'WeatherCity',
     'city': 'WeatherCity',
+    'provedor': 'WeatherProvider',
+    'provedor_clima': 'WeatherProvider',
+    'provedor clima': 'WeatherProvider',
+    'provider': 'WeatherProvider',
+    'intervalo_clima': 'WeatherRefreshMin',
+    'alertas_clima': 'WeatherShowAlerts',
+    'canto': 'CornerPos',
+    'posicao_canto': 'CornerPos',
     'tamanho_relogio': 'ClockSize',
     'tamanho relogio': 'ClockSize',
     'cor_relogio': 'ClockColor',
@@ -274,15 +288,49 @@ _SETTING_ALIASES: dict[str, str] = {
 }
 
 _SUMMARY_KEYS = [
-    'ShowClock', 'ClockShowWeather', 'WeatherCity', 'ClockSize',
+    'ShowClock', 'ClockShowWeather', 'WeatherCity', 'WeatherProvider', 'WeatherRefreshMin', 'WeatherShowAlerts', 'ClockSize',
     'ShowPlayer', 'PlayerStyle', 'ShowVisualizer', 'ShowLyrics', 'EqEnabled', 'EqPreset',
     'MusicFolder', 'MusicPlaylist', 'MusicVolume', 'Shuffle', 'RepeatCount',
     'ShowPomodoro', 'PomodoroFocusMin', 'PomodoroShortMin', 'PomodoroLongMin',
     'PomodoroWhiteNoise', 'PomodoroNoiseType', 'PomodoroNoiseVolume', 'FocusDoNotDisturb',
     'ShowStats', 'StatsStyle',
     'ShowAgents', 'AgentsStyle',
-    'Rain', 'RainAmount', 'Vignette', 'TimeTint', 'Grain', 'MusicReactive', 'AccentColor',
+    'Rain', 'RainAmount', 'Vignette', 'TimeTint', 'Grain', 'MusicReactive', 'AccentColor', 'CornerPos',
 ]
+
+WEATHER_PROVIDERS: dict[str, str] = {
+    'consenso': 'Consenso (ECMWF · Open-Meteo · MET Norway)',
+    'ecmwf': 'Open-Meteo (ECMWF IFS)',
+    'metno': 'MET Norway (Yr.no)',
+    'openmeteo': 'Open-Meteo (Automático)',
+    'icon': 'Open-Meteo (DWD ICON)',
+    'gfs': 'Open-Meteo (NOAA GFS)',
+}
+
+WEATHER_PROVIDER_ALIASES: dict[str, str] = {
+    'consenso': 'consenso',
+    'multi': 'consenso',
+    'multi-fonte': 'consenso',
+    'multifonte': 'consenso',
+    'ecmwf': 'ecmwf',
+    'europeu': 'ecmwf',
+    'metno': 'metno',
+    'met norway': 'metno',
+    'yr': 'metno',
+    'yr.no': 'metno',
+    'norway': 'metno',
+    'noruega': 'metno',
+    'openmeteo': 'openmeteo',
+    'open-meteo': 'openmeteo',
+    'auto': 'openmeteo',
+    'automatico': 'openmeteo',
+    'icon': 'icon',
+    'dwd': 'icon',
+    'alemao': 'icon',
+    'gfs': 'gfs',
+    'noaa': 'gfs',
+    'americano': 'gfs',
+}
 
 
 class DesktopWidgetError(Exception):
@@ -507,6 +555,11 @@ def desktop_widgets(action: str, widget: str | None = None, settings: dict | str
             return '; '.join(parts) + '.' if parts else f'Widget "{widget}" não reconhecido.'
 
         city = str(cfg.get('WeatherCity') or '').strip() or 'automática'
+        w_prov = str(cfg.get('WeatherProvider') or 'consenso').strip() or 'consenso'
+        w_snap = _read_weather_snapshot(city, w_prov)
+        w_extra = ''
+        if w_snap:
+            w_extra = f', leitura: {w_snap.get("temp")}°C ({w_snap.get("desc")}) via {w_snap.get("fonte")}'
         pl = str(cfg.get('MusicPlaylist') or '').strip() or 'todas as músicas'
         pomo_txt = ''
         if pomo:
@@ -514,7 +567,7 @@ def desktop_widgets(action: str, widget: str | None = None, settings: dict | str
             rem_min = max(0, round(float(pomo.get('remainingMs') or 0) / 60000))
             pomo_txt = f' ({phase}, {"rodando" if pomo.get("running") else "pausado"}, {rem_min} min restantes, {pomo.get("completedToday", 0)} hoje)'
         lines = [
-            f'Relógio: {_onoff(cfg["ShowClock"])} (tamanho {cfg["ClockSize"]}px) | Clima: {_onoff(cfg["ClockShowWeather"])} (cidade: {city})',
+            f'Relógio: {_onoff(cfg["ShowClock"])} (tamanho {cfg["ClockSize"]}px) | Clima: {_onoff(cfg["ClockShowWeather"])} (cidade: {city}, provedor: {w_prov}{w_extra})',
             f'Player de música: {_onoff(cfg["ShowPlayer"])} ({cfg["PlayerStyle"]}), playlist "{pl}", volume {cfg["MusicVolume"]}%, visualizador {_onoff(cfg["ShowVisualizer"])}, letras {_onoff(cfg["ShowLyrics"])}, equalizador {_onoff(cfg["EqEnabled"])} ({cfg["EqPreset"]})',
             f'Pomodoro: {_onoff(cfg["ShowPomodoro"])}{pomo_txt} | Ruído branco: {_onoff(cfg["PomodoroWhiteNoise"])} ({cfg["PomodoroNoiseType"]}, {cfg["PomodoroNoiseVolume"]}%) | Não Perturbe: {_onoff(dnd_active)}',
             f'Cartão do sistema: {_onoff(cfg["ShowStats"])} ({cfg["StatsStyle"]}) | Painel de agentes de IA: {_onoff(cfg["ShowAgents"])} ({cfg["AgentsStyle"]})',
@@ -1677,9 +1730,208 @@ def ai_agents_status(
     return '\n'.join(lines)
 
 
+def _normalize_weather_provider(provider: str | None) -> str:
+    norm = _norm(provider or '')
+    if not norm:
+        return 'consenso'
+    if norm in WEATHER_PROVIDER_ALIASES:
+        return WEATHER_PROVIDER_ALIASES[norm]
+    if norm in WEATHER_PROVIDERS:
+        return norm
+    raise DesktopWidgetError(
+        f'Provedor de clima inválido: {provider!r}. Opções: {", ".join(WEATHER_PROVIDERS.keys())}.'
+    )
+
+
+def _read_weather_snapshot(city: str | None = None, provider: str | None = None, ttl_sec: int = 900) -> dict | None:
+    now = time.time()
+    candidates: list[dict] = []
+    try:
+        snap = json.loads(WEATHER_CURRENT_FILE.read_text(encoding='utf-8'))
+        if isinstance(snap, dict) and snap.get('v') == 5:
+            candidates.append(snap)
+    except (OSError, ValueError):
+        pass
+    try:
+        cache = json.loads(WEATHER_CACHE_FILE.read_text(encoding='utf-8'))
+        if isinstance(cache, dict) and city and provider:
+            k = f'{city.strip().casefold()}|{provider}'
+            entry = cache.get(k)
+            if isinstance(entry, dict) and entry.get('v') == 5:
+                candidates.append(entry)
+    except (OSError, ValueError):
+        pass
+
+    city_cf = (city or '').strip().casefold()
+    for item in candidates:
+        if provider and item.get('provider_id') != provider:
+            continue
+        if city_cf and city_cf not in str(item.get('cidade') or '').casefold() and str(item.get('cidade') or '').casefold() not in city_cf:
+            continue
+        if (now - float(item.get('ts') or 0)) <= max(60, ttl_sec):
+            return item
+    return None
+
+
+def _run_sistema_clima(city: str, provider: str, force: bool = False, include_alerts: bool = True, ttl_sec: int = 900) -> dict:
+    script = WALLPAPER_DIR / 'code' / 'sistema.py'
+    if not script.exists():
+        raise DesktopWidgetError('Script sistema.py do widget não encontrado.')
+    args = ['python3', '-I', str(script), 'clima', city, '--provedor', provider, '--ttl', str(ttl_sec)]
+    if not include_alerts:
+        args.append('--sem-alertas')
+    if force:
+        args.append('--forcar')
+    res = subprocess.run(args, capture_output=True, text=True, timeout=20, check=False)
+    if res.returncode != 0:
+        raise DesktopWidgetError('Falha ao consultar o motor de clima do widget.')
+    try:
+        data = json.loads((res.stdout or '').strip().splitlines()[-1])
+    except (IndexError, ValueError) as exc:
+        raise DesktopWidgetError('Resposta inválida do motor de clima do widget.') from exc
+    if not isinstance(data, dict) or not data.get('ok'):
+        raise DesktopWidgetError(str((data or {}).get('erro') or 'Não foi possível obter o clima.'))
+    return data
+
+
+def _format_weather_report(data: dict, active_provider: str, prefix: str = '') -> str:
+    cidade = data.get('cidade') or 'Cidade configurada'
+    fonte = data.get('fonte') or WEATHER_PROVIDERS.get(active_provider, active_provider)
+    upd = data.get('updated_at') or ''
+    stale = ' (cache offline)' if data.get('stale') else ''
+    lines: list[str] = []
+    if prefix:
+        lines.append(prefix)
+    lines.append(f'Clima em {cidade} · provedor ativo: {fonte} [{data.get("provider_id", active_provider)}] (atualizado às {upd}{stale})')
+    lines.append(
+        f'Agora: {data.get("temp")}°C ({data.get("desc")}), sensação {data.get("feels_like")}°C, '
+        f'mín. {data.get("today_min")}°C / máx. {data.get("today_max")}°C.'
+    )
+
+    rain_head = data.get('rain_headline') or data.get('rain_short') or ''
+    rain_det = data.get('rain_detail') or ''
+    rain_conf = data.get('rain_confidence') or ''
+    rv = data.get('rain_votes') or {}
+    votes_txt = f' ({rv.get("label")})' if isinstance(rv, dict) and rv.get('label') else ''
+    conf_txt = f' | confiança {rain_conf}' if rain_conf else ''
+    lines.append(f'Chuva: {rain_head}{votes_txt}{conf_txt} — {rain_det}. Acumulado hoje: {data.get("precip_today", "0 mm")}.')
+
+    sources = data.get('sources_used') or []
+    if len(sources) >= 2:
+        src_bits = [
+            f'{s.get("name")}: {s.get("temp")}°C, {s.get("desc")} ({s.get("precip_mmh")} mm/h)'
+            for s in sources
+        ]
+        lines.append('Fontes consultadas: ' + ' | '.join(src_bits) + '.')
+
+    m15 = data.get('minutely_15') or []
+    if any(float(s.get('mm') or 0) >= 0.05 for s in m15):
+        m15_txt = ', '.join(f'{s.get("hora")}: {s.get("mm")} mm/h' for s in m15[:6])
+        lines.append(f'Curto prazo (15 em 15 min): {m15_txt}.')
+
+    w_dir = data.get('wind_dir_cardinal') or ''
+    w_gust = data.get('wind_gusts_kmh') or data.get('wind_kmh') or 0
+    press = data.get('pressure_hpa') or 0
+    aqi = data.get('aqi_eu') or 0
+    aqi_lbl = data.get('aqi_label') or ''
+    pm25 = data.get('pm2_5') or 0
+    aqi_part = f'Qualidade do ar: {aqi} ({aqi_lbl}, PM2.5 {pm25} µg/m³)' if aqi else 'Qualidade do ar: indisponível'
+    lines.append(
+        f'Atmosfera: umidade {data.get("humidity")}% (orvalho {data.get("dew_point")}°C), '
+        f'vento {data.get("wind_kmh")} km/h {w_dir} (rajadas {w_gust} km/h), '
+        f'pressão {press} hPa, nuvens {data.get("cloud_cover")}%, UV {data.get("uv_text")}, '
+        f'{data.get("sun_label", "Sol")}: {data.get("sun_time", "--")}, {aqi_part}.'
+    )
+
+    alerts = data.get('alerts') or []
+    if alerts:
+        al_txt = '; '.join(
+            f'{a.get("title")} ({a.get("severity")}' + (f' até {a.get("until")}' if a.get('until') else '') + ')'
+            for a in alerts
+        )
+        lines.append(f'Alertas oficiais INMET: {al_txt}.')
+
+    hourly = data.get('hourly') or []
+    if hourly:
+        h_txt = ', '.join(f'{h.get("hora")} {h.get("temp")}° ({h.get("prob")}%)' for h in hourly[:6])
+        lines.append(f'Próximas horas: {h_txt}.')
+
+    daily = data.get('daily') or []
+    if daily:
+        d_txt = '; '.join(
+            f'{d.get("dia")}: {d.get("min")}–{d.get("max")}° {d.get("desc")} ({d.get("prob")}%)'
+            for d in daily[:5]
+        )
+        lines.append(f'Próximos dias: {d_txt}.')
+
+    return '\n'.join(lines)
+
+
+def desktop_weather(
+    action: str = 'status',
+    city: str | None = None,
+    provider: str | None = None,
+    force: bool = False,
+) -> str:
+    """Lê todos os dados vivos do widget de clima do desktop, provedor ativo, alertas e permite trocar cidade/provedor."""
+    act = _norm(action) or 'status'
+
+    if act == 'providers':
+        cfg = read_wallpaper_config(['WeatherProvider'])
+        cur = str(cfg.get('WeatherProvider') or 'consenso')
+        lines = ['Provedores gratuitos disponíveis no widget de clima:']
+        for pid, label in WEATHER_PROVIDERS.items():
+            mark = ' (ativo agora)' if pid == cur else ''
+            lines.append(f'- {pid}: {label}{mark}')
+        return '\n'.join(lines)
+
+    cfg = read_wallpaper_config(['WeatherCity', 'WeatherProvider', 'WeatherRefreshMin', 'WeatherShowAlerts', 'ClockShowWeather'])
+    cur_city = str(cfg.get('WeatherCity') or '').strip()
+    cur_prov = str(cfg.get('WeatherProvider') or 'consenso').strip() or 'consenso'
+    ttl_sec = max(300, int(cfg.get('WeatherRefreshMin') or 15) * 60)
+    show_alerts = bool(cfg.get('WeatherShowAlerts', True))
+
+    if act == 'set_provider':
+        if not provider or not str(provider).strip():
+            raise DesktopWidgetError('Informe qual provedor de clima usar (consenso, ecmwf, metno, openmeteo, icon, gfs).')
+        new_prov = _normalize_weather_provider(provider)
+        write_wallpaper_config({'WeatherProvider': new_prov})
+        target_city = (city or cur_city).strip()
+        if not target_city:
+            return f'Provedor de clima alterado para {WEATHER_PROVIDERS[new_prov]} [{new_prov}]. Configure uma cidade no widget para consultar.'
+        data = _run_sistema_clima(target_city, new_prov, force=True, include_alerts=show_alerts, ttl_sec=ttl_sec)
+        return _format_weather_report(data, new_prov, prefix=f'Provedor alterado para {WEATHER_PROVIDERS[new_prov]}.')
+
+    if act == 'set_city':
+        if not city or not str(city).strip():
+            raise DesktopWidgetError('Informe o nome da cidade para configurar no widget de clima.')
+        new_city = str(city).strip()
+        target_prov = _normalize_weather_provider(provider) if provider else cur_prov
+        updates: dict[str, object] = {'WeatherCity': new_city, 'ClockShowWeather': True, 'ShowClock': True}
+        if provider:
+            updates['WeatherProvider'] = target_prov
+        write_wallpaper_config(updates)
+        data = _run_sistema_clima(new_city, target_prov, force=True, include_alerts=show_alerts, ttl_sec=ttl_sec)
+        return _format_weather_report(data, target_prov, prefix=f'Cidade do widget atualizada para {data.get("cidade") or new_city}.')
+
+    if act in ('status', 'refresh'):
+        target_city = (city or cur_city).strip()
+        if not target_city:
+            raise DesktopWidgetError('Nenhuma cidade configurada no widget de clima. Use set_city ou informe city.')
+        target_prov = _normalize_weather_provider(provider) if provider else cur_prov
+        do_force = force or (act == 'refresh')
+        data = None if do_force else _read_weather_snapshot(target_city, target_prov, ttl_sec=ttl_sec)
+        if data is None:
+            data = _run_sistema_clima(target_city, target_prov, force=do_force, include_alerts=show_alerts, ttl_sec=ttl_sec)
+        return _format_weather_report(data, target_prov)
+
+    raise DesktopWidgetError(f'Ação desconhecida em desktop_weather: {action}')
+
+
 __all__ = [
     'WIDGET_SCHEMA',
     'EQ_PRESETS',
+    'WEATHER_PROVIDERS',
     'DesktopWidgetError',
     'Track',
     'path_to_wallpaper_url',
@@ -1687,6 +1939,7 @@ __all__ = [
     'write_wallpaper_config',
     'list_plasma_widgets',
     'desktop_widgets',
+    'desktop_weather',
     'get_music_folder',
     'scan_music_library',
     'wallpaper_music',

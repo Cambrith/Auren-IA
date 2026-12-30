@@ -16,6 +16,7 @@ import contextlib
 import json
 import os
 import signal
+import socket
 import sys
 import time
 from collections import deque
@@ -47,6 +48,7 @@ POST_WAKE_SILENCE_MS = 650
 class VoiceDaemon:
     def __init__(self, settings: Settings, *, vad: SileroVAD | None = None) -> None:
         self.s = settings
+        self._state_since = time.monotonic()
         self.state = 'starting'
         self.detail = ''
         self.view = 'orb'
@@ -81,6 +83,8 @@ class VoiceDaemon:
         self._preconnect_ws = None
         self._preconnect_at = 0.0
         self._idle_tick = 0
+        self.voice_level = 0.0
+        self._voice_level_at = 0.0
         self.audio_watcher = AudioWatcher(self._on_audio_change)
         self.server: asyncio.base_events.Server | None = None
         self.stopping = asyncio.Event()
@@ -110,6 +114,7 @@ class VoiceDaemon:
         if state == self.state and detail == self.detail:
             return
         if state != self.state:
+            self._state_since = time.monotonic()
             self.log('debug', f'Estado: {self.state} → {state}')  # no journal: dá para ver quem encerrou
         self.state, self.detail = state, detail
         self.emit({'t': 'state', 'state': state, 'detail': detail, 'mic': self.mic.open})
@@ -134,7 +139,23 @@ class VoiceDaemon:
         }
 
     def _voice_level(self, level: float, bins: list[float]) -> None:
+        now = time.monotonic()
+        cur = self.current_voice_level(now)
+        self.voice_level = max(float(level), cur)
+        self._voice_level_at = now
         self.emit({'t': 'level', 'src': 'voice', 'level': level, 'bins': bins})
+
+    def current_voice_level(self, now: float | None = None) -> float:
+        """Nível recente da saída de voz com decaimento suave (~250 ms) para compensar eco acústico."""
+        if self.voice_level <= 0.0 or self._voice_level_at <= 0.0:
+            return 0.0
+        t = time.monotonic() if now is None else now
+        dt = t - self._voice_level_at
+        if dt >= 0.45:
+            return 0.0
+        if dt <= 0.0:
+            return self.voice_level
+        return self.voice_level * (1.0 - dt / 0.45)
 
     # -- clientes do socket --------------------------------------------------------
     async def _on_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -277,6 +298,8 @@ class VoiceDaemon:
 
     async def stop_live(self) -> None:
         asyncio.ensure_future(self.computer.release())  # conversa encerrada: o indicador sai junto
+        self.voice_level = 0.0
+        self._voice_level_at = 0.0
         await self._cancel_preconnect()
         live, self.live = self.live, None
         if live is not None:
@@ -367,6 +390,8 @@ class VoiceDaemon:
 
     async def _pause_unlocked(self) -> None:
         self._listen_gen += 1
+        self.voice_level = 0.0
+        self._voice_level_at = 0.0
         await self.stop_live()
         await self.stop_mic()
         await self.player.stop()
@@ -445,6 +470,13 @@ class VoiceDaemon:
         while True:
             await asyncio.sleep(2)
             self._idle_tick += 1
+            # O systemd reinicia o processo se o loop travar ou o arranque não concluir.
+            addr = os.getenv('NOTIFY_SOCKET')
+            if addr and os.getenv('WATCHDOG_USEC') and self._idle_tick % 4 == 1:
+                if self.state != 'starting' or time.monotonic() - self._state_since < 45:
+                    with contextlib.suppress(OSError), socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+                        sock.setblocking(False)
+                        sock.sendto(b'WATCHDOG=1', ('\0' + addr[1:]) if addr.startswith('@') else addr)
             if self._preconnect_ws is not None and time.monotonic() - self._preconnect_at > 12.0:
                 await self._cancel_preconnect()
             if (
@@ -485,13 +517,16 @@ class VoiceDaemon:
         if spotter is not None:
             spotter.reset()  # a fala da última ativação não pode "gastar" o aviso da próxima
         early: tuple[str | None, float] | None = None  # (resto já ouvido, segundos conferidos) depois do nome
-        voice: asyncio.Task | None = None  # comparação com o perfil de voz do Mestre (orbe na hora)
-        voiced = 0  # comparações já feitas nesta fala (aos 0,9 s e aos 1,3 s: o nome pode estar acabando)
+        voice: asyncio.Task | None = None  # comparação com o perfil de voz do Mestre (descarta fala alheia)
+        strong_voice: asyncio.Task | None = None  # dupla confirmação de voz para Vosk 'strong'
+        strong_seen = 0.0
+        was_strong = False
+        voiced = 0  # comparações já feitas nesta fala (aos 0,9 s e aos 1,3 s)
         voice_rejected = False  # perfil de voz descartou claramente outra pessoa: dispensa Whisper
         voiced_after_wake = 0
         read_task: asyncio.Task | None = None
         bg_verify: asyncio.Task | None = None
-        bg_pending: tuple[np.ndarray, bool, bool, float] | None = None
+        bg_pending: tuple[np.ndarray, bool, bool, float, bool, bool] | None = None
 
         def _call_check(audio: np.ndarray, strict_verify: bool | None):
             if strict_verify is None:
@@ -505,18 +540,34 @@ class VoiceDaemon:
             return asyncio.ensure_future(asyncio.to_thread(_call_check, audio, strict_verify))
 
         async def _verify_utterance(
-            utt: np.ndarray, was_suspect: bool, saw_confusable: bool, dur: float
+            utt: np.ndarray,
+            was_suspect: bool,
+            saw_confusable: bool,
+            dur: float,
+            was_strong_utt: bool = False,
+            saw_lead_utt: bool = False,
         ) -> tuple[bool, str, str, np.ndarray]:
             vp = self.detector.voiceprint if self.detector else None
-            if spotter is not None and was_suspect and vp is not None:
+            if spotter is not None and (was_strong_utt or was_suspect) and vp is not None:
                 score = await asyncio.to_thread(vp.score, utt[:int(1.5 * MIC_RATE)])
-                if score < vp.instant and not saw_confusable:
-                    return True, '', f'Minerva (Vosk + sua voz, {score:.2f})', utt
-                if score >= vp.accept * 1.15:
+                strong_limit = getattr(vp, 'strong_accept', vp.accept)
+                if (not was_strong_utt and was_suspect and 0.5 <= dur <= 1.8
+                        and score < vp.accept and hasattr(vp, 'keyword_margin')):
+                    margin = await asyncio.to_thread(vp.keyword_margin, utt)
+                    if margin >= 0.65 and hasattr(self.detector, 'transcribe'):
+                        # Resgate apenas do nome isolado. Não execute um comando inferido.
+                        word = await asyncio.to_thread(self.detector.transcribe, utt)
+                        if word.lower().strip(' .,!?…') == 'minerva' and 'minerva' in self.s.wake_words:
+                            return True, '', 'Minerva (Vosk + perfil + classificador + Whisper)', utt
+                if was_strong_utt and not saw_confusable and score < strong_limit:
+                    return True, '', f'Minerva (Vosk + voz, {score:.2f})', utt
+                if was_strong_utt and score >= vp.accept * 1.15:
+                    saw_confusable = True  # exige confirmação sem dica pelo Whisper
+                elif score >= vp.accept * 1.15 and not saw_lead_utt:
                     self.log('debug', f'Descartado pelo perfil de voz ({score:.2f}) sem Whisper')
                     return False, '', '', utt
-            if spotter is None or was_suspect:
-                strict_arg = False if (spotter is not None and not saw_confusable) else None
+            if spotter is None or was_strong_utt or was_suspect:
+                strict_arg = True if (spotter is not None and (saw_confusable or vp is None)) else None
                 ok, rest, heard = await asyncio.to_thread(_call_check, utt, strict_arg)
                 if not ok:
                     self.log('debug', f'Sem o nome: "{heard[:60]}"')
@@ -524,7 +575,7 @@ class VoiceDaemon:
             if vp is not None and dur >= 0.45:
                 score = await asyncio.to_thread(vp.score, utt[:int(1.5 * MIC_RATE)])
                 if score < vp.accept:
-                    ok, rest, heard = await asyncio.to_thread(_call_check, utt, None)
+                    ok, rest, heard = await asyncio.to_thread(_call_check, utt, True)
                     if ok:
                         return True, rest, f'{heard} (sua voz, sem o Vosk)', utt
                     self.log('debug', f'Parecia sua voz ({score:.2f}), mas sem o nome: "{heard[:60]}"')
@@ -533,13 +584,16 @@ class VoiceDaemon:
             return False, '', '', utt
 
         def cancel_checks(*, include_bg: bool = False) -> None:
-            nonlocal probe, voice, bg_verify, bg_pending
+            nonlocal probe, voice, strong_voice, bg_verify, bg_pending
             if probe is not None:
                 probe.cancel()
                 probe = None
             if voice is not None:
                 voice.cancel()
                 voice = None
+            if strong_voice is not None:
+                strong_voice.cancel()
+                strong_voice = None
             if include_bg:
                 bg_pending = None
                 if bg_verify is not None:
@@ -569,6 +623,8 @@ class VoiceDaemon:
                         ok, rest, heard, checked_utt = (False, '', '', None)
                         if not v_task.cancelled() and v_task.exception() is None:
                             ok, rest, heard, checked_utt = v_task.result()
+                        elif not v_task.cancelled():
+                            self.log('warn', f'Falha na verificação local: {type(v_task.exception()).__name__}')
                         if ok and early is None and checked_utt is not None:
                             self._announce_wake(heard)
                             self._waking = True
@@ -606,6 +662,8 @@ class VoiceDaemon:
                             rush_at = None
                             checks = 0
                             probed_s = 0.0
+                            strong_seen = 0.0
+                            was_strong = False
                             voiced = 0
                             voice_rejected = False
                             voiced_after_wake = 0
@@ -681,30 +739,59 @@ class VoiceDaemon:
                         rush_at = None
                         checks = 0
                         probed_s = 0.0
+                        strong_seen = 0.0
+                        was_strong = False
                         voiced = 0
                         voice_rejected = False
                         cancel_checks()
 
                     if hint == 'strong':
                         seen = seg.speech_s if seg.in_speech else (len(utterance) / MIC_RATE if utterance is not None else 0.0)
-                        trigger_early(None, seen, 'Minerva (Vosk)')
+                        vp = self.detector.voiceprint if self.detector else None
+                        if vp is None:
+                            trigger_early(None, seen, 'Minerva (Vosk)')
+                        else:
+                            was_strong = True
+                            voice_rejected = False
+                            strong_seen = seen
+                            suspect = True
+                            rush_at = max(2.2, seen + 0.4)
+                            if utterance is None:
+                                if voice is not None:
+                                    voice.cancel()
+                                    voice = None
+                                if strong_voice is None:
+                                    strong_voice = asyncio.ensure_future(asyncio.to_thread(vp.score, seg.partial(1.5)))
                     elif hint == 'weak' and not suspect:
                         suspect = True
                         base_s = seg.speech_s if seg.in_speech else (len(utterance) / MIC_RATE if utterance is not None else 0.0)
                         rush_at = max(2.2, base_s + 0.4)  # em fala contínua longa, o Whisper confere sem esperar o fim
 
                 vp = self.detector.voiceprint if self.detector else None
-                if (early is None and vp is not None and suspect and voice is None and voiced < 2
+                if early is None and strong_voice is not None and strong_voice.done():
+                    score = strong_voice.result() if not strong_voice.cancelled() and strong_voice.exception() is None else 99.0
+                    strong_voice = None
+                    saw_confusable_now = bool(getattr(spotter, 'saw_confusable', False)) if spotter is not None else False
+                    strong_limit = getattr(vp, 'strong_accept', vp.accept) if vp is not None else 0.0
+                    if vp is not None and score < strong_limit and not saw_confusable_now:
+                        trigger_early(None, strong_seen, f'Minerva (Vosk + voz, {score:.2f})')
+                    elif vp is not None and score >= vp.accept * 1.15:
+                        self.log('debug', f'Vosk forte, perfil distante ({score:.2f}): confirmar sem dica')
+                        voice_rejected = False
+                    else:
+                        self.log('debug', f'Vosk "strong" na faixa limítrofe ({score:.2f}): conferindo com Whisper')
+
+                if (early is None and vp is not None and suspect and not was_strong
+                        and strong_voice is None and voice is None and voiced < 2
                         and seg.speech_s >= (0.9, 1.3)[voiced]):
-                    # o Vosk desconfiou: compara o começo com o jeito do Mestre dizer o nome (~40 ms)
+                    # o Vosk desconfiou: compara o começo com o jeito do Mestre (descarta voz alheia sem gastar Whisper)
                     voiced += 1
                     voice = asyncio.ensure_future(asyncio.to_thread(vp.score, seg.partial(1.5)))
                 if early is None and voice is not None and voice.done():
                     score = voice.result() if not voice.cancelled() and voice.exception() is None else 99.0
                     voice = None
-                    if score < vp.instant:
-                        trigger_early(None, seg.speech_s, f'Minerva (sua voz, {score:.2f})')
-                    elif score >= vp.accept * 1.15:
+                    saw_lead_now = bool(getattr(spotter, 'saw_lead', False)) if spotter is not None else False
+                    if vp is not None and score >= vp.accept * 1.15 and not saw_lead_now:
                         voice_rejected = True
 
                 if early is None and probe is not None and probe.done():
@@ -724,7 +811,11 @@ class VoiceDaemon:
                         rush_at = None
                         checks += 1
                         probed_s = min(speech, MAX_WAKE_AUDIO_S)
-                        strict_arg = False if (spotter is not None and not getattr(spotter, 'saw_confusable', False)) else None
+                        strict_arg = (
+                            True
+                            if (spotter is not None and (was_strong or getattr(spotter, 'saw_confusable', False) or vp is None))
+                            else None
+                        )
                         probe = start_probe(seg.partial(probed_s), strict_arg)
                     continue
 
@@ -732,8 +823,32 @@ class VoiceDaemon:
                 dur = len(utterance) / MIC_RATE
                 rush_at = None
                 was_suspect, suspect = suspect, False
+                utterance_was_strong, was_strong = was_strong, False
+                strong_seen = 0.0
                 saw_confusable = bool(getattr(spotter, 'saw_confusable', False)) if spotter is not None else False
-                voiced, voice = 0, None
+                utterance_saw_lead = bool(getattr(spotter, 'saw_lead', False)) if spotter is not None else False
+                was_rejected = voice_rejected and not utterance_was_strong
+                voiced = 0
+                if voice is not None:
+                    voice.cancel()
+                    voice = None
+                if strong_voice is not None:
+                    if (
+                        strong_voice.done()
+                        and not strong_voice.cancelled()
+                        and strong_voice.exception() is None
+                        and early is None
+                    ):
+                        sv_score = strong_voice.result()
+                        strong_limit = getattr(vp, 'strong_accept', vp.accept) if vp is not None else 0.0
+                        if vp is not None and sv_score < strong_limit and not saw_confusable:
+                            early = (None, seg.speech_s)
+                            self._announce_wake(f'Minerva (Vosk + voz, {sv_score:.2f})')
+                        elif vp is not None and sv_score >= vp.accept * 1.15:
+                            saw_confusable = True
+                    else:
+                        strong_voice.cancel()
+                    strong_voice = None
                 voice_rejected = False
                 checks = 0
                 if spotter is not None:
@@ -742,7 +857,7 @@ class VoiceDaemon:
                     if probe is not None and probe.done():
                         ok, rest, heard = probe.result() if not probe.cancelled() else (False, '', '')
                         probe = None
-                        if ok:
+                        if ok and not was_rejected:
                             early = (rest, probed_s)
                             self._announce_wake(heard)
                     elif probe is not None:
@@ -750,12 +865,17 @@ class VoiceDaemon:
                         # cancela e faz a conferência da fala inteira sem travar a leitura do microfone.
                         probe.cancel()
                         probe = None
-                    if early is None and ((spotter is None or was_suspect)
-                                          or (not was_suspect and vp is not None and dur >= 0.45)):
-                        item = (utterance, was_suspect, saw_confusable, dur)
+                    if early is None and not was_rejected and (
+                        (spotter is None or utterance_was_strong or was_suspect)
+                        or (not was_suspect and vp is not None and dur >= 0.45)
+                    ):
+                        item = (utterance, was_suspect, saw_confusable, dur, utterance_was_strong, utterance_saw_lead)
                         if bg_verify is None:
                             bg_verify = asyncio.create_task(_verify_utterance(*item))
-                        else:
+                        elif bg_pending is None or (int(item[4]), int(item[1])) >= (
+                            int(bg_pending[4]), int(bg_pending[1])
+                        ):
+                            # Não deixe uma fala casual apagar uma chamada forte na fila.
                             bg_pending = item
                 if early is None:
                     probed_s = 0.0
@@ -826,6 +946,8 @@ class VoiceDaemon:
                     request = local or request
         elif audio is not None and self.detector is not None and not request:
             _, request, _ = await asyncio.to_thread(self.detector.check, audio, 30.0)  # sem STT na nuvem
+        if request:
+            self.emit({'t':'transcript','role':'user','text':request,'partial':True})
         if request and is_off_command(request):
             await self.switch_off()
         elif request:

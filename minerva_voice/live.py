@@ -183,10 +183,33 @@ _SCREEN_ASK = re.compile(
     r'\b(tela|janelas?|olh[ae]|olhar|v[eê] (o que|a|o|se|qual|quant)|l[eê] (o|a|pra|para)|ler |'
     r'aparec|mostrando|em foco|aberto|abertas?|na minha frente|o que tem)', re.I)
 _SCREEN = {'ver_tela', 'clicar', 'digitar', 'apertar_tecla', 'rolar', 'janelas', 'ampliar'}
+def _window_request(args, speech):
+    """Preserva número e referência nos pedidos curtos de organização por voz."""
+    params = dict(args)
+    text = ' '.join(actions.norm(speech).replace('.', ' ').split())
+    if params.get('action') in ('arrange', 'tile_layout') and not any(
+        params.get(key) for key in ('apps', 'assignments', 'layout_tree')
+    ):
+        if (re.search(r'\b(divid\w*|separ\w*|part\w*|metades)\b', text)
+                and re.search(r'\b(duas|dois|2|meio|metades)\b', text)
+                and not re.search(r'\b(permanente|meta t|super t|editor|layout|grade|linhas|horizontal)\b', text)
+                and params.get('preset') in (None, '', 'halves', 'columns', 'master_stack')):
+            params.update(action='arrange', preset='halves', count=2)
+    if params.get('action') == 'snap' and re.fullmatch(
+        r'(?:(?:agora|por favor|minerva) )*(?:coloque|coloca|mova|move|jogue|joga|ponha|bote|bota|manda|mande|encaixe|encaixa) '
+        r'(?:ela|ele|essa janela|esta janela|a janela)(?: (?:para|pra|na|a|no|do|o|lado))* '
+        r'(?:direita|esquerda|direito|esquerdo)(?: por favor)?', text
+    ):
+        params['app'] = 'current'
+        params['position'] = 'right' if 'direit' in text else 'left'
+    return params
+
+
 _PARALLEL_TOOLS = {
     'open_app', 'close_app', 'open_url', 'open_web_search',
     'list_open_apps', 'media', 'volume', 'get_datetime',
-    'desktop_widgets', 'wallpaper_music', 'ai_agents_status',
+    'desktop_widgets', 'desktop_weather', 'wallpaper_music', 'ai_agents_status',
+    'kwin_windows', 'kde_settings',
 }
 
 
@@ -246,6 +269,51 @@ def friendly(name: str, a: dict, computer=None) -> str:
         return 'Ajustando a música'
     if name == 'ai_agents_status':
         return f'Vendo o agente {a["agent"]}' if a.get('agent') else 'Vendo os agentes de IA'
+    if name == 'desktop_weather':
+        act = str(a.get('action') or 'status').strip().lower()
+        if act == 'set_provider':
+            return 'Trocando provedor do clima'
+        if act == 'set_city':
+            return 'Trocando cidade do clima'
+        if act == 'refresh':
+            return 'Atualizando previsão do tempo'
+        return 'Vendo a previsão do tempo'
+    if name == 'abrir_local':
+        return f"Abrindo em {a.get('app')}"
+    if name == 'rotina':
+        return {'undo':'Restaurando posições anteriores','save':'Salvando rotina',
+                'list':'Consultando rotinas'}.get(a.get('action'), 'Organizando o ambiente')
+    if name == 'kwin_windows':
+        act = str(a.get('action') or 'list_windows').strip().lower()
+        if act in ('tile_layout', 'tiling', 'layout', 'super_t', 'arrange', 'organizar'):
+            return 'Organizando janelas na tela'
+        if act in ('snap', 'swap', 'encaixar', 'trocar'):
+            return 'Ajustando posição das janelas'
+        if act in ('desktops', 'virtual_desktops', 'areas'):
+            return 'Alternando áreas de trabalho'
+        if act == 'workspace_action':
+            return 'Controlando o workspace do KWin'
+        if act in ('get_tiling', 'list_windows'):
+            return 'Consultando layout das janelas'
+        return 'Ajustando janela'
+    if name == 'kde_settings':
+        dom = str(a.get('domain') or '').strip().lower()
+        act = str(a.get('action') or 'status').strip().lower()
+        if act in ('brightness', 'brilho'):
+            return 'Ajustando brilho da tela'
+        if dom in ('night_light', 'luz_noturna'):
+            return 'Ajustando luz noturna'
+        if dom in ('appearance', 'aparencia', 'tema'):
+            return 'Ajustando tema do KDE Plasma'
+        if dom in ('display', 'monitor'):
+            return 'Configurando monitores'
+        if dom in ('power', 'energia'):
+            return 'Ajustando perfil de energia'
+        if dom in ('panels', 'painel', 'dock'):
+            return 'Ajustando painel do Plasma'
+        if dom in ('connectivity', 'wifi', 'bluetooth', 'audio'):
+            return 'Ajustando conectividade e áudio'
+        return 'Configurando o KDE Plasma'
     if name == 'ask_minerva':
         return 'Consultando a memória'
     if name == 'ver_tela':
@@ -282,6 +350,58 @@ def _pcm16(frame: np.ndarray) -> bytes:
     return (np.clip(frame, -1, 1) * 32767).astype('<i2').tobytes()
 
 
+class BargeInGate:
+    """Detector leve de interrupção por voz (barge-in) com proteção adaptativa contra eco acústico."""
+
+    def __init__(self) -> None:
+        self.pre_roll: deque[np.ndarray] = deque(maxlen=12)  # ~384 ms
+        self.streak = 0
+        self.echo_ratio = 0.55
+        self.speak_started_at = 0.0
+
+    def reset(self, *, speaking_started: bool = False) -> None:
+        self.pre_roll.clear()
+        self.streak = 0
+        if speaking_started:
+            self.speak_started_at = time.monotonic()
+
+    def feed(
+        self,
+        frame: np.ndarray,
+        *,
+        mic_rms: float,
+        vad_prob: float,
+        voice_level: float,
+        elapsed_speaking_s: float,
+    ) -> list[np.ndarray] | None:
+        self.pre_roll.append(frame)
+        if elapsed_speaking_s < 0.35:
+            if voice_level >= 0.08:
+                ratio = min(1.5, mic_rms / max(voice_level, 0.08))
+                self.echo_ratio = 0.90 * self.echo_ratio + 0.10 * ratio
+            self.streak = 0
+            return None
+        if voice_level < 0.08:
+            is_user = vad_prob >= 0.65 and mic_rms >= 0.012
+            need = 5  # ~160 ms
+        else:
+            thresh = max(0.025, voice_level * self.echo_ratio * 1.45)
+            is_user = vad_prob >= 0.72 and mic_rms >= thresh
+            need = 6  # ~192 ms
+            if not is_user:
+                ratio = min(1.5, mic_rms / max(voice_level, 0.08))
+                self.echo_ratio = 0.92 * self.echo_ratio + 0.08 * ratio
+        if is_user:
+            self.streak += 1
+            if self.streak >= need:
+                captured = list(self.pre_roll)
+                self.reset(speaking_started=False)
+                return captured
+        else:
+            self.streak = 0
+        return None
+
+
 class GeminiLive:
     """Uma sessão de conversa contínua. `run()` dura enquanto o Modo Voz estiver ouvindo."""
 
@@ -313,6 +433,7 @@ class GeminiLive:
         self._responding = False  # já saiu algo (texto, áudio ou ferramenta) neste turno
         self._closing = False
         self._last_user_text = ''
+        self._barge_gate = BargeInGate()
 
     # -- configuração -------------------------------------------------------------------
     def _setup(self) -> dict:
@@ -331,7 +452,8 @@ class GeminiLive:
             'explicitamente para forçar encerramento ou fechar aplicativo preso na bandeja.\n'
             '- PWAs do Firefox ([PWA Firefox · ...]) são aplicativos independentes com janela própria: sempre abra '
             'com open_app e feche com close_app, nunca como aba do navegador; fechar um PWA não fecha o Firefox nem outros PWAs.\n'
-            '- Para saber quais aplicativos estão abertos agora ou procurar apps recém-instalados: use list_open_apps().'
+            '- Para saber quais aplicativos estão abertos agora ou procurar apps recém-instalados: use list_open_apps(). '
+            'O catálogo atualiza sozinho quando um novo app ou PWA é instalado (inclui apps como Netflix, Plataforma Professor Ferretto, Bitwarden, Outlook, LinkedIn, Claude, ChatGPT, DeepSeek Harness, etc.).'
             + '\n\nWidgets da área de trabalho, Música do Desktop e Painel de Agentes de IA:\n'
             '- Para consultar, ligar, desligar ou configurar widgets e efeitos da área de trabalho do KDE Plasma '
             '(Relógio, Clima, Player de Música, Visualizador, Letras, Equalizador, Pomodoro, Ruído Branco, '
@@ -343,7 +465,34 @@ class GeminiLive:
             'cambrith_wallpaper, e confirma o que realmente está tocando).\n'
             '- Quando o Mestre perguntar sobre os agentes de IA (Claude, Antigravity, Codex, Minerva, Cursor, '
             'Copilot…), o que cada um está fazendo, ou se algum está usando o computador (Computer Use / '
-            'controlando a tela/cursor): use ai_agents_status.'
+            'controlando a tela/cursor): use ai_agents_status.\n'
+            '- Quando o Mestre perguntar sobre o clima, chuva, temperatura, qualidade do ar, alertas, previsão '
+            'ou qual provedor está no widget de clima da área de trabalho (ou pedir para trocar cidade/provedor): '
+            'use desktop_weather (ele lê todos os dados dispostos no widget, votos do consenso e o provedor ativo).'
+            + '\nUse abrir_local para notas no Obsidian, pastas no Dolphin e arquivos ou projetos no VSCodium. '
+            'O título indica o nome exibido, não garante o caminho completo.'
+            + '\nPara desfazer a última organização use rotina(action="undo"). Para modo estudo, desenvolvimento, '
+            'pesquisa ou arquivos, use rotina(action="run",name="estudo") com o nome solicitado. '
+            'Use list para descobrir outras rotinas, save apenas se o usuário pedir para guardar. '
+            'Desfazer restaura janelas ainda abertas, não fecha apps nem altera o layout permanente Meta+T.'
+            + '\nNunca anuncie sucesso antes do resultado. Só diga que deu erro se a ferramenta retornar '
+            'explicitamente "Erro:" ou falha real. Se a ferramenta disser que o aplicativo ou ação foi iniciada, '
+            'está carregando ou que o comando foi enviado, confirme de forma natural e curta (ex.: "Abrindo a Netflix, Mestre.") '
+            'sem falar em erro e sem repetir a chamada. Para ações visuais, verifique o estado após agir com ver_tela. '
+            'Nunca repita cliques ou fechamento às cegas. Para minimizar use kwin_windows '
+            'action=window_action, subaction=minimize. Para trocar posições use swap com app e target_app.'
+            + '\n\nControle pleno do KDE Plasma e Tiling profissional de janelas (Super+T):\n'
+            '- Para organizar, dividir, redimensionar proporcionalmente ou gerenciar janelas e áreas de trabalho '
+            'no KWin (igual ao editor Super+T e encaixe Shift+arrastar): use sempre kwin_windows.\n'
+            '  • Para dividir a tela em duas sem nomes use action="arrange", preset="halves", count=2. '
+            'Para mover ela, esta janela ou a atual use action="snap", app="current" e position="right" ou "left". '
+            'Não use ver_tela para confirmar uma geometria já verificada no KWin.\n'
+            '  • Para distinguir janelas do mesmo app, use action="list_windows" e copie o kwin-id completo em app ou apps. Para fechar só uma use window_action com subaction="close" e o id. Não fale os códigos em voz alta.\n'
+            '  • Para dividir janelas sem mudar o Meta+T use kwin_windows(action="arrange",apps=["A","B"],preset="halves",ratios=[60,40]). Para editar o layout permanente Meta+T use tile_layout.\n'
+            '  • Ex.: "divide 60/40" → preset="halves", ratios=[60,40]; "3 janelas: uma principal à esquerda e duas empilhadas à direita" → preset="master_stack"; "grade 2x2" → preset="grid_2x2"; "organiza minhas janelas" → action="arrange"; "troca essas duas de lado" → action="swap"; "manda para o outro monitor" → action="window_action", subaction="move_to_screen"; "sempre no topo" → subaction="keep_above"; "abre o editor Super+T" → action="workspace_action", subaction="tile_editor". Passe open_missing=true se o app citado ainda não estiver aberto.\n'
+            '- Para consultar ou alterar QUALQUER configuração do KDE Plasma com aplicação imediata ao vivo: use kde_settings.\n'
+            '  • Use os domínios diretos: appearance (tema claro/escuro, cor de destaque, cursor, ícones, wallpaper, fonte), display (brilho, escala, resolução, Hz, monitor principal, rotação, HDR, VRR), night_light (Luz Noturna/temperatura K), power (perfil power-saver/balanced/performance, tempos de energia), effects (efeitos KWin, velocidade de animação, foco, padding), panels (painéis/dock: altura, posição, auto-ocultar, flutuante, widgets), input (teclado, mouse, toque para clicar, rolagem natural), connectivity (áudio padrão, Wi-Fi, Bluetooth, Não Perturbe, bloqueio de tela), shortcuts (atalhos globais) e kcm (abrir/listar páginas do System Settings).\n'
+            '  • Para qualquer outro ajuste fino de arquivo *rc ou kdeglobals não listado nos atalhos acima, use kde_settings(domain="config", action="config_get" / "config_set", ...) que lê/grava com kreadconfig6/kwriteconfig6 e recarrega o D-Bus na hora.'
             + '\n\nUsar o computador: prefira o caminho direto (open_app, open_url, run_command). Para mexer '
             'na tela: 1) ver_tela (com janela= o app, se não estiver em foco); 2) ache na lista o número do '
             'campo ou botão certo; 3) digitar/clicar com esse número (sem número, clicar com o texto exato '
@@ -384,6 +533,7 @@ class GeminiLive:
 
     async def send_text(self, text: str) -> None:
         self.user_text = text
+        self.d.emit({'t':'transcript','role':'user','text':text,'partial':True})
         self.turn_t0 = time.monotonic()
         await self._send({'clientContent': {'turns': [{'role': 'user', 'parts': [{'text': text}]}], 'turnComplete': True}})
 
@@ -526,8 +676,44 @@ class GeminiLive:
             if self._closing:
                 return
             level, bins = analyze(frame, MIC_RATE)
-            if self.speaking and not self.barge_in:
-                continue  # meia-via: não deixa a própria voz voltar pelo microfone
+            if self.speaking:
+                if not self.barge_in:
+                    continue  # meia-via: não deixa a própria voz voltar pelo microfone
+                mic_rms = float(np.sqrt(np.mean(frame * frame)))
+                vad = getattr(self.d, 'vad', None)
+                if vad is not None:
+                    try:
+                        vad_prob = float(vad(frame))
+                    except Exception:
+                        vad_prob = 0.85 if mic_rms >= 0.025 else 0.0
+                else:
+                    vad_prob = 0.85 if mic_rms >= 0.025 else 0.0
+                v_lvl = float(self.d.current_voice_level()) if hasattr(self.d, 'current_voice_level') else 0.0
+                elapsed = max(0.0, time.monotonic() - self._barge_gate.speak_started_at)
+                barge_frames = self._barge_gate.feed(
+                    frame, mic_rms=mic_rms, vad_prob=vad_prob, voice_level=v_lvl, elapsed_speaking_s=elapsed
+                )
+                if not barge_frames:
+                    continue
+                if v_lvl >= 0.08 and mic_rms < max(0.08, v_lvl * 2.2):
+                    vp = getattr(getattr(self.d, 'detector', None), 'voiceprint', None)
+                    if vp is not None:
+                        try:
+                            score = await asyncio.to_thread(vp.score, np.concatenate(barge_frames))
+                            if score >= vp.accept * 1.35:
+                                continue
+                        except Exception:
+                            pass
+                await self._end_playback(cancel=True)
+                self.d.log('info', 'Interrompida pela voz do Mestre.')
+                self.d.set_state('listening')
+                for bf in barge_frames:
+                    batch.append(bf)
+                    if len(batch) >= 2:
+                        await self._send_batch(batch)
+                if batch:
+                    await self._send_batch(batch)
+                continue
             self.d.emit({'t': 'level', 'src': 'mic', 'level': level, 'bins': bins})
             batch.append(frame)
             if len(batch) >= 2:  # ~64 ms por mensagem
@@ -555,7 +741,10 @@ class GeminiLive:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    self.d.log('error', f'Ferramenta falhou: {exc!r}')
+                    if type(exc).__name__.startswith('ConnectionClosed'):
+                        self.d.log('debug', f'Sessão fechou durante ferramenta ({type(exc).__name__}).')
+                    else:
+                        self.d.log('error', f'Ferramenta falhou: {exc!r}')
 
             self._tool_task = asyncio.create_task(run())
             return
@@ -633,6 +822,7 @@ class GeminiLive:
 
         def started():
             self.speaking = True
+            self._barge_gate.reset(speaking_started=True)
             if self.turn_t0 is not None:
                 self.d.log('info', f'Primeira fala em {int((time.monotonic() - self.turn_t0) * 1000)} ms (Gemini Live)')
                 self.turn_t0 = None
@@ -648,6 +838,7 @@ class GeminiLive:
             if getattr(pl, 'gap_s', 0) > 0.02 or getattr(pl, 'lag_max', 0) > 0.05:  # só o que dá para ouvir
                 self.d.log('info', f'Áudio: {pl.gaps} buracos ({int(pl.gap_s * 1000)} ms), maior atraso do laço {int(pl.lag_max * 1000)} ms')
             self.speaking = False
+            self._barge_gate.reset(speaking_started=False)
             if self.d.state == 'speaking':
                 self.d.set_state('listening')
 
@@ -663,15 +854,23 @@ class GeminiLive:
             else:
                 await task
         self.speaking = False
+        self._barge_gate.reset(speaking_started=False)
 
     def _user_chunk(self, text: str) -> None:
         """Pedaço da transcrição da fala do Mestre (pode chegar depois que a resposta começou)."""
+        if self._responding and self._user_entry is None:
+            self._user_entry = {'role':'user','text':''}
+            self.d.transcript.append(self._user_entry)
         if self._responding and self._user_entry is not None:
             self._user_entry['text'] = (self._user_entry['text'] + text).strip()
             self._last_user_text = self._user_entry['text']
             self.d.emit({'t': 'transcript', 'role': 'user', 'text': self._user_entry['text'], 'update': True})
             return
+        first = not self.user_text.strip()
         self.user_text += text
+        if self.user_text.strip():
+            self.d.emit({'t': 'transcript', 'role': 'user', 'text': self.user_text.strip(),
+                         'update': not first, 'partial': True})
         self._last_user_text = self.user_text.strip()
 
     def _begin_reply(self) -> None:
@@ -765,7 +964,7 @@ class GeminiLive:
         self._begin_reply()
         self._used_tool = True
         responses = []
-        if len(calls) > 1 and all((c.get('name') or '') in _PARALLEL_TOOLS for c in calls):
+        if len(calls) > 1 and not any(c.get('name') in ('kwin_windows','kde_settings','volume','media') for c in calls) and all((c.get('name') or '') in _PARALLEL_TOOLS for c in calls):
             labels = [friendly(c.get('name') or '', c.get('args') or {}, self.d.computer) for c in calls]
             self.d.set_state('tool_call', labels[0] if len(labels) == 1 else f'{labels[0]} (+{len(labels) - 1})')
             self.d.log('info', 'Ferramentas em paralelo: ' + ', '.join(c.get('name') or '' for c in calls))
@@ -782,6 +981,15 @@ class GeminiLive:
         else:
             for call in calls:
                 name, args = call.get('name') or '', call.get('args') or {}
+                if name == 'kwin_windows':
+                    args = _window_request(args, (self._user_entry or {}).get('text') or self._last_user_text or '')
+                    self.d.log('debug', 'KWin: ' + ' '.join(
+                        f'{key}={str(args[key])[:32]}' for key in ('action','subaction','preset','count','position')
+                        if args.get(key) is not None))
+                if name in ('kwin_windows', 'rotina'):
+                    # A consulta de estado ao compositor já é uma inspeção atual.
+                    self._looked = True
+                    self._acted = True
                 self.d.set_state('tool_call', friendly(name, args, self.d.computer))
                 self.d.log('info', f'Ferramenta: {name}')
                 t = time.monotonic()
@@ -809,6 +1017,12 @@ class GeminiLive:
                 responses.append(resp)
         # a fala que vier depois disto é outro trecho; o marco é o primeiro áudio novo, porque a
         # transcrição do que ela disse antes da ferramenta pode chegar só agora, atrasada
+        for response in responses:
+            result = response['response']['result']
+            if isinstance(result, str) and result.startswith('Erro:'):
+                self.d.emit({'t':'action_error','msg':result[:180]})
+                response['response']['error'] = result
+                response['response']['result'] = 'Ação não confirmada. Informe o erro ao usuário.'
         self._seg_pending = True
         await self._send({'toolResponse': {'functionResponses': responses}})
         self.d.set_state('thinking')
