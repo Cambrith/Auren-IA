@@ -102,7 +102,7 @@ class Settings:
     # Microfone: vazio = fonte padrão do PipeWire; ou o nome de `pactl list short sources`
     mic_source: str = ''
     # VAD (detecta fala para a palavra de ativação)
-    vad_threshold: float = 0.5
+    vad_threshold: float = 0.42
     # Conversa: Gemini Live (fala → fala, voz natural)
     gemini_api_key: str = field(default='', repr=False)
     live_model: str = 'gemini-4-live'
@@ -136,7 +136,7 @@ def load_settings() -> Settings:
         local_stt_model=_env('MINERVA_LOCAL_STT_MODEL', 'base'),
         language=_env('MINERVA_LANGUAGE', 'pt'),
         mic_source=_env('MINERVA_MIC_SOURCE'),
-        vad_threshold=_float('MINERVA_VAD_THRESHOLD', 0.5),
+        vad_threshold=_float('MINERVA_VAD_THRESHOLD', 0.42),
         watchdog_s=_float('MINERVA_VOICE_WATCHDOG_S', 600),
         gemini_api_key=_env('GEMINI_API_KEY') or _env('GOOGLE_API_KEY') or _auren_key('generativelanguage.googleapis.com'),
         live_model=_env('MINERVA_LIVE_MODEL', 'gemini-4-live'),

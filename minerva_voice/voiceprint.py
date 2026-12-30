@@ -51,8 +51,19 @@ def features(audio: np.ndarray) -> np.ndarray:
     x = x - x.mean()
     frames = np.lib.stride_tricks.sliding_window_view(x, _WIN)[::_HOP] * np.hamming(_WIN)
     energy = (frames ** 2).mean(1)
-    thresh = float(np.percentile(energy, 95)) * 0.02
-    start = int(np.argmax(energy > thresh))
+    peak_e = float(np.percentile(energy, 95))
+    noise_e = float(np.percentile(energy, 15))
+    thresh = max(peak_e * 0.03, noise_e * 5.0)
+    above = energy > thresh
+    start = 0
+    if len(above) >= 3:
+        run3 = above[:-2] & above[1:-1] & above[2:]
+        if np.any(run3):
+            start = max(0, int(np.argmax(run3)) - 2)
+        elif np.any(above):
+            start = int(np.argmax(above))
+    elif np.any(above):
+        start = int(np.argmax(above))
     frames = frames[start : start + _MAX_WORD_FRAMES]  # pula silêncio inicial e corta fala após o nome
     if len(frames) < 4:
         return np.zeros((0, 26), np.float32)
@@ -62,14 +73,15 @@ def features(audio: np.ndarray) -> np.ndarray:
     return np.hstack([mfcc, 0.5 * np.gradient(mfcc, axis=0)]).astype(np.float32)
 
 
-def distance(template: np.ndarray, cand: np.ndarray) -> float:
+def distance(template: np.ndarray, cand: np.ndarray, flex_start: int = 8) -> float:
     """Custo de alinhar o molde inteiro ao começo da fala (o fim da fala é livre), por quadro.
     DTW com passos (1,0), (1,1), (1,2): a fala pode ser até 2x mais rápida ou bem mais lenta."""
     if len(template) == 0 or len(cand) == 0:
         return float('inf')
     cost = np.sqrt(((template[:, None, :] - cand[None, :, :]) ** 2).sum(-1))
     acc = np.full(len(cand), np.inf)
-    acc[0] = cost[0, 0]
+    fs = min(max(1, flex_start), len(cand))
+    acc[:fs] = cost[0, :fs]
     for i in range(1, len(template)):
         prev = acc
         shift1 = np.concatenate(([np.inf], prev[:-1]))

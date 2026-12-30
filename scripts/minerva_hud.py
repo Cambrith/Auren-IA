@@ -804,10 +804,10 @@ class Hud(QWidget):
         self.save_pos.timeout.connect(self._save_anchor)
 
         self.bloom = QPropertyAnimation(self.orb, b'bloom', self)
-        self.bloom.setDuration(520)
-        self.bloom.setStartValue(0.6)
+        self.bloom.setDuration(220)
+        self.bloom.setStartValue(0.85)
         self.bloom.setEndValue(1.0)
-        self.bloom.setEasingCurve(QEasingCurve.Type.OutBack)
+        self.bloom.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         app = QGuiApplication.instance()
         app.screenAdded.connect(self._watch_screen)
@@ -862,6 +862,8 @@ class Hud(QWidget):
 
     def _follow_user(self) -> None:
         """Vai para a tela que o Mestre está usando (a ativa no KWin)."""
+        if len(QGuiApplication.screens()) <= 1:
+            return
         name = ''
         try:
             out = subprocess.run(
@@ -934,13 +936,17 @@ class Hud(QWidget):
 
     # -- cartão ------------------------------------------------------------------------------
     def _unfold(self) -> None:
-        self._untuck()  # chamada: o orbe aparece junto com o cartão
+        if getattr(self, 'tucked', False):
+            self.tucked = False
+            self.orb.show()
+            self.orb.timer.start()
         self.fade.stop()
         if not self.bubble.isVisible():
             self.bubble.show()
             self.bloom.start()
         self._relayout()
         self.raise_()
+        self.repaint()
 
     def _fold(self) -> None:
         self.fade.stop()
@@ -1239,7 +1245,6 @@ class Hud(QWidget):
                 self._add_step(str(ev.get('detail') or ''))
         elif t == 'wake':
             self._new_turn()
-            self._untuck()
             self._follow_user()
             self.status.setText(STATE_TEXT['listening'])
             self.orb.set_state('listening')

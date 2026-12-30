@@ -123,10 +123,46 @@ def _normalize_audio(audio: np.ndarray, target_peak: float = 0.5, max_gain: floa
     return np.clip(x * gain, -0.98, 0.98).astype(np.float32)
 
 
+class AdaptivePreGain:
+    """Pré-ganho adaptativo para o VAD: eleva voz baixa/distante em microfones limpos
+    sem amplificar o piso de ruído em ambientes barulhentos."""
+
+    def __init__(self, noise_cap: float = 0.0045, max_gain: float = 25.0, init_noise: float = 0.0004) -> None:
+        self.noise_cap = noise_cap
+        self.max_gain = max_gain
+        self._init_noise = init_noise
+        self.noise_floor = init_noise
+
+    def reset(self) -> None:
+        self.noise_floor = self._init_noise
+
+    def observe_noise(self, frame: np.ndarray) -> None:
+        x = np.asarray(frame, dtype=np.float32)
+        rms = float(np.sqrt(np.mean(x * x))) if x.size else 0.0
+        if rms <= 1e-6:
+            return
+        alpha = 0.15 if rms < self.noise_floor else 0.02
+        self.noise_floor += (rms - self.noise_floor) * alpha
+
+    @property
+    def gain(self) -> float:
+        return min(self.max_gain, max(1.0, self.noise_cap / max(self.noise_floor, 1e-5)))
+
+    def apply(self, frame: np.ndarray) -> np.ndarray:
+        x = np.asarray(frame, dtype=np.float32)
+        g = self.gain
+        if g <= 1.01 or not x.size:
+            return x
+        peak = float(np.max(np.abs(x)))
+        if peak * g > 0.85:
+            g = max(1.0, 0.85 / max(peak, 1e-6))
+        return np.clip(x * g, -0.98, 0.98).astype(np.float32)
+
+
 class FrameAGC:
     """Ganho automático quadro a quadro (32 ms) para falas baixas ou distantes do microfone."""
 
-    def __init__(self, target: float = 0.10, max_gain: float = 15.0, min_rms: float = 0.0015) -> None:
+    def __init__(self, target: float = 0.10, max_gain: float = 30.0, min_rms: float = 0.00035) -> None:
         self.target = target
         self.max_gain = max_gain
         self.min_rms = min_rms
@@ -135,13 +171,17 @@ class FrameAGC:
     def reset(self) -> None:
         self.gain = 3.0
 
-    def apply(self, frame: np.ndarray) -> np.ndarray:
+    def apply(self, frame: np.ndarray, noise_floor: float = 0.0) -> np.ndarray:
         x = np.asarray(frame, dtype=np.float32)
         rms = float(np.sqrt(np.mean(x * x))) if x.size else 0.0
-        if rms >= self.min_rms:
-            want = min(self.max_gain, max(1.0, self.target / rms))
-            alpha = 0.5 if want < self.gain else 0.25
+        eff_min = max(self.min_rms, noise_floor * 2.0)
+        max_g = max(3.0, min(self.max_gain, 0.020 / max(noise_floor, 1e-5))) if noise_floor > 0 else self.max_gain
+        if rms >= eff_min:
+            want = min(max_g, max(1.0, self.target / rms))
+            alpha = 0.55 if want < self.gain else 0.35
             self.gain += (want - self.gain) * alpha
+        elif self.gain > max_g:
+            self.gain = max_g
         return np.clip(x * self.gain, -0.98, 0.98).astype(np.float32)
 
 
@@ -332,10 +372,16 @@ class FastSpotter:
             self._note_confusable(text)
         return self._name_first(text, allow_unk_lead=allow_unk_lead)
 
-    def push(self, frame: np.ndarray) -> str:
+    def push(self, frame: np.ndarray, noise_floor: float = 0.0) -> str:
         """'strong' (é ela), 'weak' (talvez: confira já) ou '' — weak nunca bloqueia strong."""
         agc = getattr(self, '_agc', None)
-        scaled = agc.apply(frame) if agc is not None else frame
+        if agc is not None:
+            try:
+                scaled = agc.apply(frame, noise_floor) if noise_floor > 0.0 else agc.apply(frame)
+            except TypeError:
+                scaled = agc.apply(frame)
+        else:
+            scaled = frame
         pcm = (np.clip(scaled, -1, 1) * 32767).astype('<i2').tobytes()
         strict_res = ''
         if not self._strict_fired:

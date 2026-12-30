@@ -2873,3 +2873,160 @@ def test_live_echo_aware_barge_in_cuts_playback_and_ignores_echo():
 
     asyncio.run(go())
 
+
+def test_adaptive_pregain_boosts_quiet_speech_and_caps_noise():
+    """AdaptivePreGain sobe o ganho em mic limpo, contém em ambiente ruidoso e não clipa picos."""
+    from minerva_voice.wake import AdaptivePreGain
+
+    pg = AdaptivePreGain()
+    quiet_noise = np.full(FRAME, 0.0002, dtype=np.float32)
+    for _ in range(40):
+        pg.observe_noise(quiet_noise)
+    assert pg.gain > 15.0
+    loud_peak = np.full(FRAME, 0.30, dtype=np.float32)
+    out_peak = pg.apply(loud_peak)
+    assert float(np.max(np.abs(out_peak))) <= 0.98
+    assert float(np.max(np.abs(out_peak))) <= 0.86
+
+    pg_noisy = AdaptivePreGain()
+    noisy_room = np.full(FRAME, 0.004, dtype=np.float32)
+    for _ in range(150):
+        pg_noisy.observe_noise(noisy_room)
+    assert pg_noisy.gain < 2.0
+    pg_noisy.reset()
+    assert abs(pg_noisy.noise_floor - 0.0004) < 1e-6
+
+
+def test_frame_agc_respects_noise_floor_and_amplifies_very_quiet_voice():
+    """FrameAGC amplifica voz muito baixa (~0,0008 RMS) e limita o ganho se o ruído de fundo subir."""
+    from minerva_voice.wake import FrameAGC
+
+    agc = FrameAGC()
+    very_quiet = (0.0011 * np.sin(2 * np.pi * 220 * np.arange(FRAME) / 16000)).astype(np.float32)
+    for _ in range(16):
+        out = agc.apply(very_quiet, noise_floor=0.0002)
+    rms_out = float(np.sqrt(np.mean(out * out)))
+    assert rms_out > 0.02
+    assert agc.gain > 15.0
+
+    # Com ruído de sala elevado (0,004), o ganho máximo é contido (0,020 / 0,004 = 5,0x)
+    agc.apply(very_quiet, noise_floor=0.004)
+    assert agc.gain <= 5.01
+
+
+def test_voiceprint_ignores_leading_click_and_keeps_lookalike_rejection():
+    """Um estalo curto de 15 ms antes do nome não quebra o alinhamento MFCC+DTW nem reduz a rejeição."""
+    from minerva_voice.voiceprint import VoicePrint
+
+    rate = 16000
+    rng = np.random.default_rng(1)
+
+    def word(freqs, speed=1.0):
+        parts = [np.sin(2 * np.pi * f * np.arange(int(rate * 0.18 * speed)) / rate) for f in freqs]
+        return (np.concatenate(parts) * 0.4 + rng.normal(0, 0.005, sum(map(len, parts)))).astype(np.float32)
+
+    name = [300, 520, 410, 650]
+    names = [word(name, s) for s in (0.9, 0.95, 1.0, 1.05, 1.1, 1.15)]
+    others = [word([300, 520, 900, 200]), word([700, 250, 410, 650])]
+    vp = VoicePrint(names, others)
+    click = np.concatenate([np.full(240, 0.5, np.float32), np.zeros(1600, np.float32), word(name, 1.0)])
+    assert vp.score(click) < vp.accept
+    assert vp.score(word([300, 520, 900, 200], 1.0)) >= vp.accept
+
+
+def test_wake_strong_on_finish_and_weak_classifier_rescue_are_instant():
+    """strong no finish() e weak com classificador ridge forte (>=0,45 sem confusável) acordam sem Whisper."""
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    class SpotFinishStrong:
+        def __init__(self):
+            self.saw_confusable = False
+            self.saw_lead = False
+
+        def reset(self):
+            pass
+
+        def push(self, _f):
+            return ''
+
+        def finish(self):
+            return 'strong'
+
+    class SpotWeak:
+        def __init__(self, confusable=False):
+            self.n = 0
+            self.saw_confusable = confusable
+            self.saw_lead = False
+
+        def reset(self):
+            self.n = 0
+
+        def push(self, _f):
+            self.n += 1
+            return 'weak' if self.n == 10 else ''
+
+        def finish(self):
+            return ''
+
+    async def run_case(spot, vp_score, km, whisper_ok=False):
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True), vad=FakeVAD())
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.spotter = spot
+        whisper_calls = []
+
+        class VP:
+            accept = 2.94
+            instant = 2.77
+            strong_accept = 3.20
+            keyword_weights = np.ones(156, dtype=np.float32)
+
+            def score(self, _a):
+                return vp_score
+
+            def keyword_margin(self, _a):
+                return km
+
+        class Det:
+            voiceprint = VP()
+
+            def check(self, _a, max_s=2.4, *, strict_verify=None):
+                whisper_calls.append(strict_verify)
+                return (True, '', 'Minerva') if whisper_ok else (False, '', 'outra coisa')
+
+        d.detector = Det()
+        woke = []
+
+        async def fake_wake(request='', audio=None, announced=False):
+            woke.append(announced)
+
+        d.wake = fake_wake
+        d._announce_wake = lambda heard: None
+        await d.mic.start()
+        for p in [0.9] * 14 + [0.0] * 26:
+            d.mic.queue.put_nowait(np.full(FRAME, p, np.float32))
+        loop_t = asyncio.create_task(d._wake_loop())
+        d.wake_task = loop_t
+        await asyncio.sleep(0.12)
+        if not loop_t.done():
+            loop_t.cancel()
+            try:
+                await loop_t
+            except asyncio.CancelledError:
+                pass
+        return woke, whisper_calls
+
+    # 1) strong no finish() acorda imediatamente sem Whisper (e também com score<=accept*1.15 + km>=0.15)
+    assert asyncio.run(run_case(SpotFinishStrong(), 2.80, 0.20)) == ([True], [])
+    assert asyncio.run(run_case(SpotFinishStrong(), 3.28, 0.25)) == ([True], [])
+
+    # 2) weak com classificador forte (>=0,45) e sem confusável acorda sem Whisper
+    assert asyncio.run(run_case(SpotWeak(confusable=False), 2.90, 0.50)) == ([True], [])
+
+    # 3) weak com km < 0,45 ou confusável=True continua exigindo Whisper
+    w_low, c_low = asyncio.run(run_case(SpotWeak(confusable=False), 2.90, 0.30, whisper_ok=False))
+    assert w_low == [] and c_low == [None]
+    w_conf, c_conf = asyncio.run(run_case(SpotWeak(confusable=True), 2.90, 0.80, whisper_ok=False))
+    assert w_conf == [] and c_conf == [True]
+
+
