@@ -181,6 +181,7 @@ def test_zapzap_bridge_status_contacts_and_click_to_chat(monkeypatch, tmp_path):
     monkeypatch.setattr(zapzap_bridge, 'ZAPZAP_DB', db_path)
     monkeypatch.setattr(zapzap_bridge, 'ZAPZAP_BIN', fake_bin)
     monkeypatch.setattr(zapzap_bridge, 'CONTACTS_PATH', contacts_path)
+    monkeypatch.setattr(zapzap_bridge, 'WA_CACHE_PATH', tmp_path / 'empty_wa_cache.json')
     monkeypatch.setattr(zapzap_bridge, 'KDECONNECT_VCARD_ROOT', tmp_path / 'empty_kc')
     monkeypatch.setattr(zapzap_bridge, 'GDRIVE_VCARD_PATH', tmp_path / 'missing.vcf')
     monkeypatch.setattr(zapzap_bridge, '_is_running', lambda: True)
@@ -249,6 +250,7 @@ def test_zapzap_vcard_parsing_merge_ambiguity_and_groups(monkeypatch, tmp_path):
     monkeypatch.setattr(zapzap_bridge, 'KDECONNECT_VCARD_ROOT', tmp_path / 'kc')
     monkeypatch.setattr(zapzap_bridge, 'GDRIVE_VCARD_PATH', gd_vcf)
     monkeypatch.setattr(zapzap_bridge, 'CONTACTS_PATH', tmp_path / 'whatsapp_contacts.json')
+    monkeypatch.setattr(zapzap_bridge, 'WA_CACHE_PATH', tmp_path / 'empty_wa_cache.json')
     zapzap_bridge._VCARD_CACHE['sig'] = None
     zapzap_bridge._VCARD_CACHE['entries'] = []
 
@@ -276,6 +278,7 @@ def test_zapzap_dbus_control_groups_multi_account_and_safety(monkeypatch, tmp_pa
     monkeypatch.setattr(zapzap_bridge, 'KDECONNECT_VCARD_ROOT', tmp_path / 'none')
     monkeypatch.setattr(zapzap_bridge, 'GDRIVE_VCARD_PATH', tmp_path / 'none.vcf')
     monkeypatch.setattr(zapzap_bridge, 'CONTACTS_PATH', tmp_path / 'wc.json')
+    monkeypatch.setattr(zapzap_bridge, 'WA_CACHE_PATH', tmp_path / 'empty_wa_cache.json')
     monkeypatch.setattr(zapzap_bridge, '_is_running', lambda: True)
     monkeypatch.setattr(zapzap_bridge, '_control_available', lambda: True)
     monkeypatch.setattr(zapzap_bridge, '_read_unread_count', lambda: 4)
@@ -352,6 +355,115 @@ def test_zapzap_dbus_control_groups_multi_account_and_safety(monkeypatch, tmp_pa
     assert 'segurança' in str(mm_exc.value) and 'Nenhuma mensagem foi enviada' in str(mm_exc.value)
 
 
+def test_zapzap_v2_peek_no_view_reply_last_fuzzy_profile_and_settings(monkeypatch, tmp_path):
+    monkeypatch.setattr(zapzap_bridge, 'KDECONNECT_VCARD_ROOT', tmp_path / 'none')
+    monkeypatch.setattr(zapzap_bridge, 'GDRIVE_VCARD_PATH', tmp_path / 'none.vcf')
+    monkeypatch.setattr(zapzap_bridge, 'CONTACTS_PATH', tmp_path / 'wc.json')
+    monkeypatch.setattr(zapzap_bridge, 'WA_CACHE_PATH', tmp_path / 'wa_cache.json')
+    monkeypatch.setattr(zapzap_bridge, '_is_running', lambda: True)
+    monkeypatch.setattr(zapzap_bridge, '_control_available', lambda: True)
+    zapzap_bridge._VCARD_CACHE['sig'] = None
+    zapzap_bridge._VCARD_CACHE['entries'] = []
+    zapzap_bridge._LAST_SEND_TS = 0.0
+
+    # Cache do WhatsApp Web com nomes exatos das duas contas
+    (tmp_path / 'wa_cache.json').write_text(json.dumps({
+        'entries': [
+            {'name': 'Giovanna Matrona', 'kind': 'contact', 'about': 'Oi', 'account': '1'},
+            {'name': 'Kyanberu', 'kind': 'contact', 'about': '', 'account': '2'},
+        ]
+    }), encoding='utf-8')
+
+    # Busca fuzzy tolera pequeno erro de transcrição de voz ("Giovana" -> "Giovanna Matrona")
+    fz = zapzap_bridge.whatsapp_zapzap('contacts_search', query='Giovana')
+    assert 'Giovanna Matrona' in fz
+
+    called_methods = []
+
+    def fake_dbus(method, *args, timeout=20.0):
+        called_methods.append((method, args))
+        if method == 'ListAccounts':
+            return {
+                'ok': True,
+                'accounts': [
+                    {'id': 1, 'name': 'Conta 1', 'enabled': True, 'loaded': True, 'ready': True, 'current': True, 'unread': 1},
+                    {'id': 2, 'name': 'Conta 2', 'enabled': True, 'loaded': True, 'ready': True, 'current': False, 'unread': 1},
+                ],
+            }
+        if method == 'GetNotifications':
+            return {
+                'ok': True,
+                'notifications': [
+                    {'id': 7, 'time_str': '14:55', 'account_id': 2, 'sender': '+5511977776666', 'message': 'Oi, consegue me responder?'},
+                ],
+            }
+        if method == 'PeekInbox':
+            return {
+                'ok': True,
+                'account_id': int(args[0]),
+                'account_name': f'Conta {args[0]}',
+                'unread_only': args[1] == 'true',
+                'viewed': False,
+                'notifications': (
+                    [{'time_str': '14:55', 'sender': '+5511977776666', 'message': 'Oi, consegue me responder?'}]
+                    if args[0] == '2' else []
+                ),
+                'chats': [{'name': 'Contato Teste', 'preview': 'Tudo certo?', 'time': '14:50', 'unread': True, 'unread_count': 1, 'is_group': False}],
+            }
+        if method == 'ReadChatMessages':
+            return {
+                'ok': True, 'account_id': 1, 'account_name': 'Conta 1', 'header': 'Giovanna Matrona',
+                'messages': [{'from_me': False, 'meta': '[14:50] Giovanna:', 'text': 'Oi!'}],
+            }
+        if method == 'ComposeOrSend':
+            return {'ok': True, 'sent': args[4] == 'true', 'verified': True, 'account_id': int(args[0]) or 2, 'account_name': f'Conta {args[0] or 2}', 'header': args[1]}
+        if method == 'ChatAction':
+            return {'ok': True, 'action': args[3], 'title': args[1], 'account_id': 1, 'account_name': 'Conta 1'}
+        if method == 'GetProfile':
+            return {'ok': True, 'account_id': int(args[0]) or 1, 'account_name': f'Conta {args[0] or 1}', 'profile': {'is_business': args[0] == '1', 'thought': 'Online', 'fields': {'Descrição': 'Bio'}}}
+        if method == 'UpdateProfile':
+            return {'ok': True, 'account_id': int(args[0]) or 1, 'account_name': f'Conta {args[0] or 1}', 'field': args[1], 'value': args[2]}
+        if method == 'WhatsAppWebSettings':
+            if args[2] == 'get':
+                return {'ok': True, 'account_id': 1, 'account_name': 'Conta 1', 'section': args[1], 'items': [{'label': 'Confirmações de leitura', 'type': 'toggle', 'value': True}]}
+            if args[2] == 'open':
+                return {'ok': True, 'account_id': 1, 'account_name': 'Conta 1', 'opened': True, 'section': args[1]}
+            return {'ok': True, 'account_id': 1, 'section': args[1], 'option': args[3], 'value': args[4]}
+        if method == 'AppSettings':
+            if args[0] == 'get':
+                return {'ok': True, 'settings': {'theme': 'dark', 'scale': 100, 'audio_muted': False, 'notifications_enabled': True, 'notification_sound': True, 'respect_dnd': True, 'show_message_preview': True, 'sidebar_visible': True, 'spellcheck_enabled': True, 'webrtc_shield': False, 'accounts': {'1': {'name': 'Conta 1', 'notifications': True}}}}
+            return {'ok': True, 'changed': ['audio_muted']}
+        return {'ok': False, 'error': 'unknown'}
+
+    monkeypatch.setattr(zapzap_bridge, '_dbus_call', fake_dbus)
+
+    # 1) read_messages com mark_read=False (padrão) NÃO abre nem visualiza!
+    out_peek = zapzap_bridge.whatsapp_zapzap('read_messages', account='all')
+    assert 'SEM visualizar' in out_peek and 'Tudo certo?' in out_peek and '+5511977776666' in out_peek
+    assert not any(m == 'ReadChatMessages' or m == 'OpenChat' for m, _ in called_methods)
+
+    # 2) read_messages com mark_read=True abre explícito
+    out_read = zapzap_bridge.whatsapp_zapzap('read_messages', contact='Giovana', mark_read=True)
+    assert 'marcada como lida' in out_read and 'Oi!' in out_read
+
+    # 3) reply_last responde último remetente mesmo não cadastrado
+    out_rl = zapzap_bridge.whatsapp_zapzap('reply_last', message='Já te respondo!')
+    assert 'enviada' in out_rl and '+5511977776666' in out_rl
+
+    # 4) chat_action segura + bloqueio de ação destrutiva sem confirm=True
+    assert 'pin' in zapzap_bridge.whatsapp_zapzap('chat_action', contact='Giovanna', subaction='pin')
+    with pytest.raises(zapzap_bridge.ZapZapError):
+        zapzap_bridge.whatsapp_zapzap('chat_action', contact='Giovanna', subaction='delete_chat')
+
+    # 5) profile_get / profile_set / wa_settings / app_settings
+    assert 'WhatsApp Business' in zapzap_bridge.whatsapp_zapzap('profile_get', account='1')
+    assert 'atualizado' in zapzap_bridge.whatsapp_zapzap('profile_set', account='2', field='thought', value='Focado!')
+    assert 'Confirmações de leitura: ativado' in zapzap_bridge.whatsapp_zapzap('wa_settings', account='1', section='privacidade', subaction='get')
+    assert 'ajustada' in zapzap_bridge.whatsapp_zapzap('wa_settings', account='1', section='privacidade', subaction='set', option='Confirmações de leitura', value='off')
+    assert 'dark' in zapzap_bridge.whatsapp_zapzap('app_settings', subaction='get')
+    assert 'audio_muted' in zapzap_bridge.whatsapp_zapzap('app_settings', subaction='set', settings={'audio_muted': True})
+
+
 # -- 4. computer.py (auditoria 30/12 + notes.md) -------------------------------------------------
 def test_computer_use_respects_audit_rules_window_capture_and_verified_fill(monkeypatch):
     c = computer.ComputerUse()
@@ -424,9 +536,9 @@ def test_new_tools_exposed_in_actions_mcp_and_live():
     mcp_names = {t['name'] for t in mcp_res['result']['tools']}
     assert {'kde_settings', 'kde_menu', 'whatsapp_zapzap'}.issubset(mcp_names)
     wa_mcp = next(t for t in mcp_res['result']['tools'] if t['name'] == 'whatsapp_zapzap')
-    for act in ('switch_account', 'sync_contacts', 'contacts_search', 'list_chats', 'list_groups', 'send_message'):
+    for act in ('switch_account', 'sync_contacts', 'contacts_search', 'peek_messages', 'read_messages', 'reply_last', 'list_chats', 'list_groups', 'chat_action', 'profile_get', 'profile_set', 'wa_settings', 'app_settings', 'send_message'):
         assert act in wa_mcp['inputSchema']['properties']['action']['enum']
-    for prop in ('group', 'query', 'is_group', 'limit'):
+    for prop in ('group', 'query', 'is_group', 'limit', 'subaction', 'section', 'field', 'option', 'value', 'duration', 'mark_read', 'confirm', 'settings'):
         assert prop in wa_mcp['inputSchema']['properties']
 
     assert live.friendly('kde_menu', {'action': 'open_menu'}) == 'Abrindo menu do KDE'

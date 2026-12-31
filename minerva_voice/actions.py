@@ -2056,12 +2056,14 @@ TOOL_DECLARATIONS = [
     {
         'name': 'whatsapp_zapzap',
         'description': (
-            'Integração profissional e completa com o ZapZap / WhatsApp instalado no computador (sem mouse nem OCR), '
-            'respeitando as diretrizes do WhatsApp/Meta. Já tem acesso automático aos contatos reais do usuário '
-            'com seus números (sincronizados via KDE Connect + Google Drive vCard + apelidos locais), '
-            'suporta as duas contas do ZapZap (Conta 1 e Conta 2), lista conversas e grupos, abre chats ou grupos, '
-            'preenche rascunhos (compose_message) e envia 1 mensagem sob pedido explícito (send_message, com '
-            'verificação estrita do cabeçalho e proteção anti-spam).'
+            'Integração total e respeitosa com as duas contas do ZapZap / WhatsApp (Conta 1 Business e Conta 2 Pessoal), '
+            'sem mouse nem OCR. Espia mensagens e notificações SEM visualizar/marcar como lida (peek_messages), lê histórico '
+            'apenas quando explicitamente pedido (read_messages com mark_read=true), responde qualquer contato/grupo/número '
+            'não cadastrado/solicitação de mensagem ou quem acabou de mandar (reply_last), tem agenda unificada de 4 fontes '
+            '(KDE Connect + Google Drive + cache real das 2 contas do WhatsApp Web + atalhos locais com busca fuzzy), '
+            'executa ações de conversa (archive/pin/mute/mark_unread/favorite), lê e altera perfil/recado/bolha/descrição '
+            '(profile_get/profile_set), altera configurações do WhatsApp Web (wa_settings: privacidade/conversas/notificações/conta) '
+            'e configurações nativas do aplicativo ZapZap (app_settings).'
         ),
         'parameters': {
             'type': 'OBJECT',
@@ -2071,21 +2073,32 @@ TOOL_DECLARATIONS = [
                     'enum': [
                         'status', 'accounts', 'switch_account', 'sync_contacts',
                         'contacts_search', 'contacts_list', 'contact_save', 'contact_delete',
-                        'list_chats', 'list_groups', 'open_app', 'open_chat',
-                        'compose_message', 'send_message',
+                        'peek_messages', 'read_messages', 'reply_last',
+                        'list_chats', 'list_groups', 'chat_action',
+                        'profile_get', 'profile_set', 'wa_settings', 'app_settings',
+                        'open_app', 'open_chat', 'compose_message', 'send_message',
                     ],
                     'description': 'Ação no ZapZap / WhatsApp',
                 },
-                'contact': {'type': 'STRING', 'description': 'Nome ou apelido do contato (agenda sincronizada ou local)'},
-                'phone': {'type': 'STRING', 'description': 'Número de telefone com DDD (ex.: 11999998888 ou +5511999998888)'},
+                'contact': {'type': 'STRING', 'description': 'Nome, apelido ou "ultimo" (última notificação/não lida)'},
+                'phone': {'type': 'STRING', 'description': 'Número de telefone com DDD (inclusive não cadastrado!)'},
                 'group': {'type': 'STRING', 'description': 'Nome ou apelido do grupo do WhatsApp'},
-                'message': {'type': 'STRING', 'description': 'Texto da mensagem para compor ou enviar (1 destinatário por vez)'},
+                'message': {'type': 'STRING', 'description': 'Texto da mensagem (1 destinatário por pedido)'},
                 'name': {'type': 'STRING', 'description': 'Nome do contato ou grupo para contact_save ou contact_delete'},
                 'aliases': {'type': 'STRING', 'description': 'Apelidos separados por vírgula para contact_save'},
-                'account': {'type': 'STRING', 'description': 'Conta opcional do ZapZap: "1", "2", nome da conta ou "all" (em list_chats/list_groups)'},
-                'query': {'type': 'STRING', 'description': 'Filtro de busca para contacts_search, contacts_list, list_chats ou list_groups'},
+                'account': {'type': 'STRING', 'description': 'Conta do ZapZap: "1" (Business), "2" (Pessoal), nome ou "all"'},
+                'query': {'type': 'STRING', 'description': 'Filtro para contacts_search, contacts_list, peek_messages, list_chats ou list_groups'},
                 'is_group': {'type': 'BOOLEAN', 'description': 'True quando o alvo ou filtro for um grupo do WhatsApp'},
                 'limit': {'type': 'INTEGER', 'description': 'Máximo de itens retornados em listagens (padrão 25)'},
+                'subaction': {'type': 'STRING', 'description': 'Subação: chat_action (archive/unarchive/pin/unpin/mute/unmute/mark_unread/mark_read/favorite/unfavorite/close_chat/delete_chat/clear_chat/exit_group), wa_settings (get/set/open), app_settings (get/set), peek_messages (unread)'},
+                'section': {'type': 'STRING', 'description': 'Seção em wa_settings: privacidade, conversas, notificacoes, conta, ferramentas_comerciais, atalhos, ajuda'},
+                'field': {'type': 'STRING', 'description': 'Campo em profile_set: name, about/recado, thought/bolha, description, address'},
+                'option': {'type': 'STRING', 'description': 'Nome da opção em wa_settings ou chave em app_settings'},
+                'value': {'type': 'STRING', 'description': 'Novo valor para profile_set, wa_settings ou app_settings'},
+                'duration': {'type': 'STRING', 'description': 'Duração para chat_action mute: 8h, 1w ou always'},
+                'mark_read': {'type': 'BOOLEAN', 'description': 'Em read_messages: false (padrão, SEM visualizar!) ou true (abre e marca como lida)'},
+                'confirm': {'type': 'BOOLEAN', 'description': 'True apenas quando o usuário confirmou explicitamente ação destrutiva (delete_chat/clear_chat/exit_group)'},
+                'settings': {'type': 'OBJECT', 'description': 'Mapa chave→valor para app_settings (ex.: {"theme":"dark","audio_muted":true})'},
             },
             'required': ['action'],
         },
@@ -2216,6 +2229,7 @@ def run_tool(name: str, args: dict) -> str:
             )
         if name == 'whatsapp_zapzap':
             raw_limit = args.get('limit')
+            raw_settings = args.get('settings')
             return whatsapp_zapzap(
                 str(args.get('action') or 'status'),
                 contact=str(args.get('contact') or ''),
@@ -2228,6 +2242,15 @@ def run_tool(name: str, args: dict) -> str:
                 query=str(args.get('query') or ''),
                 is_group=bool(args.get('is_group')),
                 limit=int(raw_limit) if isinstance(raw_limit, (int, float)) else None,
+                subaction=str(args.get('subaction') or ''),
+                section=str(args.get('section') or ''),
+                field=str(args.get('field') or ''),
+                option=str(args.get('option') or ''),
+                value=str(args.get('value') or ''),
+                duration=str(args.get('duration') or ''),
+                mark_read=bool(args.get('mark_read')),
+                confirm=bool(args.get('confirm')),
+                settings=raw_settings if isinstance(raw_settings, dict) else None,
             )
         if name == 'lock_screen':
             return lock_screen()

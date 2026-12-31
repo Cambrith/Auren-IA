@@ -340,10 +340,25 @@ def friendly(name: str, a: dict, computer=None) -> str:
         return 'Consultando menu do KDE'
     if name == 'whatsapp_zapzap':
         act = str(a.get('action') or 'status').strip().lower()
+        target = a.get('contact') or a.get('group') or a.get('phone') or 'contato'
+        if act in ('peek_messages', 'peek', 'unread', 'notifications'):
+            return 'Espiando mensagens no WhatsApp'
+        if act in ('read_messages',):
+            return f'Lendo mensagens de {target}'
+        if act in ('reply_last', 'compose_reply_last'):
+            return 'Respondendo última mensagem no WhatsApp'
         if act in ('compose_message', 'send_message', 'enviar_mensagem'):
-            return f'Preparando WhatsApp para {a.get("contact") or a.get("phone") or "contato"}'
+            return f'Enviando WhatsApp para {target}' if act in ('send_message', 'enviar_mensagem') else f'Preparando WhatsApp para {target}'
         if act in ('open_chat', 'abrir_conversa'):
-            return f'Abrindo conversa de {a.get("contact") or a.get("phone") or "contato"}'
+            return f'Abrindo conversa de {target}'
+        if act in ('profile_get', 'profile_set', 'recado'):
+            return 'Atualizando perfil/recado no WhatsApp' if act != 'profile_get' else 'Consultando perfil do WhatsApp'
+        if act in ('wa_settings', 'app_settings'):
+            return 'Ajustando configurações do WhatsApp'
+        if act == 'chat_action':
+            return f'Organizando conversa de {target}'
+        if act == 'sync_contacts':
+            return 'Sincronizando contatos do WhatsApp'
         return 'Consultando ZapZap (WhatsApp)'
     if name == 'ask_minerva':
         return 'Consultando a memória'
@@ -525,14 +540,16 @@ class GeminiLive:
             '  • Use os domínios diretos: appearance (tema claro/escuro, cor de destaque, decoração, estilo, cursor, ícones, wallpaper, splash, tema sonoro, fontes), display (brilho, escala, resolução, Hz, monitor principal, rotação, overscan, RGB, HDR, VRR), night_light (Luz Noturna, temperatura K, horários), power (perfil power-saver/balanced/performance, tempos de energia), effects (efeitos e scripts KWin, regras de janela, bordas ativas, Alt+Tab, animações, foco, padding), panels (painéis/dock: altura, posição, auto-ocultar, flutuante, widgets), input (teclado, repetição, NumLock, mouse, canhoto, rolagem, touchpad), connectivity (áudio/microfone/mudo/volume por app, Wi-Fi, VPN, Bluetooth, proxy, KDE Connect, Não Perturbe, bloqueio de tela), shortcuts (componentes/listar/disparar atalhos globais), kcm (listar/buscar/abrir qualquer uma das 89 páginas do System Settings Meta+I), notifications (posição, tempo, tela cheia e DND), session (autostart, restauração, atividades, bloqueio) e system (info, apps padrão, data/hora, região, Baloo, KRunner, acessibilidade, impressoras).\n'
             '  • Para qualquer outro ajuste fino de arquivo *rc ou kdeglobals não listado nos atalhos acima, use kde_settings(domain="config", action="config_get" / "config_set", ...) que lê/grava com kreadconfig6/kwriteconfig6 e recarrega o D-Bus na hora.\n'
             '- Menu do KDE Plasma (tecla Meta / Kickoff) e KRunner: use kde_menu para listar categorias (incluindo as 10 personalizadas), listar apps por categoria, buscar, ver favoritos, listar/executar subações [Desktop Action] de qualquer app, alternar o menu Meta ou abrir o KRunner.\n'
-            '- ZapZap / WhatsApp instalado (contatos + grupos + 2 contas): use sempre whatsapp_zapzap (sem usar mouse/OCR!). '
-            'Você JÁ tem os contatos reais do celular do usuário com números (sincronizados automaticamente via KDE Connect + Google Drive): '
-            'antes de pedir um número, procure com contacts_search (e use sync_contacts se o usuário disser que salvou alguém agora). '
-            'Use status/accounts para ver contas e não lidas, switch_account (ou account="1"/"2"/"all") para alternar entre as duas contas, '
-            'list_chats e list_groups para listar conversas/grupos, contact_save (inclusive com is_group=true para apelidos de grupos) para atalhos locais, '
-            'open_chat para abrir contato ou grupo, compose_message para preencher rascunho e send_message para enviar 1 mensagem para 1 contato ou 1 grupo '
-            'sob pedido explícito (com verificação de cabeçalho e respeito às diretrizes do WhatsApp/Meta; nunca envie em massa). '
-            'Se houver mais de um contato ou grupo com nome parecido, pergunte qual antes de enviar.'
+            '- ZapZap / WhatsApp instalado (Conta 1 Business + Conta 2 Pessoal): use sempre whatsapp_zapzap (sem mouse/OCR!). '
+            'REGRA DE OURO DE PRIVACIDADE: para ver o que alguém mandou ou checar não lidas, use SEMPRE peek_messages (NUNCA abra a conversa só para ler — assim não visualiza nem tira o não lido!). '
+            'Só use read_messages(mark_read=true) quando o usuário pedir explicitamente para abrir e ler o histórico completo. '
+            'Você conhece TODOS os contatos das duas contas (KDE Connect + Google Drive + cache real do WhatsApp Web com busca fuzzy para erros de transcrição; use sync_contacts para atualizar). '
+            'Pode responder qualquer pessoa — contato salvo, grupo, número avulso não cadastrado, solicitação de mensagem de desconhecido (aceita automaticamente ao enviar) ou quem acabou de mandar (reply_last / contact="ultimo"). '
+            'Use chat_action para fixar, silenciar, arquivar, marcar como não lida/lida ou favoritar (ações destrutivas como delete_chat/clear_chat/exit_group exigem confirmação explícita). '
+            'Use profile_get/profile_set para ler ou mudar nome, recado (about), bolha ("What\'s happening?" / "Share a thought", field="thought"), descrição ou endereço em qualquer conta. '
+            'Use wa_settings (privacidade, conversas, notificações, conta, ferramentas comerciais) e app_settings (tema, som, notificações por conta, zoom, corretor, WebRTC) para configurar tudo. '
+            'Se alguma tela rara exigir ação visual (ex.: trocar foto), abra-a com wa_settings(subaction="open") e conclua com usar_computador. '
+            'Se houver 2+ contatos/grupos parecidos, pergunte qual antes de enviar. Respeite sempre as diretrizes do WhatsApp/Meta (1 destinatário por pedido explícito, nunca envio em massa).'
             + '\n\nUsar o computador (regras profissionais do computer-use-linux): prefira o caminho direto (open_app, kde_menu, whatsapp_zapzap, kde_settings, open_url, run_command). Para mexer na tela: '
             '1) ver_tela (use janela= para focar, todas_janelas=true para folha numerada sem trocar foco, icones=true para ícones sem rótulo); '
             '2) siga a escada de mira: elemento (acessibilidade) → texto (OCR find_text) → pixels/ampliar (grade); '
