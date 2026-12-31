@@ -573,7 +573,7 @@ def test_name_cut_short_by_the_early_checks_is_confirmed_at_the_end():
             return False, '', 'Minha.'
 
     async def go():
-        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True))
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True, wake_isolated_only=False))
         d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
         d.spotter, d.detector, d.vad = Spot(), Det(), FakeVAD()
         frames = [0.0] * 8 + [0.9] * 40 + [0.0] * 10
@@ -622,7 +622,7 @@ def test_name_heard_mid_speech_opens_without_waiting_the_speech_to_end():
             return False, '', ''
 
     async def go():
-        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True))
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True, wake_isolated_only=False))
         d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
         d.spotter, d.detector, d.vad = Spot(), Det(), FakeVAD()
         d._announce_wake = lambda heard: None
@@ -725,7 +725,7 @@ def test_short_noise_resets_spotter_and_silence_skips_spotter():
             return False, '', ''
 
     async def go():
-        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True))
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True, wake_isolated_only=False))
         d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
         d.spotter, d.detector, d.vad = Spot(), Det(), FakeVAD()
         woke = []
@@ -778,7 +778,7 @@ def test_wake_keeps_post_name_pause_and_skips_stt_for_bare_name():
             return False, '', ''
 
     async def run_case(frames, fire_at):
-        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True))
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True, wake_isolated_only=False))
         d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
         d.spotter, d.detector, d.vad = Spot(fire_at), Det(), FakeVAD()
         d._announce_wake = lambda heard: None
@@ -838,7 +838,7 @@ def test_hotplug_event_interrupts_mic_retry_immediately():
         assert len(restarted) == 1 and (restarted[0] - t0) < 0.6
 
         # Agora testa reopening=True em fluxo ativo dentro do mesmo _wake_loop
-        d2 = VoiceDaemon(Settings(gemini_api_key='x', wake=True))
+        d2 = VoiceDaemon(Settings(gemini_api_key='x', wake=True, wake_isolated_only=False))
         d2.mic, d2.player, d2.brain = FakeMic(), FakePlayer(), FakeBrain()
         d2.vad = FakeVAD()
         d2.spotter = type('S', (), {'reset': lambda self: None, 'push': lambda self, f: 'strong', 'finish': lambda self: ''})()
@@ -996,7 +996,7 @@ def test_wake_loop_stays_responsive_while_whisper_verifies_previous_utterance():
             return False, '', 'outra coisa'
 
     async def go():
-        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True))
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True, wake_isolated_only=False))
         d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
         d.spotter, d.detector, d.vad = Spot(), SlowDet(), FakeVAD()
         woke = []
@@ -1422,7 +1422,7 @@ def test_voiceprint_gate_skips_whisper_on_normal_speech(monkeypatch):
             return False, '', 'nada'
 
     async def go():
-        d = VoiceDaemon(Settings(gemini_api_key='k', wake=True), vad=FakeVAD())
+        d = VoiceDaemon(Settings(gemini_api_key='k', wake=True, wake_speaker_gate=True, wake_isolated_only=False), vad=FakeVAD())
         d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
         d.spotter = spot
         d.detector = Det()
@@ -2281,7 +2281,7 @@ def test_daemon_gates_vosk_strong_with_voiceprint():
             return ''
 
     async def run_case(vp_score, whisper_ok):
-        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True), vad=FakeVAD())
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True, wake_speaker_gate=True, wake_isolated_only=False), vad=FakeVAD())
         d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
         d.spotter = SpotStrong()
         whisper_calls = []
@@ -2362,7 +2362,7 @@ def test_daemon_never_wakes_on_weak_without_strict_whisper():
             return ''
 
     async def go(whisper_ok, confusable=False):
-        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True), vad=FakeVAD())
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True, wake_speaker_gate=True, wake_isolated_only=False), vad=FakeVAD())
         d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
         d.spotter = SpotWeak(confusable=confusable)
         whisper_calls = []
@@ -2970,7 +2970,7 @@ def test_wake_strong_on_finish_and_weak_classifier_rescue_are_instant():
             return ''
 
     async def run_case(spot, vp_score, km, whisper_ok=False):
-        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True), vad=FakeVAD())
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True, wake_speaker_gate=True, wake_isolated_only=False), vad=FakeVAD())
         d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
         d.spotter = spot
         whisper_calls = []
@@ -3028,5 +3028,304 @@ def test_wake_strong_on_finish_and_weak_classifier_rescue_are_instant():
     assert w_low == [] and c_low == [None]
     w_conf, c_conf = asyncio.run(run_case(SpotWeak(confusable=True), 2.90, 0.80, whisper_ok=False))
     assert w_conf == [] and c_conf == [True]
+
+
+def test_wake_liberal_isolated_ignores_distant_voiceprint():
+    """No modo padrão (liberal + isolada), voz distante (score 3.95) com Vosk 'strong' isolado acorda na hora sem Whisper."""
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    class SpotStrong:
+        def __init__(self):
+            self.n = 0
+            self.saw_confusable = False
+            self.saw_lead = False
+            self.isolated = True
+            self.has_trailing = False
+
+        def reset(self):
+            self.n = 0
+
+        def push(self, _f):
+            self.n += 1
+            return 'strong' if self.n == 12 else ''
+
+        def finish(self):
+            return ''
+
+    async def go():
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True), vad=FakeVAD())
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.spotter = SpotStrong()
+        whisper_calls = []
+
+        class VP:
+            accept = 2.94
+            strong_accept = 3.20
+
+            def score(self, _a):
+                return 3.95  # voz totalmente diferente das amostras
+
+        class Det:
+            voiceprint = VP()
+
+            def check(self, _a, max_s=2.4, *, strict_verify=None):
+                whisper_calls.append(strict_verify)
+                return False, '', 'nada'
+
+        d.detector = Det()
+        woke = []
+
+        async def fake_wake(request='', audio=None, announced=False):
+            woke.append((request, audio, announced))
+
+        d.wake = fake_wake
+        d._announce_wake = lambda heard: None
+        await d.mic.start()
+        # 14 quadros de fala (~0,45 s) + 5 quadros de silêncio (~160 ms >= 96 ms) -> dispara antes mesmo de fechar o segmento
+        for p in [0.9] * 14 + [0.0] * 12:
+            d.mic.queue.put_nowait(np.full(FRAME, p, np.float32))
+        loop_t = asyncio.create_task(d._wake_loop())
+        d.wake_task = loop_t
+        await asyncio.wait_for(loop_t, 2.0)
+        await asyncio.sleep(0)
+        assert woke == [('', None, True)]
+        assert whisper_calls == []
+
+    asyncio.run(go())
+
+
+def test_wake_isolated_only_blocks_long_phrases_and_trailing_speech():
+    """No modo isolado, frases longas (>2,2 s), trailing no Vosk ou resto no Whisper não ativam."""
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    class SpotCase:
+        def __init__(self, hint, trailing=False):
+            self.hint = hint
+            self.n = 0
+            self.saw_confusable = False
+            self.saw_lead = False
+            self.isolated = not trailing
+            self.has_trailing = trailing
+
+        def reset(self):
+            self.n = 0
+
+        def push(self, _f):
+            self.n += 1
+            return self.hint if self.n == 12 else ''
+
+        def finish(self):
+            return ''
+
+    async def run_case(spot, speech_frames, whisper_reply=(False, '', 'nada')):
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True), vad=FakeVAD())
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.spotter = spot
+        whisper_calls = []
+
+        class Det:
+            voiceprint = None
+
+            def check(self, _a, max_s=2.4, *, strict_verify=None):
+                whisper_calls.append(strict_verify)
+                return whisper_reply
+
+        d.detector = Det()
+        woke = []
+
+        async def fake_wake(request='', audio=None, announced=False):
+            woke.append(True)
+
+        d.wake = fake_wake
+        d._announce_wake = lambda heard: None
+        await d.mic.start()
+        for p in [0.9] * speech_frames + [0.0] * 14:
+            d.mic.queue.put_nowait(np.full(FRAME, p, np.float32))
+        loop_t = asyncio.create_task(d._wake_loop())
+        d.wake_task = loop_t
+        await asyncio.sleep(0.15)
+        if not loop_t.done():
+            loop_t.cancel()
+            try:
+                await loop_t
+            except asyncio.CancelledError:
+                pass
+        return woke, whisper_calls
+
+    # 1) Vosk strong com has_trailing=True (nome + frase) -> bloqueado sem Whisper
+    assert asyncio.run(run_case(SpotCase('strong', trailing=True), 18)) == ([], [])
+    # 2) Fala longa (> 2,2 s = 70 frames) -> bloqueada sem Whisper
+    assert asyncio.run(run_case(SpotCase('weak', trailing=False), 82)) == ([], [])
+    # 3) Whisper encontrou o nome dentro de uma frase (rest != '') -> bloqueado
+    w3, c3 = asyncio.run(
+        run_case(SpotCase('weak', trailing=False), 18, whisper_reply=(True, 'ontem eu fui no mercado', 'Minerva ontem eu fui no mercado'))
+    )
+    assert w3 == [] and c3 == [False]
+
+
+def test_wake_liberal_weak_never_discarded_by_voiceprint():
+    """No modo liberal, Vosk 'weak' em fala curta com voz distante (3.95) não é descartado: vai ao Whisper e ativa se isolado."""
+    from minerva_voice.config import Settings
+    from minerva_voice.daemon import VoiceDaemon
+
+    class SpotWeak:
+        def __init__(self):
+            self.n = 0
+            self.saw_confusable = False
+            self.saw_lead = False
+            self.isolated = True
+            self.has_trailing = False
+
+        def reset(self):
+            self.n = 0
+
+        def push(self, _f):
+            self.n += 1
+            return 'weak' if self.n == 10 else ''
+
+        def finish(self):
+            return ''
+
+    async def go(whisper_reply):
+        d = VoiceDaemon(Settings(gemini_api_key='x', wake=True), vad=FakeVAD())
+        d.mic, d.player, d.brain = FakeMic(), FakePlayer(), FakeBrain()
+        d.spotter = SpotWeak()
+        whisper_calls = []
+
+        class VP:
+            accept = 2.94
+            strong_accept = 3.20
+
+            def score(self, _a):
+                return 3.95  # seria descartado se speaker_gate fosse True
+
+        class Det:
+            voiceprint = VP()
+
+            def check(self, _a, max_s=2.4, *, strict_verify=None):
+                whisper_calls.append(strict_verify)
+                return whisper_reply
+
+        d.detector = Det()
+        woke = []
+
+        async def fake_wake(request='', audio=None, announced=False):
+            woke.append((request, audio, announced))
+
+        d.wake = fake_wake
+        d._announce_wake = lambda heard: None
+        await d.mic.start()
+        for p in [0.9] * 14 + [0.0] * 14:
+            d.mic.queue.put_nowait(np.full(FRAME, p, np.float32))
+        loop_t = asyncio.create_task(d._wake_loop())
+        d.wake_task = loop_t
+        await asyncio.sleep(0.15)
+        if not loop_t.done():
+            loop_t.cancel()
+            try:
+                await loop_t
+            except asyncio.CancelledError:
+                pass
+        return woke, whisper_calls
+
+    w_ok, c_ok = asyncio.run(go((True, '', 'Minerva')))
+    assert w_ok == [('', None, True)] and c_ok == [False]
+    w_no, c_no = asyncio.run(go((True, 'abre o site', 'Minerva abre o site')))
+    assert w_no == [] and c_no == [False]
+
+
+def test_fast_spotter_expanded_strict_tracks_isolated_and_trailing():
+    """Gramática STRICT expandida diferencia nome isolado de frase com resto e aceita conf=0.50 no finish()."""
+    import json
+    from minerva_voice.wake import FastSpotter
+
+    assert 'eu' in FastSpotter.STRICT and 'você' in FastSpotter.STRICT
+    assert 'eu' not in FastSpotter.CONFUSABLES
+    assert FastSpotter._analyze_tokens('minerva') == (True, False)
+    assert FastSpotter._analyze_tokens('ei minerva') == (True, False)
+    assert FastSpotter._analyze_tokens('minerva abre o firefox') == (False, True)
+    assert FastSpotter._analyze_tokens('eu queria minerva') == (False, False)
+
+    class Rec:
+        def __init__(self, final):
+            self.final = final
+
+        def AcceptWaveform(self, _pcm):
+            return False
+
+        def PartialResult(self):
+            return json.dumps({'partial': ''})
+
+        def Result(self):
+            return json.dumps({'text': ''})
+
+        def FinalResult(self):
+            return json.dumps(self.final)
+
+        def Reset(self):
+            pass
+
+    spot = FastSpotter.__new__(FastSpotter)
+    spot._strict = Rec({'text': 'minerva', 'result': [{'word': 'minerva', 'conf': 0.50, 'start': 0.1, 'end': 0.62}]})
+    spot._loose = Rec({'text': ''})
+    spot._strict_fired = False
+    spot._loose_fired = False
+    spot._strict_streak = 0
+    spot.saw_confusable = False
+    spot.saw_lead = False
+    spot.isolated = False
+    spot.has_trailing = False
+    assert spot.finish() == 'strong'
+    assert spot.isolated is True and spot.has_trailing is False
+
+
+def test_fast_spotter_tracks_trailing_speech_after_strict_fired():
+    """Mesmo depois de 'strong', continuar falando marca has_trailing=True no modo isolado."""
+    import json
+    from minerva_voice.wake import FastSpotter
+
+    class RecSeq:
+        def __init__(self, partials, final=''):
+            self.partials = list(partials)
+            self.final = final
+
+        def AcceptWaveform(self, _pcm):
+            return False
+
+        def PartialResult(self):
+            val = self.partials.pop(0) if self.partials else ''
+            return json.dumps({'partial': val})
+
+        def Result(self):
+            return json.dumps({'text': ''})
+
+        def FinalResult(self):
+            return json.dumps({'text': self.final})
+
+        def Reset(self):
+            pass
+
+    spot = FastSpotter.__new__(FastSpotter)
+    spot._strict = RecSeq(['minerva', 'minerva', 'minerva quero fazer'], final='minerva quero fazer')
+    spot._loose = RecSeq([])
+    spot._strict_fired = False
+    spot._loose_fired = False
+    spot._strict_streak = 0
+    spot.saw_confusable = False
+    spot.saw_lead = False
+    spot.isolated = False
+    spot.has_trailing = False
+
+    frame = np.zeros(FRAME, dtype=np.float32)
+    assert spot.push(frame) == ''
+    assert spot.push(frame) == 'strong'
+    assert spot.isolated is True and spot.has_trailing is False
+    # Frame seguinte: fala continuou -> retorna '' mas marca has_trailing=True
+    assert spot.push(frame) == ''
+    assert spot.has_trailing is True and spot.isolated is False
+
+
 
 

@@ -111,6 +111,25 @@ def match(text: str, words: tuple[str, ...] = ('minerva',)) -> tuple[bool, str]:
     return False, ''
 
 
+def _trim_silence(audio: np.ndarray, pad_s: float = 0.12) -> np.ndarray:
+    """Remove silêncio morto nas bordas antes do Whisper, preservando falas curtas."""
+    x = np.asarray(audio, dtype=np.float32)
+    if x.size < 640:
+        return x
+    win = 320
+    e = np.array([float(np.mean(x[i : i + win] ** 2)) for i in range(0, x.size - win + 1, win)])
+    if e.size == 0:
+        return x
+    thr = max(float(np.percentile(e, 95)) * 0.02, float(np.percentile(e, 15)) * 4.0)
+    idx = np.where(e > thr)[0]
+    if not idx.size:
+        return x
+    pad = int(pad_s * MIC_RATE)
+    start = max(0, int(idx[0]) * win - pad)
+    end = min(x.size, (int(idx[-1]) + 1) * win + pad)
+    return x[start:end] if end > start else x
+
+
 def _normalize_audio(audio: np.ndarray, target_peak: float = 0.5, max_gain: float = 15.0) -> np.ndarray:
     """Amplifica falas baixas sem estourar picos e sem amplificar silêncio puro."""
     x = np.asarray(audio, dtype=np.float32)
@@ -218,13 +237,14 @@ class WakeDetector:
 
     def transcribe(self, audio: np.ndarray, max_s: float = MAX_WAKE_AUDIO_S, hint: bool = True) -> str:
         self.warm()
-        audio = _normalize_audio(audio[: int(max_s * MIC_RATE)])
+        audio = _normalize_audio(_trim_silence(audio[: int(max_s * MIC_RATE)]))
         with self._lock:
             self._last_used = time.monotonic()
             segments, _ = self._model.transcribe(
                 audio,
                 language='pt',
                 beam_size=1,
+                best_of=1,
                 vad_filter=False,
                 without_timestamps=True,
                 condition_on_previous_text=False,
@@ -240,17 +260,21 @@ class WakeDetector:
         self, audio: np.ndarray, max_s: float = MAX_WAKE_AUDIO_S, *, strict_verify: bool | None = None
     ) -> tuple[bool, str, str]:
         """(acordou?, resto do pedido, transcrição inteira)."""
+        if strict_verify is True:
+            # Uma única passagem sem dica: corta pela metade a latência quando já sabemos ser estrito.
+            text = self.transcribe(audio, max_s, hint=False)
+            ok, rest = match(text, self.words)
+            return ok, rest, text
+        if strict_verify is False:
+            # Uma única passagem com dica, sem re-checagem pelo perfil de voz (modo liberal).
+            text = self.transcribe(audio, max_s, hint=True)
+            ok, rest = match(text, self.words)
+            return ok, rest, text
         text = self.transcribe(audio, max_s)
         ok, rest = match(text, self.words)
         vp = self.voiceprint
-        need_plain = False
-        if ok:
-            if strict_verify is True:
-                need_plain = True
-            elif strict_verify is None and vp is not None and vp.score(audio) >= vp.accept:
-                need_plain = True
-        if need_plain:
-            # não soa como o jeito do Mestre (ou o Vosk ouviu palavra parecida): confere sem a dica
+        if ok and vp is not None and vp.score(audio) >= vp.accept:
+            # não soa como o jeito do Mestre: confere sem a dica
             plain = self.transcribe(audio, max_s, hint=False)
             ok = match(plain, self.words)[0]
             if not ok:
@@ -280,7 +304,14 @@ class FastSpotter:
         'mídia', 'milênio', 'milhão',
         'nirvana', 'ninguém', 'nervoso', 'nervosa', 'enerva',
         'reserva', 'observa', 'preserva', 'conversa', 'inverso', 'universo', 'inverno', 'interno',
-        'moderno', 'governo', 'melhoria', 'maneira', 'melhor', 'primeiro', 'vem', 'venha',
+        'moderno', 'governo', 'moderna', 'melhoria', 'maneira', 'melhor', 'primeiro', 'vem', 'venha',
+        # Palavras curtas e inícios de frase frequentes em PT-BR (evitam que frases comuns caiam em 'minerva').
+        'eu', 'você', 'ele', 'ela', 'nós', 'que', 'não', 'sim', 'mas', 'então',
+        'agora', 'aqui', 'isso', 'como', 'para', 'com', 'por', 'de', 'do', 'da',
+        'se', 'quando', 'porque', 'muito', 'mais', 'tem', 'vai', 'vou', 'está', 'tá',
+        'fazer', 'ver', 'bom', 'tudo', 'bem', 'me', 'meu', 'leva', 'deixa', 'deixar',
+        'fala', 'falar', 'olha', 'quero', 'queria', 'pode', 'acho', 'tipo', 'cara',
+        'pessoa', 'coisa', 'qualquer', 'sempre', 'nunca', 'onde', 'qual',
         '[unk]',
     ]
     LOOSE = ['minerva', '[unk]']
@@ -296,6 +327,9 @@ class FastSpotter:
     STRICT_MIN_CONF = 0.58
     STRICT_MIN_DUR_S = 0.25
     STRICT_MAX_DUR_S = 1.20
+    STRICT_ISOLATED_MIN_CONF = 0.46
+    STRICT_ISOLATED_MIN_DUR_S = 0.22
+    STRICT_ISOLATED_MAX_DUR_S = 1.40
 
     def __init__(self, model_dir: Path = VOSK_MODEL) -> None:
         import vosk
@@ -311,6 +345,8 @@ class FastSpotter:
         self._strict_streak = 0
         self.saw_confusable = False
         self.saw_lead = False
+        self.isolated = False
+        self.has_trailing = False
 
     @classmethod
     def create(cls) -> 'FastSpotter | None':
@@ -338,29 +374,45 @@ class FastSpotter:
             return False
         return False
 
+    @classmethod
+    def _analyze_tokens(cls, text: str) -> tuple[bool, bool]:
+        """(é_isolada, tem_frase_depois) para a saída da gramática STRICT."""
+        tokens = text.split()
+        if not cls._name_first(text, allow_unk_lead=False):
+            return False, False
+        if tokens == ['minerva'] or (len(tokens) == 2 and tokens[0] in _SPOT_LEAD and tokens[1] == 'minerva'):
+            return True, False
+        return False, True
+
     def _note_confusable(self, text: str) -> None:
         tokens = text.split()[:3]
         if 'minerva' not in tokens and any(t in self.CONFUSABLES for t in tokens):
             self.saw_confusable = True
 
-    def _check_word_result(self, payload: dict) -> str:
+    def _check_word_result(self, payload: dict, *, from_final: bool = False) -> str:
         text = payload.get('text', '')
         if not self._name_first(text, allow_unk_lead=False):
             return ''
         tokens = text.split()
         if tokens and tokens[0] in _SPOT_LEAD:
             self.saw_lead = True
+        iso, trailing = self._analyze_tokens(text)
+        self.isolated, self.has_trailing = iso, trailing
         res = payload.get('result')
         if not res:
             return 'strong'
+        use_iso = from_final and iso
+        min_dur = self.STRICT_ISOLATED_MIN_DUR_S if use_iso else self.STRICT_MIN_DUR_S
+        max_dur = self.STRICT_ISOLATED_MAX_DUR_S if use_iso else self.STRICT_MAX_DUR_S
+        min_conf = self.STRICT_ISOLATED_MIN_CONF if use_iso else self.STRICT_MIN_CONF
         for item in res[:2]:
             if item.get('word') == 'minerva':
                 dur = float(item.get('end', 0.0)) - float(item.get('start', 0.0))
                 conf = float(item.get('conf', 0.0))
-                if self.STRICT_MIN_DUR_S <= dur <= self.STRICT_MAX_DUR_S:
-                    if conf >= self.STRICT_MIN_CONF:
+                if min_dur <= dur <= max_dur:
+                    if conf >= min_conf:
                         return 'strong'
-                    if conf >= 0.40:
+                    if conf >= 0.36:
                         return 'weak'
                 return ''
         return ''
@@ -383,6 +435,17 @@ class FastSpotter:
         else:
             scaled = frame
         pcm = (np.clip(scaled, -1, 1) * 32767).astype('<i2').tobytes()
+        if self._strict_fired:
+            if self._strict.AcceptWaveform(pcm):
+                text = json.loads(self._strict.Result()).get('text', '')
+            else:
+                text = json.loads(self._strict.PartialResult()).get('partial', '')
+            if text:
+                iso, trailing = self._analyze_tokens(text)
+                if trailing or not iso:
+                    self.has_trailing = True
+                    self.isolated = False
+            return ''
         strict_res = ''
         if not self._strict_fired:
             if self._strict.AcceptWaveform(pcm):
@@ -397,11 +460,16 @@ class FastSpotter:
                     tokens = partial.split()
                     if tokens and tokens[0] in _SPOT_LEAD:
                         self.saw_lead = True
+                    iso, trailing = self._analyze_tokens(partial)
+                    self.isolated, self.has_trailing = iso, trailing
                     self._strict_streak = getattr(self, '_strict_streak', 0) + 1
                     if self._strict_streak >= self.STRICT_STABLE_FRAMES:
                         strict_res = 'strong'
                 else:
                     self._strict_streak = 0
+                    self.isolated = False
+                    if partial and 'minerva' in partial.split():
+                        self.has_trailing = True
         if strict_res == 'strong':
             self._strict_fired = True
             self._loose_fired = True
@@ -417,10 +485,16 @@ class FastSpotter:
 
     def finish(self) -> str:
         """Fecha a fala atual no Kaldi para capturar o nome caso o último frame não tenha fechado."""
+        if self._strict_fired:
+            text = json.loads(self._strict.FinalResult()).get('text', '')
+            if text and not self._analyze_tokens(text)[0]:
+                self.has_trailing = True
+                self.isolated = False
+            return ''
         if not self._strict_fired:
             payload = json.loads(self._strict.FinalResult())
             self._note_confusable(payload.get('text', ''))
-            res = self._check_word_result(payload)
+            res = self._check_word_result(payload, from_final=True)
             if res == 'strong':
                 self._strict_fired = True
                 self._loose_fired = True
@@ -445,6 +519,8 @@ class FastSpotter:
         self._strict_streak = 0
         self.saw_confusable = False
         self.saw_lead = False
+        self.isolated = False
+        self.has_trailing = False
         agc = getattr(self, '_agc', None)
         if agc is not None:
             agc.reset()

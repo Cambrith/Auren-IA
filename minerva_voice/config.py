@@ -115,6 +115,8 @@ class Settings:
     wake: bool = False
     wake_words: tuple = ('minerva',)
     wake_model: str = 'base'
+    wake_speaker_gate: bool = False  # False = liberal (não bloqueia/descarta pelo perfil de voz)
+    wake_isolated_only: bool = True  # True = ativa apenas quando o nome vem isolado (fora de frases longas)
     conversation_idle_s: float = 25  # sem conversa por esse tempo, volta para a espera
 
 
@@ -145,5 +147,7 @@ def load_settings() -> Settings:
         wake=_env('MINERVA_WAKE', '0').lower() in ('1', 'true', 'yes', 'on'),
         wake_words=tuple(w.strip().lower() for w in _env('MINERVA_WAKE_WORDS', 'minerva').split(',') if w.strip()),
         wake_model=_env('MINERVA_WAKE_MODEL', 'base'),
+        wake_speaker_gate=_env('MINERVA_WAKE_SPEAKER_GATE', '0').lower() in ('1', 'true', 'yes', 'on'),
+        wake_isolated_only=_env('MINERVA_WAKE_ISOLATED_ONLY', '1').lower() in ('1', 'true', 'yes', 'on'),
         conversation_idle_s=_float('MINERVA_CONVERSATION_IDLE_S', 25),
     )
