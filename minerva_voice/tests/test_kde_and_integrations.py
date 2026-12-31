@@ -181,8 +181,13 @@ def test_zapzap_bridge_status_contacts_and_click_to_chat(monkeypatch, tmp_path):
     monkeypatch.setattr(zapzap_bridge, 'ZAPZAP_DB', db_path)
     monkeypatch.setattr(zapzap_bridge, 'ZAPZAP_BIN', fake_bin)
     monkeypatch.setattr(zapzap_bridge, 'CONTACTS_PATH', contacts_path)
+    monkeypatch.setattr(zapzap_bridge, 'KDECONNECT_VCARD_ROOT', tmp_path / 'empty_kc')
+    monkeypatch.setattr(zapzap_bridge, 'GDRIVE_VCARD_PATH', tmp_path / 'missing.vcf')
     monkeypatch.setattr(zapzap_bridge, '_is_running', lambda: True)
+    monkeypatch.setattr(zapzap_bridge, '_control_available', lambda: False)
     monkeypatch.setattr(zapzap_bridge, '_read_unread_count', lambda: 3)
+    zapzap_bridge._VCARD_CACHE['sig'] = None
+    zapzap_bridge._VCARD_CACHE['entries'] = []
 
     st = zapzap_bridge.whatsapp_zapzap('status')
     assert 'em execução' in st and '3' in st and 'Pessoal' in st and 'Trabalho' in st
@@ -202,13 +207,149 @@ def test_zapzap_bridge_status_contacts_and_click_to_chat(monkeypatch, tmp_path):
     assert 'João Silva' in out_msg and '5511988887777' in out_msg
     assert launched and launched[0][0] == str(fake_bin) and 'whatsapp://send?phone=5511988887777&text=' in launched[0][1]
 
-    # Número inválido e contato desconhecido
+    # Número inválido
     with pytest.raises(zapzap_bridge.ZapZapError):
         zapzap_bridge.build_whatsapp_uri('123')
+    # Sem /Control, alvo desconhecido sem telefone falha claramente (sem inventar número)
     with pytest.raises(zapzap_bridge.ZapZapError):
         zapzap_bridge.whatsapp_zapzap('compose_message', contact='Desconhecido', message='Oi')
 
     assert 'removido' in zapzap_bridge.whatsapp_zapzap('contact_delete', name='João Silva')
+
+
+def test_zapzap_vcard_parsing_merge_ambiguity_and_groups(monkeypatch, tmp_path):
+    # vCard 2.1 com QUOTED-PRINTABLE, quebra suave e múltiplos telefones + vCard 3.0 dobrado
+    kc_dir = tmp_path / 'kc' / 'kdeconnect-abc'
+    kc_dir.mkdir(parents=True)
+    (kc_dir / '1.vcf').write_text(
+        'BEGIN:VCARD\r\n'
+        'VERSION:2.1\r\n'
+        'FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Jo=C3=A3o =\r\n'
+        'Conce=C3=A7=C3=A3o\r\n'
+        'TEL;HOME:(11) 3333-4444\r\n'
+        'TEL;CELL;PREF:(11) 99999-1111\r\n'
+        'END:VCARD\r\n',
+        encoding='utf-8',
+    )
+    (kc_dir / '2.vcf').write_text(
+        'BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Lucas Souza\r\nTEL;CELL:(11) 98888-0001\r\nEND:VCARD\r\n',
+        encoding='utf-8',
+    )
+    gd_vcf = tmp_path / 'Contatos.vcf'
+    gd_vcf.write_text(
+        'BEGIN:VCARD\r\nVERSION:3.0\r\n'
+        'FN:Lucas \r\n'
+        ' Mendes\r\n'
+        'ORG:Equipe Alfa\r\n'
+        'TEL;TYPE=CELL:(11) 98888-0002\r\n'
+        'END:VCARD\r\n'
+        'BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Lucas Souza\r\nTEL;CELL:(11) 98888-0001\r\nEND:VCARD\r\n',
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(zapzap_bridge, 'KDECONNECT_VCARD_ROOT', tmp_path / 'kc')
+    monkeypatch.setattr(zapzap_bridge, 'GDRIVE_VCARD_PATH', gd_vcf)
+    monkeypatch.setattr(zapzap_bridge, 'CONTACTS_PATH', tmp_path / 'whatsapp_contacts.json')
+    zapzap_bridge._VCARD_CACHE['sig'] = None
+    zapzap_bridge._VCARD_CACHE['entries'] = []
+
+    synced = zapzap_bridge.load_synced_contacts(force_refresh=True)
+    assert len(synced) == 3  # deduplicou Lucas Souza
+    joao = next(c for c in synced if 'Conceção' in c['name'])
+    # PREF + CELL tem prioridade sobre HOME
+    assert joao['phone'] == '5511999991111'
+    assert len(joao['phones']) == 2
+
+    # Ambiguidade: dois "Lucas" empatados no primeiro nome
+    with pytest.raises(zapzap_bridge.ZapZapError) as excinfo:
+        zapzap_bridge.whatsapp_zapzap('open_chat', contact='Lucas')
+    assert '0001' in str(excinfo.value) and '0002' in str(excinfo.value)
+
+    # Salvar apelido de grupo (sem telefone!)
+    assert 'Grupo favorito' in zapzap_bridge.whatsapp_zapzap(
+        'contact_save', name='Família Reunida', aliases='familia, turma', is_group=True, account='1'
+    )
+    found_grp = zapzap_bridge.whatsapp_zapzap('contacts_search', query='familia')
+    assert '[Grupo] Família Reunida' in found_grp
+
+
+def test_zapzap_dbus_control_groups_multi_account_and_safety(monkeypatch, tmp_path):
+    monkeypatch.setattr(zapzap_bridge, 'KDECONNECT_VCARD_ROOT', tmp_path / 'none')
+    monkeypatch.setattr(zapzap_bridge, 'GDRIVE_VCARD_PATH', tmp_path / 'none.vcf')
+    monkeypatch.setattr(zapzap_bridge, 'CONTACTS_PATH', tmp_path / 'wc.json')
+    monkeypatch.setattr(zapzap_bridge, '_is_running', lambda: True)
+    monkeypatch.setattr(zapzap_bridge, '_control_available', lambda: True)
+    monkeypatch.setattr(zapzap_bridge, '_read_unread_count', lambda: 4)
+    zapzap_bridge._VCARD_CACHE['sig'] = None
+    zapzap_bridge._VCARD_CACHE['entries'] = []
+    zapzap_bridge._LAST_SEND_TS = 0.0
+
+    calls = []
+    scenario = {'mismatch': False}
+
+    def fake_dbus(method, *args, timeout=18.0):
+        calls.append((method, args))
+        if method == 'ListAccounts':
+            return {
+                'ok': True,
+                'accounts': [
+                    {'id': 1, 'name': 'Conta 1', 'enabled': True, 'loaded': True, 'ready': True, 'current': True, 'unread': 1},
+                    {'id': 2, 'name': 'Conta 2', 'enabled': True, 'loaded': True, 'ready': True, 'current': False, 'unread': 3},
+                ],
+            }
+        if method == 'SwitchAccount':
+            return {'ok': True, 'account_id': int(args[0]), 'name': f'Conta {args[0]}'}
+        if method == 'ListChats':
+            aid, _q, only_g, _lim = args
+            if only_g == 'true':
+                return {
+                    'ok': True, 'account_id': int(aid), 'account_name': f'Conta {aid}', 'count': 1,
+                    'chats': [{'name': f'Grupo Projeto {aid}', 'is_group': True, 'unread': aid == '2', 'unread_count': 3}],
+                }
+            return {
+                'ok': True, 'account_id': int(aid), 'account_name': f'Conta {aid}', 'count': 1,
+                'chats': [{'name': f'Chat {aid}', 'is_group': False, 'unread': False, 'unread_count': 0}],
+            }
+        if method == 'OpenChat':
+            aid = args[0]
+            if aid == '0':
+                return {'ok': False, 'error': 'not_found', 'account_id': 1}
+            return {'ok': True, 'account_id': int(aid), 'account_name': f'Conta {aid}', 'header': args[1]}
+        if method == 'ComposeOrSend':
+            if scenario['mismatch']:
+                return {'ok': False, 'error': 'header_mismatch', 'expected': args[1], 'actual': 'Outro Contato'}
+            return {
+                'ok': True, 'sent': args[4] == 'true', 'verified': True,
+                'account_id': int(args[0]) or 1, 'account_name': f'Conta {args[0] or 1}', 'header': args[1],
+            }
+        return {'ok': False, 'error': 'unknown'}
+
+    monkeypatch.setattr(zapzap_bridge, '_dbus_call', fake_dbus)
+
+    st = zapzap_bridge.whatsapp_zapzap('status')
+    assert 'Ponte /Control' in st and 'ativa' in st and 'Conta 2' in st
+    assert 'alternada para #2 Conta 2' in zapzap_bridge.whatsapp_zapzap('switch_account', account='Conta 2')
+
+    # Listar grupos em todas as contas ("all")
+    grps = zapzap_bridge.whatsapp_zapzap('list_groups', account='all')
+    assert 'Grupo Projeto 1' in grps and 'Grupo Projeto 2' in grps
+
+    # Multi-conta fallback ao abrir grupo sem informar conta
+    opened = zapzap_bridge.whatsapp_zapzap('open_chat', group='Grupo Projeto 2')
+    assert 'Conta 2' in opened and 'Grupo Projeto 2' in opened
+
+    # Envio para grupo verificado + bloqueio anti-spam imediato
+    sent = zapzap_bridge.whatsapp_zapzap('send_message', group='Grupo Projeto 1', message='Bom dia, time!', account='1')
+    assert 'enviada' in sent and 'confirmado' in sent
+    with pytest.raises(zapzap_bridge.ZapZapError) as rate_exc:
+        zapzap_bridge.whatsapp_zapzap('send_message', group='Grupo Projeto 1', message='De novo!', account='1')
+    assert 'anti-spam' in str(rate_exc.value)
+
+    # Aborto seguro por header_mismatch
+    zapzap_bridge._LAST_SEND_TS = 0.0
+    scenario['mismatch'] = True
+    with pytest.raises(zapzap_bridge.ZapZapError) as mm_exc:
+        zapzap_bridge.whatsapp_zapzap('send_message', group='Grupo Projeto 1', message='Teste', account='1')
+    assert 'segurança' in str(mm_exc.value) and 'Nenhuma mensagem foi enviada' in str(mm_exc.value)
 
 
 # -- 4. computer.py (auditoria 30/12 + notes.md) -------------------------------------------------
@@ -282,6 +423,11 @@ def test_new_tools_exposed_in_actions_mcp_and_live():
     mcp_res = minerva_os_mcp.handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})
     mcp_names = {t['name'] for t in mcp_res['result']['tools']}
     assert {'kde_settings', 'kde_menu', 'whatsapp_zapzap'}.issubset(mcp_names)
+    wa_mcp = next(t for t in mcp_res['result']['tools'] if t['name'] == 'whatsapp_zapzap')
+    for act in ('switch_account', 'sync_contacts', 'contacts_search', 'list_chats', 'list_groups', 'send_message'):
+        assert act in wa_mcp['inputSchema']['properties']['action']['enum']
+    for prop in ('group', 'query', 'is_group', 'limit'):
+        assert prop in wa_mcp['inputSchema']['properties']
 
     assert live.friendly('kde_menu', {'action': 'open_menu'}) == 'Abrindo menu do KDE'
     assert 'WhatsApp' in live.friendly('whatsapp_zapzap', {'action': 'compose_message', 'contact': 'João'})

@@ -2056,10 +2056,12 @@ TOOL_DECLARATIONS = [
     {
         'name': 'whatsapp_zapzap',
         'description': (
-            'Integração oficial com o ZapZap / WhatsApp instalado no computador (sem precisar de mouse ou OCR). '
-            'Consulta status, contas ativas e contagem de não lidas (badge D-Bus), gerencia agenda local de contatos '
-            'e abre conversas com a mensagem já preenchida via esquema oficial Click-to-Chat (whatsapp://send?phone=...&text=...), '
-            'respeitando integralmente as diretrizes do WhatsApp/Meta. Suporta também envio via Cloud API oficial se configurada.'
+            'Integração profissional e completa com o ZapZap / WhatsApp instalado no computador (sem mouse nem OCR), '
+            'respeitando as diretrizes do WhatsApp/Meta. Já tem acesso automático aos contatos reais do usuário '
+            'com seus números (sincronizados via KDE Connect + Google Drive vCard + apelidos locais), '
+            'suporta as duas contas do ZapZap (Conta 1 e Conta 2), lista conversas e grupos, abre chats ou grupos, '
+            'preenche rascunhos (compose_message) e envia 1 mensagem sob pedido explícito (send_message, com '
+            'verificação estrita do cabeçalho e proteção anti-spam).'
         ),
         'parameters': {
             'type': 'OBJECT',
@@ -2067,17 +2069,23 @@ TOOL_DECLARATIONS = [
                 'action': {
                     'type': 'STRING',
                     'enum': [
-                        'status', 'accounts', 'contacts_list', 'contact_save', 'contact_delete',
-                        'open_app', 'open_chat', 'compose_message', 'send_message',
+                        'status', 'accounts', 'switch_account', 'sync_contacts',
+                        'contacts_search', 'contacts_list', 'contact_save', 'contact_delete',
+                        'list_chats', 'list_groups', 'open_app', 'open_chat',
+                        'compose_message', 'send_message',
                     ],
                     'description': 'Ação no ZapZap / WhatsApp',
                 },
-                'contact': {'type': 'STRING', 'description': 'Nome ou apelido do contato na agenda local'},
+                'contact': {'type': 'STRING', 'description': 'Nome ou apelido do contato (agenda sincronizada ou local)'},
                 'phone': {'type': 'STRING', 'description': 'Número de telefone com DDD (ex.: 11999998888 ou +5511999998888)'},
-                'message': {'type': 'STRING', 'description': 'Texto da mensagem para compor ou enviar (1 destinatário)'},
-                'name': {'type': 'STRING', 'description': 'Nome do contato para contact_save ou contact_delete'},
+                'group': {'type': 'STRING', 'description': 'Nome ou apelido do grupo do WhatsApp'},
+                'message': {'type': 'STRING', 'description': 'Texto da mensagem para compor ou enviar (1 destinatário por vez)'},
+                'name': {'type': 'STRING', 'description': 'Nome do contato ou grupo para contact_save ou contact_delete'},
                 'aliases': {'type': 'STRING', 'description': 'Apelidos separados por vírgula para contact_save'},
-                'account': {'type': 'STRING', 'description': 'Conta opcional do ZapZap (ex.: "1" ou "2")'},
+                'account': {'type': 'STRING', 'description': 'Conta opcional do ZapZap: "1", "2", nome da conta ou "all" (em list_chats/list_groups)'},
+                'query': {'type': 'STRING', 'description': 'Filtro de busca para contacts_search, contacts_list, list_chats ou list_groups'},
+                'is_group': {'type': 'BOOLEAN', 'description': 'True quando o alvo ou filtro for um grupo do WhatsApp'},
+                'limit': {'type': 'INTEGER', 'description': 'Máximo de itens retornados em listagens (padrão 25)'},
             },
             'required': ['action'],
         },
@@ -2207,14 +2215,19 @@ def run_tool(name: str, args: dict) -> str:
                 desktop_action=str(args.get('desktop_action') or ''),
             )
         if name == 'whatsapp_zapzap':
+            raw_limit = args.get('limit')
             return whatsapp_zapzap(
                 str(args.get('action') or 'status'),
                 contact=str(args.get('contact') or ''),
                 phone=str(args.get('phone') or ''),
+                group=str(args.get('group') or ''),
                 message=str(args.get('message') or ''),
                 name=str(args.get('name') or ''),
                 aliases=args.get('aliases'),
                 account=str(args.get('account') or ''),
+                query=str(args.get('query') or ''),
+                is_group=bool(args.get('is_group')),
+                limit=int(raw_limit) if isinstance(raw_limit, (int, float)) else None,
             )
         if name == 'lock_screen':
             return lock_screen()
