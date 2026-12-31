@@ -61,21 +61,25 @@ SCREEN_TOOLS = [
     {
         'name': 'ver_tela',
         'description': (
-            'Olha a tela: foca a janela pedida (opcional), manda a imagem da tela com uma grade de '
-            'coordenadas, lista os elementos da janela em foco (campos, botões, links, abas…) com números e '
-            'todo o texto visível lido por OCR, linha a linha, com a posição. Use antes de clicar ou digitar, '
-            'e de novo depois para conferir. Para ler o que está escrito, confie no texto do OCR.'
+            'Olha a tela: foca a janela pedida (opcional), captura a janela sem piscar o indicador (ou tela inteira / '
+            'folha numerada de todas as janelas), lista os elementos da janela em foco (campos, botões, links, abas…) '
+            'com números e todo o texto visível lido por OCR (e opcionalmente ícones sem texto). '
+            'Use antes de clicar ou digitar, e de novo depois para conferir. Para ler o que está escrito, confie no texto do OCR.'
         ),
-        'parameters': _obj({'janela': {'type': 'STRING', 'description': 'Título ou nome do app a focar antes (opcional)'}}),
+        'parameters': _obj({
+            'janela': {'type': 'STRING', 'description': 'Título ou nome do app a focar antes (opcional)'},
+            'tela_inteira': {'type': 'BOOLEAN', 'description': 'Se true, captura o desktop inteiro em vez de só a janela'},
+            'todas_janelas': {'type': 'BOOLEAN', 'description': 'Se true, devolve uma folha numerada com todas as janelas abertas'},
+            'icones': {'type': 'BOOLEAN', 'description': 'Se true, também lista ícones sem rótulo com coordenadas'},
+        }),
     },
     {
         'name': 'clicar',
         'description': (
-            'Clica com precisão de pixel. Ordem de preferência: 1) elemento = número da lista do ver_tela; '
-            '2) texto = a palavra ou frase exata que aparece na tela (o clique vai no centro exato dela, '
-            'mesmo com textos colados); se aparecer em vários lugares, a resposta lista as ocorrências e '
-            'você repete com ocorrencia=N; 3) x,y = pixels reais da tela, lidos dos rótulos da grade do '
-            'ver_tela ou do ampliar (para ícones sem texto).'
+            'Clica (ou passa o cursor com hover=true) com precisão de pixel. Ordem de preferência: 1) elemento = número '
+            'da lista do ver_tela; 2) texto = a palavra ou frase exata que aparece na tela (o clique vai no centro exato dela, '
+            'mesmo com textos colados); se aparecer em vários lugares, a resposta lista as ocorrências e você repete com '
+            'ocorrencia=N; 3) x,y = pixels reais da tela, lidos dos rótulos da grade do ver_tela ou do ampliar (para ícones sem texto).'
         ),
         'parameters': _obj({
             'elemento': {'type': 'INTEGER', 'description': 'Número do elemento na lista do ver_tela'},
@@ -83,8 +87,10 @@ SCREEN_TOOLS = [
             'ocorrencia': {'type': 'INTEGER', 'description': 'Qual ocorrência do texto (1 = primeira, lendo da esquerda para a direita, de cima para baixo)'},
             'x': {'type': 'NUMBER', 'description': 'Pixel real da tela (rótulo da grade)'},
             'y': {'type': 'NUMBER', 'description': 'Pixel real da tela (rótulo da grade)'},
-            'botao': {'type': 'STRING', 'description': 'left (padrão), right ou middle'},
+            'botao': {'type': 'STRING', 'description': 'left (padrão), right, middle, back ou forward'},
             'duplo': {'type': 'BOOLEAN', 'description': 'Clique duplo'},
+            'modificadores': {'type': 'STRING', 'description': 'ctrl, shift, alt ou ctrl+shift (opcional)'},
+            'hover': {'type': 'BOOLEAN', 'description': 'Se true, apenas move o cursor (hover) sem clicar'},
         }),
     },
     {
@@ -132,18 +138,21 @@ SCREEN_TOOLS = [
 COMPUTER = {
     'name': 'usar_computador',
     'description': (
-        'Avançado: qualquer ferramenta do computer-use-linux, para o que ver_tela/clicar/digitar não cobrem '
-        '(arrastar, área da tela ampliada, área de transferência, esperar a tela mudar…). '
+        'Avançado: qualquer ferramenta do computer-use-linux, para o que ver_tela/clicar/digitar não cobrem. '
+        'Use ponteiro compartilhado (NUNCA passe delivery="background"). '
         'ferramenta = uma do computer-use-linux; argumentos = JSON. Principais: '
-        'screenshot {} (você recebe a imagem da tela; o resultado traz scale), '
-        'click {"x":..,"y":..} em pixels de captura (pixel da imagem dividido por scale; '
-        'button "right", click_count 2), '
-        'find_text {"query":"Salvar","click":true} (clica em texto visível; sem query lê a tela toda), '
-        'type_text {"text":"..."} (clique no campo antes), press_key {"key":"ctrl+l"}, '
-        'scroll {"direction":"down","x":..,"y":..}, list_windows {}, activate_window {"title":".."}, '
-        'move_window, resize_window, clipboard {"action":"get"}, watch_screen {"mode":"settle"}, '
-        'run_batch {"actions":[{"tool":"click","arguments":{..}}, ..]}. '
-        'Toda ação aceita "screenshot_after": true para ver o resultado.'
+        'capabilities {} (manual ao vivo e notas do dono), doctor {}, '
+        'screenshot {"window_id":..,"raise_window":false} ou screenshot_windows {} (folha numerada sem trocar foco), '
+        'click {"x":..,"y":..,"button":"left|right|middle|back|forward","modifiers":"ctrl"}, '
+        'mouse_move {"x":..,"y":..}, drag {"from_x":..,"from_y":..,"to_x":..,"to_y":..,"button":"left|right|middle"}, '
+        'find_text {"query":"Salvar","click":true,"timeout_ms":2000,"ocr_quality":"best","icons":true}, '
+        'type_text {"text":"..."} (clique no campo antes), press_key {"key":"ctrl+l|w+d","hold_ms":..}, '
+        'key_down {"key":"w"} / key_up {"key":"w"}, gesture {"kind":"swipe|pinch","direction":"up|down|in|out","fingers":4}, '
+        'scroll {"direction":"down","modifiers":"ctrl"}, clipboard {"action":"get|set","text":"..."}, '
+        'watch_screen {"mode":"change|settle|frames","timeout_ms":4000}, '
+        'listen {"duration_ms":5000,"language":"pt","source":"system"}, '
+        'run_batch {"steps":[{"tool":"click","arguments":{..}}, ..],"auto_snapshot_id":true}. '
+        'Toda ação aceita "screenshot_after": "window" (preferido no KDE) ou true.'
     ),
     'parameters': {
         'type': 'OBJECT',
@@ -209,7 +218,7 @@ _PARALLEL_TOOLS = {
     'open_app', 'close_app', 'open_url', 'open_web_search',
     'list_open_apps', 'media', 'volume', 'get_datetime',
     'desktop_widgets', 'desktop_weather', 'wallpaper_music', 'ai_agents_status',
-    'kwin_windows', 'kde_settings',
+    'kwin_windows', 'kde_settings', 'kde_menu', 'whatsapp_zapzap',
 }
 
 
@@ -313,7 +322,29 @@ def friendly(name: str, a: dict, computer=None) -> str:
             return 'Ajustando painel do Plasma'
         if dom in ('connectivity', 'wifi', 'bluetooth', 'audio'):
             return 'Ajustando conectividade e áudio'
+        if dom in ('notifications', 'notificacoes', 'dnd'):
+            return 'Configurando notificações do Plasma'
+        if dom in ('session', 'sessao', 'autostart', 'atividades'):
+            return 'Configurando sessão e início automático'
+        if dom in ('system', 'sistema'):
+            return 'Consultando/configurando o sistema'
         return 'Configurando o KDE Plasma'
+    if name == 'kde_menu':
+        act = str(a.get('action') or 'categories').strip().lower()
+        if act in ('launch', 'abrir'):
+            return f'Abrindo {a.get("app") or "app"} pelo menu'
+        if act in ('open_menu', 'toggle_menu', 'menu'):
+            return 'Abrindo menu do KDE'
+        if act == 'krunner':
+            return 'Abrindo KRunner'
+        return 'Consultando menu do KDE'
+    if name == 'whatsapp_zapzap':
+        act = str(a.get('action') or 'status').strip().lower()
+        if act in ('compose_message', 'send_message', 'enviar_mensagem'):
+            return f'Preparando WhatsApp para {a.get("contact") or a.get("phone") or "contato"}'
+        if act in ('open_chat', 'abrir_conversa'):
+            return f'Abrindo conversa de {a.get("contact") or a.get("phone") or "contato"}'
+        return 'Consultando ZapZap (WhatsApp)'
     if name == 'ask_minerva':
         return 'Consultando a memória'
     if name == 'ver_tela':
@@ -491,15 +522,18 @@ class GeminiLive:
             '  • Para dividir janelas sem mudar o Meta+T use kwin_windows(action="arrange",apps=["A","B"],preset="halves",ratios=[60,40]). Para editar o layout permanente Meta+T use tile_layout.\n'
             '  • Ex.: "divide 60/40" → preset="halves", ratios=[60,40]; "3 janelas: uma principal à esquerda e duas empilhadas à direita" → preset="master_stack"; "grade 2x2" → preset="grid_2x2"; "organiza minhas janelas" → action="arrange"; "troca essas duas de lado" → action="swap"; "manda para o outro monitor" → action="window_action", subaction="move_to_screen"; "sempre no topo" → subaction="keep_above"; "abre o editor Super+T" → action="workspace_action", subaction="tile_editor". Passe open_missing=true se o app citado ainda não estiver aberto.\n'
             '- Para consultar ou alterar QUALQUER configuração do KDE Plasma com aplicação imediata ao vivo: use kde_settings.\n'
-            '  • Use os domínios diretos: appearance (tema claro/escuro, cor de destaque, cursor, ícones, wallpaper, fonte), display (brilho, escala, resolução, Hz, monitor principal, rotação, HDR, VRR), night_light (Luz Noturna/temperatura K), power (perfil power-saver/balanced/performance, tempos de energia), effects (efeitos KWin, velocidade de animação, foco, padding), panels (painéis/dock: altura, posição, auto-ocultar, flutuante, widgets), input (teclado, mouse, toque para clicar, rolagem natural), connectivity (áudio padrão, Wi-Fi, Bluetooth, Não Perturbe, bloqueio de tela), shortcuts (atalhos globais) e kcm (abrir/listar páginas do System Settings).\n'
-            '  • Para qualquer outro ajuste fino de arquivo *rc ou kdeglobals não listado nos atalhos acima, use kde_settings(domain="config", action="config_get" / "config_set", ...) que lê/grava com kreadconfig6/kwriteconfig6 e recarrega o D-Bus na hora.'
-            + '\n\nUsar o computador: prefira o caminho direto (open_app, open_url, run_command). Para mexer '
-            'na tela: 1) ver_tela (com janela= o app, se não estiver em foco); 2) ache na lista o número do '
-            'campo ou botão certo; 3) digitar/clicar com esse número (sem número, clicar com o texto exato '
-            'que o OCR leu; ícone sem texto: ampliar e clicar x,y pela grade); 4) ver_tela de novo para conferir. '
-            'Ver a tela não faz nada nela: depois do ver_tela, chame de fato clicar/digitar na mesma vez, sem esperar o Mestre. Só diga que clicou, digitou ou fez algo depois de a ferramenta responder que fez ''("Cliquei…", "Digitei…"); se ela der erro, diga o erro e tente de outro jeito. Nunca chute onde fica um campo: leia a lista. A tela muda: toda pergunta sobre a tela (o que tem, qual janela, ler algo, "olha de novo") pede um ver_tela novo, mesmo que você tenha olhado há pouco; nunca responda com uma olhada antiga nem invente o nome de uma janela ou app que não esteja no resultado. Antes de uma tarefa na tela, diga em poucas '
-            'palavras o que vai fazer; no fim, diga o que fez e o resultado. Widgets, painéis e papel de '
-            'parede do Plasma: plasma_script.'
+            '  • Use os domínios diretos: appearance (tema claro/escuro, cor de destaque, decoração, estilo, cursor, ícones, wallpaper, splash, tema sonoro, fontes), display (brilho, escala, resolução, Hz, monitor principal, rotação, overscan, RGB, HDR, VRR), night_light (Luz Noturna, temperatura K, horários), power (perfil power-saver/balanced/performance, tempos de energia), effects (efeitos e scripts KWin, regras de janela, bordas ativas, Alt+Tab, animações, foco, padding), panels (painéis/dock: altura, posição, auto-ocultar, flutuante, widgets), input (teclado, repetição, NumLock, mouse, canhoto, rolagem, touchpad), connectivity (áudio/microfone/mudo/volume por app, Wi-Fi, VPN, Bluetooth, proxy, KDE Connect, Não Perturbe, bloqueio de tela), shortcuts (componentes/listar/disparar atalhos globais), kcm (listar/buscar/abrir qualquer uma das 89 páginas do System Settings Meta+I), notifications (posição, tempo, tela cheia e DND), session (autostart, restauração, atividades, bloqueio) e system (info, apps padrão, data/hora, região, Baloo, KRunner, acessibilidade, impressoras).\n'
+            '  • Para qualquer outro ajuste fino de arquivo *rc ou kdeglobals não listado nos atalhos acima, use kde_settings(domain="config", action="config_get" / "config_set", ...) que lê/grava com kreadconfig6/kwriteconfig6 e recarrega o D-Bus na hora.\n'
+            '- Menu do KDE Plasma (tecla Meta / Kickoff) e KRunner: use kde_menu para listar categorias (incluindo as 10 personalizadas), listar apps por categoria, buscar, ver favoritos, listar/executar subações [Desktop Action] de qualquer app, alternar o menu Meta ou abrir o KRunner.\n'
+            '- ZapZap / WhatsApp instalado: use sempre whatsapp_zapzap (sem usar mouse/OCR!). Use status/accounts para ver contas e mensagens não lidas, contact_save/contacts_list para a agenda local, open_chat para abrir conversa e compose_message/send_message para abrir com a mensagem oficial preenchida via Click-to-Chat (whatsapp://send?phone=...&text=...), respeitando as diretrizes do WhatsApp/Meta. Se o contato não estiver na agenda local, peça o número com DDD.'
+            + '\n\nUsar o computador (regras profissionais do computer-use-linux): prefira o caminho direto (open_app, kde_menu, whatsapp_zapzap, kde_settings, open_url, run_command). Para mexer na tela: '
+            '1) ver_tela (use janela= para focar, todas_janelas=true para folha numerada sem trocar foco, icones=true para ícones sem rótulo); '
+            '2) siga a escada de mira: elemento (acessibilidade) → texto (OCR find_text) → pixels/ampliar (grade); '
+            '3) nunca use delivery="background" (um cursor só); use watch_screen em vez de pausas fixas; para sequências determinísticas use run_batch com "steps"; '
+            '4) confira o resultado com ver_tela ou screenshot_after="window" (sem piscar o indicador no KDE Wayland). '
+            'Só diga que clicou, digitou ou fez algo depois de a ferramenta confirmar ("Cliquei…", "Digitei…"). '
+            'Toda pergunta sobre a tela exige um ver_tela novo. Widgets, painéis e papel de parede do Plasma: plasma_script.'
+            + (('\n\nRegras do dono para Computer Use:\n' + _notes) if (_notes := _safe(lambda: __import__('minerva_voice.computer', fromlist=['owner_notes']).owner_notes())) else '')
         )
         if self.d.brain.briefing:
             system += '\n\nBriefing de hoje (use se for útil):\n' + self.d.brain.briefing[:4000]
@@ -1030,7 +1064,12 @@ class GeminiLive:
     async def _screen(self, name: str, a: dict) -> str:
         c = self.d.computer
         if name == 'ver_tela':
-            text, images = await c.look(str(a.get('janela') or ''))
+            text, images = await c.look(
+                str(a.get('janela') or ''),
+                full_screen=bool(a.get('tela_inteira')),
+                all_windows=bool(a.get('todas_janelas')),
+                icons=bool(a.get('icones')),
+            )
             if images:
                 self._images = [base64.b64encode(images[-1]).decode()]
                 text += '\n(A imagem da tela vai anexa a esta resposta.)'
@@ -1041,6 +1080,7 @@ class GeminiLive:
             return await c.click(
                 int(el) if el is not None else None, str(a.get('texto') or ''), a.get('x'), a.get('y'),
                 str(a.get('botao') or 'left'), bool(a.get('duplo')), int(oc) if oc else None,
+                str(a.get('modificadores') or ''), bool(a.get('hover')),
             )
         if name == 'ampliar':
             text, images = await c.zoom(int(a.get('x') or 0), int(a.get('y') or 0),

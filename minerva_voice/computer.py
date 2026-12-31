@@ -77,6 +77,24 @@ def _head(text: str) -> str:
     return ' '.join(words[:4])[:40]
 
 
+OWNER_NOTES = Path.home() / '.config/computer-use-linux/notes.md'
+_MUTATING_TOOLS = frozenset({
+    'click', 'mouse_move', 'drag', 'scroll', 'type_text', 'press_key',
+    'key_down', 'key_up', 'gesture', 'perform_action', 'set_value',
+    'activate_window', 'move_window', 'resize_window', 'run_batch',
+})
+
+
+def owner_notes() -> str:
+    """Lê as regras do dono em ~/.config/computer-use-linux/notes.md (se existir)."""
+    try:
+        if OWNER_NOTES.is_file():
+            return OWNER_NOTES.read_text(encoding='utf-8').strip()[:2500]
+    except OSError:
+        pass
+    return ''
+
+
 def available() -> bool:
     return os.access(BIN, os.X_OK)
 
@@ -86,6 +104,7 @@ class ComputerUse:
         self.proc: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()  # só para abrir o servidor uma vez
         self._wlock = asyncio.Lock()  # uma mensagem por vez no stdin
+        self._act_lock = asyncio.Lock()  # uma ação mutável por vez (desktop é stateful)
         self._pending: dict[int, asyncio.Future] = {}  # pedidos em andamento (o servidor atende em paralelo)
         self._reader: asyncio.Task | None = None
         self._id = 0
@@ -168,16 +187,29 @@ class ComputerUse:
             raise RuntimeError(msg['error'].get('message') or str(msg['error']))
         return msg.get('result') or {}
 
-    async def call(self, tool: str, args: dict, limit: int | None = MAX_TEXT) -> tuple[str, list[bytes]]:
+    async def call(
+        self, tool: str, args: dict, limit: int | None = MAX_TEXT, *, allow_background: bool = False
+    ) -> tuple[str, list[bytes]]:
         """(texto do resultado, imagens JPEG). Erros viram texto, para o Gemini tentar de outro jeito."""
+        args = dict(args or {})
+        # Regra do dono ("Um cursor só"): não usar delivery="background" sem pedido explícito.
+        if not allow_background and args.get('delivery') == 'background':
+            args.pop('delivery', None)
+        # Schema real do servidor run_batch usa "steps", não "actions".
+        if tool == 'run_batch' and 'actions' in args and 'steps' not in args:
+            args['steps'] = args.pop('actions')
         if tool == 'screenshot' or args.get('screenshot_after'):  # JPEG leve e legível para o Gemini
-            args = {'format': 'jpeg', 'quality': 70, 'max_width': 1280, **args}
+            args = {'format': 'jpeg', 'quality': 75, 'max_width': 1280, **args}
         self._shown = True
         try:
             async with self._lock:
                 if self.proc is None or self.proc.returncode is not None:
                     await self._start()
-            result = await self._rpc('tools/call', {'name': tool, 'arguments': args}, timeout=120)
+            if tool in _MUTATING_TOOLS:
+                async with self._act_lock:
+                    result = await self._rpc('tools/call', {'name': tool, 'arguments': args}, timeout=120)
+            else:
+                result = await self._rpc('tools/call', {'name': tool, 'arguments': args}, timeout=120)
         except Exception as exc:
             await self.close()
             return f'Erro em {tool}: {exc}', []
@@ -193,14 +225,21 @@ class ComputerUse:
         return (text[:limit] if limit else text), images
 
     # -- ações de alto nível (as que a Minerva usa) --------------------------------------
-    async def look(self, window: str = '') -> tuple[str, list[bytes]]:
-        """Foca a janela pedida (se houver), captura a tela e lista os elementos da janela em foco
-        (campos, botões, links…) com números para clicar e digitar sem chutar coordenadas."""
+    async def look(
+        self, window: str = '', *, full_screen: bool = False, all_windows: bool = False, icons: bool = False
+    ) -> tuple[str, list[bytes]]:
+        """Foca a janela pedida (se houver), captura a janela sem piscar (ou tela inteira/todas)
+        e lista elementos + OCR + ícones sem texto com posições reais."""
+        if all_windows:
+            raw_txt, images = await self.call(
+                'screenshot_windows', {'format': 'jpeg', 'quality': 75, 'max_width': 1400}, limit=None
+            )
+            return f'Visão de todas as janelas abertas:\n{raw_txt}', images[-1:]
         if window:
             msg = await self.focus(window)
             if msg.startswith('Não'):
                 return msg, []
-            await asyncio.sleep(0.3)
+            await self.call('watch_screen', {'mode': 'settle', 'timeout_ms': 1200, 'settle_ms': 200}, limit=None)
         w = _json(await self.call('focused_window', {}, limit=None)).get('focused_window') or {}
         open_windows = _json(await self.call('list_windows', {}, limit=None)).get('windows') or []
         note = ''
@@ -215,11 +254,20 @@ class ComputerUse:
                 note = ' (o cartão da Minerva estava com o foco; esta é a janela que o Mestre usava por último)'
             else:
                 w = {}
-        # a grade traz rótulos em pixels reais da tela: x,y lidos dela vão direto para clicar
-        _, images = await self.call('screenshot', {'max_width': 1600, 'grid': True}, limit=None)
         target = {'window_id': w['window_id']} if w.get('window_id') else (
             {'wm_class': w['wm_class']} if w.get('wm_class') else {})
         self._target = target
+        # Captura por janela (window-targeted) no KDE Wayland evita esconder/piscar o indicador.
+        if target.get('window_id') and not full_screen:
+            cap_txt, images = await self.call(
+                'screenshot',
+                {'window_id': target['window_id'], 'raise_window': False, 'max_width': 1600, 'grid': True},
+                limit=None,
+            )
+            if not images or cap_txt.startswith('Erro'):
+                _, images = await self.call('screenshot', {'max_width': 1600, 'grid': True}, limit=None)
+        else:
+            _, images = await self.call('screenshot', {'max_width': 1600, 'grid': True}, limit=None)
         if not target:
             rows = '\n'.join(f'- "{x.get("title", "")}" ({x.get("app_id", "")})' for x in open_windows) or '(nenhuma)'
             return ('Não sei qual janela o Mestre está usando agora (o foco está no cartão da Minerva). '
@@ -228,12 +276,15 @@ class ComputerUse:
         # elementos e texto (OCR) ao mesmo tempo: a olhada leva o tempo da mais lenta, não a soma.
         # Sem limite de nós além do padrão: com 400, campos do fim da página (como o prompt do
         # AI Studio) ficavam de fora e ela não os achava
+        ocr_args = {**target, 'max_results': 150}
+        if icons:
+            ocr_args['icons'] = True
         tree_raw, ocr_raw = await asyncio.gather(
             self.call('get_app_state', {
                 **target, 'interactive_only': True, 'tree_detail': 'minimal',
                 'max_tree_bytes': 32000, 'include_screenshot': False,
             }, limit=None),
-            self.call('find_text', {**target, 'max_results': 150}, limit=None),
+            self.call('find_text', ocr_args, limit=None),
         )
         tree = _json(tree_raw)
         self._snapshot = tree.get('snapshot_id')
@@ -255,8 +306,16 @@ class ComputerUse:
         seen = [f'({ln["center_x"]},{ln["center_y"]}) {ln["text"].strip()[:300]}'
                 for ln in ocr.get('lines') or [] if len(ln.get('text', '').strip()) > 1]
         text = '\n'.join(seen)[:5000]
+        icons_list = ocr.get('icons') or []
+        icons_txt = ''
+        if icons and icons_list:
+            icons_txt = '\nÍcones sem rótulo (centro x,y):\n' + '\n'.join(
+                f'- ({ic.get("center_x")},{ic.get("center_y")}) {ic.get("width")}x{ic.get("height")}'
+                for ic in icons_list[:30]
+            )
         return (head + '\nElementos (use o número em clicar e digitar):\n' + body
-                + '\nTexto na janela (OCR, centro x,y em pixels da tela):\n' + (text or '(nenhum)')), images[-1:]
+                + '\nTexto na janela (OCR, centro x,y em pixels da tela):\n' + (text or '(nenhum)')
+                + icons_txt), images[-1:]
 
     async def note_focus(self) -> None:
         """Anota a janela que o Mestre está usando (na hora em que a chama, antes do cartão abrir)."""
@@ -326,20 +385,26 @@ class ComputerUse:
 
     async def click(self, element: int | None = None, text: str = '', x: float | None = None,
                     y: float | None = None, button: str = 'left', double: bool = False,
-                    occurrence: int | None = None) -> str:
-        key = (element, text, x, y, button, double, occurrence)
+                    occurrence: int | None = None, modifiers: str = '', hover: bool = False) -> str:
+        key = (element, text, x, y, button, double, occurrence, modifiers, hover)
         now = time.monotonic()
-        if self._last_click[0] == key and now - self._last_click[1] < 3:
+        if not hover and self._last_click[0] == key and now - self._last_click[1] < 3:
             return 'Esse clique acabou de ser feito; não repeti. Para clique duplo, use duplo.'
         self._last_click = (key, now)
-        args: dict = {'button': button} if button and button != 'left' else {}
-        if double:
+        tool_name = 'mouse_move' if hover else 'click'
+        args: dict = {}
+        if not hover and button and button != 'left':
+            args['button'] = button
+        if not hover and double:
             args['click_count'] = 2
+        if modifiers:
+            args['modifiers'] = modifiers
+        verb = 'Passei o cursor sobre' if hover else 'Cliquei em'
         if element is not None:
             if not self._snapshot:
                 return 'Olhe a tela (ver_tela) antes de clicar por número.'
             ref = {'element_index': int(element), 'snapshot_id': self._snapshot}
-            res, _ = await self.call('click', {**args, **ref})
+            res, _ = await self.call(tool_name, {**args, **ref})
             where = self._names.get(int(element), f'elemento {element}')
             if res.startswith('Erro'):
                 # o plugin não sabe em que janela o elemento está (ex.: dois apps do mesmo processo,
@@ -347,9 +412,9 @@ class ComputerUse:
                 point = await self._element_point(int(element))
                 if point:
                     self._point = point
-                    res, _ = await self.call('click', {**args, 'x': point[0], 'y': point[1]})
-                    return _outcome(res, f'Cliquei em "{where}" (no ponto {point[0]},{point[1]}).')
-                if args:
+                    res, _ = await self.call(tool_name, {**args, 'x': point[0], 'y': point[1]})
+                    return _outcome(res, f'{verb} "{where}" (no ponto {point[0]},{point[1]}).')
+                if args or hover:
                     return _outcome(res, '')
                 # último recurso: acionar pela acessibilidade, o que não põe o cursor no lugar
                 res, _ = await self.call('perform_action', ref)
@@ -359,18 +424,20 @@ class ComputerUse:
             point, why = await self._locate(text, occurrence)
             if not point:
                 return why
-            res, _ = await self.call('click', {**args, 'x': point[0], 'y': point[1]})
-            return _outcome(res, f'Cliquei em "{text}" (no ponto {point[0]},{point[1]}).')
+            self._point = point
+            res, _ = await self.call(tool_name, {**args, 'x': point[0], 'y': point[1]})
+            return _outcome(res, f'{verb} "{text}" (no ponto {point[0]},{point[1]}).')
         elif x is not None and y is not None:
-            res, _ = await self.call('click', {**args, 'x': round(x), 'y': round(y)})
+            self._point = (round(x), round(y))
+            res, _ = await self.call(tool_name, {**args, 'x': round(x), 'y': round(y)})
             where = f'{round(x)},{round(y)}'
         else:
             return 'Diga onde clicar: elemento (número), texto ou x,y.'
-        return _outcome(res, f'Cliquei em "{where}".')
+        return _outcome(res, f'{verb} "{where}".')
 
     async def type(self, text: str, element: int | None = None, submit: str = '', replace: bool = False) -> str:
         """Digita e CONFERE se o texto apareceu na tela; só então envia. Se a digitação não chegou ao
-        campo, preenche o campo direto pela acessibilidade. Nunca diz que digitou sem ver o texto."""
+        campo, tenta colar (para textos longos/multilinha) ou preenche pela acessibilidade."""
         steps = []
         clicked = False
         self._point = None
@@ -383,11 +450,18 @@ class ComputerUse:
         if element is None or clicked:
             if replace:
                 await self.call('press_key', {'key': 'ctrl+a'})
-            res, _ = await self.call('type_text', {'text': text})
-            out = _outcome(res, '')
-            if out:
-                return out
-            shown = await self._shows(text)
+            if len(text) > 100 or '\n' in text:
+                await self.call('clipboard', {'action': 'set', 'text': text})
+                res, _ = await self.call('press_key', {'key': 'ctrl+v'})
+                out = _outcome(res, '')
+                if not out:
+                    shown = await self._shows(text)
+            if not shown:
+                res, _ = await self.call('type_text', {'text': text})
+                out = _outcome(res, '')
+                if out:
+                    return out
+                shown = await self._shows(text)
         if not shown and element is not None:
             filled = await self._fill(int(element), text)
             if not filled:
@@ -411,19 +485,20 @@ class ComputerUse:
         return ' '.join(steps)
 
     async def _shows(self, text: str) -> bool:
-        """O começo do texto aparece agora? Com o ponto do clique conhecido, lê só a faixa em volta
-        do campo (~2 s); senão, a janela inteira (~8 s)."""
-        await asyncio.sleep(0.3)
+        """O começo do texto aparece agora? Espera vendo (timeout_ms) em vez de pausa fixa."""
         where = ({'region': {'x': 0, 'y': max(0, self._point[1] - 200), 'width': 4000, 'height': 400}}
                  if self._point else self._target)
-        found = _json(await self.call('find_text', {**where, 'query': _head(text)}, limit=None))
+        found = _json(await self.call('find_text', {**where, 'query': _head(text), 'timeout_ms': 1400}, limit=None))
         return bool(found.get('matches'))  # não achou: quem chamou preenche pela acessibilidade
 
     async def _fill(self, element: int, text: str) -> bool:
-        """Escreve no campo direto pela acessibilidade (o plugin confere o conteúdo)."""
+        """Escreve no campo direto pela acessibilidade (só aceita se verified=True)."""
         ref = {'element_index': element, 'snapshot_id': self._snapshot}
         res, _ = await self.call('set_value', {**ref, 'value': text})
-        return not _outcome(res, '')
+        if _outcome(res, ''):
+            return False
+        data = _json((res, []))
+        return data.get('verified') is True
 
     async def _element_point(self, element: int) -> tuple[int, int] | None:
         """Centro do elemento em pixels da tela, lido da própria olhada (get_tree_page não lê a tela
@@ -453,9 +528,55 @@ class ComputerUse:
         res, _ = await self.call('press_key', {'key': key})
         return _outcome(res, f'Apertei {key}.')
 
-    async def scroll(self, direction: str, pages: float = 1) -> str:
-        res, _ = await self.call('scroll', {'direction': direction, 'pages': pages})
+    async def scroll(self, direction: str, pages: float = 1, modifiers: str = '') -> str:
+        args: dict = {'direction': direction, 'pages': pages}
+        if modifiers:
+            args['modifiers'] = modifiers
+        res, _ = await self.call('scroll', args)
         return _outcome(res, f'Rolei para {direction}.')
+
+    async def drag(
+        self, from_x: float, from_y: float, to_x: float, to_y: float,
+        *, button: str = 'left', modifiers: str = '',
+    ) -> str:
+        args: dict = {
+            'from_x': round(from_x), 'from_y': round(from_y),
+            'to_x': round(to_x), 'to_y': round(to_y),
+        }
+        if button and button != 'left':
+            args['button'] = button
+        if modifiers:
+            args['modifiers'] = modifiers
+        res, _ = await self.call('drag', args)
+        return _outcome(res, f'Arrastei de ({round(from_x)},{round(from_y)}) para ({round(to_x)},{round(to_y)}).')
+
+    async def watch(self, mode: str = 'settle', timeout_ms: int = 4000, window: str = '') -> str:
+        args: dict = {'mode': mode, 'timeout_ms': int(timeout_ms)}
+        if window:
+            args['title'] = window
+        elif self._target.get('window_id'):
+            args['window_id'] = self._target['window_id']
+        res, _ = await self.call('watch_screen', args)
+        return _outcome(res, f'Observação ({mode}) concluída: {res[:240]}')
+
+    async def batch(self, steps: list[dict], delay_ms: int = 80) -> str:
+        res, _ = await self.call('run_batch', {
+            'steps': steps, 'auto_snapshot_id': True, 'delay_ms': int(delay_ms), 'stop_on_error': True,
+        })
+        return _outcome(res, f'Lote concluído ({len(steps)} passos).')
+
+    async def clipboard(self, action: str = 'get', text: str = '') -> str:
+        args: dict = {'action': action}
+        if action == 'set':
+            args['text'] = text
+        res, _ = await self.call('clipboard', args)
+        return res if action == 'get' else _outcome(res, 'Área de transferência atualizada.')
+
+    async def listen_audio(self, duration_ms: int = 5000, language: str = 'pt', source: str = 'system') -> str:
+        res, _ = await self.call('listen', {
+            'duration_ms': int(duration_ms), 'language': language, 'source': source, 'transcribe': True,
+        })
+        return res
 
     async def focus(self, window: str) -> str:
         for field in ('title', 'app_id', 'wm_class'):

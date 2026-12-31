@@ -110,7 +110,7 @@ def _kwrite(
 def _reload_for_file(file: str) -> str:
     """Dispara recarga ao vivo no D-Bus apropriado depois de alterar um arquivo *rc."""
     low = file.lower()
-    if low in ('kwinrc', 'kwinrulesrc', 'kcminputrc', 'kxkbrc', 'kdeglobals'):
+    if low in ('kwinrc', 'kwinrulesrc', 'kcminputrc', 'kxkbrc', 'kdeglobals', 'ksplashrc'):
         if shutil.which('qdbus6'):
             subprocess.run(['qdbus6', 'org.kde.KWin', '/KWin', 'org.kde.KWin.reconfigure'],
                            capture_output=True, timeout=3, check=False)
@@ -129,6 +129,29 @@ def _reload_for_file(file: str) -> str:
             subprocess.run(['qdbus6', 'org.freedesktop.ScreenSaver', '/ScreenSaver', 'org.kde.screensaver.configure'],
                            capture_output=True, timeout=3, check=False)
         return 'ScreenSaver recarregado'
+    if low == 'plasmanotifyrc':
+        if shutil.which('qdbus6'):
+            subprocess.run(['qdbus6', 'org.kde.plasmashell', '/PlasmaShell',
+                            'org.kde.PlasmaShell.evaluateScript', 'void 0;'],
+                           capture_output=True, timeout=2, check=False)
+        return 'Notificações atualizadas'
+    if low == 'krunnerrc':
+        if shutil.which('qdbus6'):
+            subprocess.run(['qdbus6', 'org.kde.krunner', '/App', 'org.freedesktop.DBus.Peer.Ping'],
+                           capture_output=True, timeout=2, check=False)
+        return 'KRunner atualizado'
+    if low == 'kglobalshortcutsrc':
+        if shutil.which('qdbus6'):
+            subprocess.run(['qdbus6', 'org.kde.kglobalaccel', '/kglobalaccel',
+                            'org.kde.KGlobalAccel.allComponents'],
+                           capture_output=True, timeout=2, check=False)
+        return 'Atalhos globais atualizados'
+    if low == 'baloorc' and shutil.which('balooctl6'):
+        subprocess.run(['balooctl6', 'config', 'listHidden'],
+                       capture_output=True, timeout=2, check=False)
+        return 'Baloo atualizado'
+    if low in ('ksmserverrc', 'kaccessrc', 'kioslaverc', 'plasma-localerc'):
+        return f'{file} gravado em ~/.config'
     return 'gravado em ~/.config'
 
 
@@ -306,6 +329,39 @@ def _domain_appearance(action: str, *, key: str = '', value: Any = None, setting
             _kwrite('kdeglobals', ['General'], 'font', ','.join(parts))
             _reload_for_file('kdeglobals')
             changed.append(f'tamanho da fonte → {int(v)}pt')
+        elif nk in ('window_decoration', 'decoracao', 'decoracao_janela'):
+            _kwrite('kwinrc', ['org.kde.kdecoration2'], 'theme', sval)
+            if sval.lower() in ('breeze', 'org.kde.breeze'):
+                _kwrite('kwinrc', ['org.kde.kdecoration2'], 'library', 'org.kde.breeze')
+            _reload_for_file('kwinrc')
+            changed.append(f'decoração de janelas → {sval}')
+        elif nk in ('app_style', 'estilo_apps', 'widget_style'):
+            _kwrite('kdeglobals', ['KDE'], 'widgetStyle', sval)
+            _reload_for_file('kdeglobals')
+            changed.append(f'estilo de aplicativos → {sval}')
+        elif nk in ('sound_theme', 'tema_sonoro', 'sons'):
+            _kwrite('kdeglobals', ['Sounds'], 'Theme', sval)
+            _reload_for_file('kdeglobals')
+            changed.append(f'tema sonoro → {sval}')
+        elif nk in ('splash_screen', 'splash', 'tela_apresentacao'):
+            _kwrite('ksplashrc', ['KSplash'], 'Theme', sval)
+            _reload_for_file('ksplashrc')
+            changed.append(f'tela de apresentação → {sval}')
+        elif nk in ('fixed_font', 'fonte_mono', 'fixed'):
+            _kwrite('kdeglobals', ['General'], 'fixed', sval)
+            _reload_for_file('kdeglobals')
+            changed.append(f'fonte monoespaçada → {sval}')
+        elif nk in ('menu_font', 'toolbar_font', 'window_title_font', 'smallest_readable_font'):
+            key_map = {
+                'menu_font': 'menuFont',
+                'toolbar_font': 'toolBarFont',
+                'window_title_font': 'activeFont',
+                'smallest_readable_font': 'smallestReadableFont',
+            }
+            grp = ['WM'] if nk == 'window_title_font' else ['General']
+            _kwrite('kdeglobals', grp, key_map[nk], sval)
+            _reload_for_file('kdeglobals')
+            changed.append(f'{key_map[nk]} → {sval}')
         else:
             raise KDESettingsError(f'Parâmetro de aparência não reconhecido: {k}')
     return 'Aparência atualizada: ' + '; '.join(changed) + '.'
@@ -454,6 +510,18 @@ def _domain_display(
             elif nk in ('hdr', 'vrr'):
                 args.append(f'output.{out_name}.{nk}.{"enable" if _parse_bool(v) else "disable"}')
                 desc.append(f'{nk.upper()} {"ativado" if _parse_bool(v) else "desativado"}')
+            elif nk in ('refresh_rate', 'hz', 'taxa_atualizacao'):
+                hz = int(round(float(v)))
+                mode_str = f'{out_info.get("width", 1920)}x{out_info.get("height", 1080)}@{hz}'
+                args.append(f'output.{out_name}.mode.{mode_str}')
+                desc.append(f'taxa {hz}Hz ({mode_str})')
+            elif nk == 'overscan':
+                ov = max(0, min(100, int(round(float(v)))))
+                args.append(f'output.{out_name}.overscan.{ov}')
+                desc.append(f'overscan {ov}%')
+            elif nk in ('rgb_range', 'faixa_rgb'):
+                args.append(f'output.{out_name}.rgbrange.{str(v).strip().lower()}')
+                desc.append(f'RGB range {v}')
             else:
                 raise KDESettingsError(f'Ajuste de monitor não reconhecido: {k}')
     if not args:
@@ -517,6 +585,15 @@ def _domain_night_light(action: str, *, key: str = '', value: Any = None, settin
     if 'active' in params or 'ativo' in params:
         cur_active = _parse_bool(params.get('active', params.get('ativo')))
         _kwrite('kwinrc', ['NightColor'], 'Active', cur_active)
+    if 'evening_time' in params or 'inicio_noite' in params:
+        val_t = str(params.get('evening_time', params.get('inicio_noite'))).strip()
+        _kwrite('kwinrc', ['NightColor'], 'EveningBeginFixed', val_t)
+    if 'morning_time' in params or 'inicio_dia' in params:
+        val_t = str(params.get('morning_time', params.get('inicio_dia'))).strip()
+        _kwrite('kwinrc', ['NightColor'], 'MorningBeginFixed', val_t)
+    if 'transition_time' in params or 'transicao' in params:
+        mins = max(1, min(600, int(round(float(params.get('transition_time', params.get('transicao')))))))
+        _kwrite('kwinrc', ['NightColor'], 'TransitionTime', str(mins))
 
     _reload_for_file('kwinrc')
     temp_now = _kread('kwinrc', ['NightColor'], 'NightTemperature', '4500')
@@ -608,6 +685,41 @@ def _domain_effects(action: str, *, target: str = '', key: str = '', value: Any 
         params[_key_norm(key)] = value
 
     eff_name = target or str(params.get('effect') or params.get('efeito') or '')
+    if act in ('kwin_scripts_list', 'scripts_list', 'listar_scripts'):
+        cfg_path = _CONFIG_DIR / 'kwinrc'
+        enabled, disabled = [], []
+        if cfg_path.is_file():
+            cp = configparser.ConfigParser(interpolation=None, strict=False)
+            cp.optionxform = str
+            cp.read(cfg_path, encoding='utf-8')
+            if 'Plugins' in cp:
+                for k, v in cp['Plugins'].items():
+                    if k.endswith('Enabled'):
+                        nm = k.removesuffix('Enabled')
+                        (enabled if v.strip().lower() == 'true' else disabled).append(nm)
+        return f'Plugins/Scripts KWin — ativos ({len(enabled)}): {", ".join(sorted(enabled)[:40])}\nDesativados ({len(disabled)}): {", ".join(sorted(disabled)[:25])}'
+
+    if act in ('script_enable', 'script_disable') and eff_name:
+        on = act == 'script_enable'
+        _kwrite('kwinrc', ['Plugins'], f'{eff_name}Enabled', on)
+        _reload_for_file('kwinrc')
+        return f'Script/plugin KWin "{eff_name}" {"ativado" if on else "desativado"}.'
+
+    if act in ('window_rules_list', 'regras_janelas'):
+        cfg_path = _CONFIG_DIR / 'kwinrulesrc'
+        if not cfg_path.is_file():
+            return 'Nenhuma regra de janela personalizada em kwinrulesrc.'
+        cp = configparser.ConfigParser(interpolation=None, strict=False)
+        cp.optionxform = str
+        cp.read(cfg_path, encoding='utf-8')
+        rules = []
+        for sec in cp.sections():
+            if sec == 'General':
+                continue
+            desc = cp[sec].get('Description', sec)
+            rules.append(f'- {desc} [{sec}]')
+        return f'Regras de janela ({len(rules)}):\n' + ('\n'.join(rules[:30]) or '(nenhuma)')
+
     if act in ('enable', 'disable', 'toggle') and eff_name:
         if act == 'enable':
             _qdbus('org.kde.KWin', '/Effects', 'org.kde.kwin.Effects.loadEffect', eff_name)
@@ -647,6 +759,22 @@ def _domain_effects(action: str, *, target: str = '', key: str = '', value: Any 
             _kwrite('kwinrc', ['Tiling'], 'padding', str(max(0, min(48, int(v)))))
             _reload_for_file('kwinrc')
             changed.append(f'padding tiling → {int(v)}px')
+        elif nk in ('screen_edges', 'bordas_tela', 'borda_tela'):
+            # Ex.: {"TopLeft": "Overview"} ou "None"
+            if isinstance(v, dict):
+                for corner, act_name in v.items():
+                    _kwrite('kwinrc', ['ElectricBorders'], str(corner), str(act_name))
+                _reload_for_file('kwinrc')
+                changed.append('bordas/cantos ativos atualizados')
+            else:
+                corner = target or 'TopLeft'
+                _kwrite('kwinrc', ['ElectricBorders'], corner, str(v))
+                _reload_for_file('kwinrc')
+                changed.append(f'borda {corner} → {v}')
+        elif nk in ('tabbox', 'alt_tab'):
+            _kwrite('kwinrc', ['TabBox'], 'LayoutName', str(v).strip())
+            _reload_for_file('kwinrc')
+            changed.append(f'Alt+Tab → {v}')
         else:
             raise KDESettingsError(f'Ajuste de compositor/efeitos não reconhecido: {k}')
     if not changed:
@@ -807,6 +935,48 @@ def _domain_input(action: str, *, key: str = '', value: Any = None, settings: An
             _kwrite('kdeglobals', ['KDE'], 'SingleClick', b)
             reloads.add('kdeglobals')
             changed.append(f'clique único → {"ativado" if b else "desativado"}')
+        elif nk in ('touchpad_enabled', 'touchpad'):
+            b = _parse_bool(v)
+            _kwrite('kcminputrc', ['Touchpad'], 'Enabled', b)
+            reloads.add('kcminputrc')
+            changed.append(f'touchpad → {"ativado" if b else "desativado"}')
+        elif nk in ('two_finger_scroll', 'rolagem_dois_dedos'):
+            b = _parse_bool(v)
+            _kwrite('kcminputrc', ['Touchpad'], 'ScrollTwoFinger', b)
+            reloads.add('kcminputrc')
+            changed.append(f'rolagem com dois dedos → {"ativada" if b else "desativada"}')
+        elif nk in ('disable_while_typing', 'desativar_digitando'):
+            b = _parse_bool(v)
+            _kwrite('kcminputrc', ['Touchpad'], 'DisableWhileTyping', b)
+            reloads.add('kcminputrc')
+            changed.append(f'desativar ao digitar → {"ativado" if b else "desativado"}')
+        elif nk in ('left_handed', 'canhoto'):
+            b = _parse_bool(v)
+            _kwrite('kcminputrc', ['Mouse'], 'XLbInptLeftHanded', b)
+            reloads.add('kcminputrc')
+            changed.append(f'modo canhoto → {"ativado" if b else "desativado"}')
+        elif nk in ('scroll_factor', 'velocidade_rolagem'):
+            fac = max(0.1, min(10.0, float(v)))
+            _kwrite('kcminputrc', ['Mouse'], 'ScrollFactor', f'{fac:g}')
+            reloads.add('kcminputrc')
+            changed.append(f'velocidade de rolagem → {fac:g}x')
+        elif nk in ('keyboard_repeat_rate', 'repeticao_teclado'):
+            rate = max(1, min(100, int(round(float(v)))))
+            _kwrite('kcminputrc', ['Keyboard'], 'RepeatRate', str(rate))
+            reloads.add('kcminputrc')
+            changed.append(f'taxa de repetição → {rate}/s')
+        elif nk in ('keyboard_repeat_delay', 'atraso_teclado'):
+            delay = max(100, min(2000, int(round(float(v)))))
+            _kwrite('kcminputrc', ['Keyboard'], 'RepeatDelay', str(delay))
+            reloads.add('kcminputrc')
+            changed.append(f'atraso de repetição → {delay} ms')
+        elif nk == 'numlock':
+            # 0=on, 1=off, 2=leave unchanged
+            num_map = {'on': '0', 'ligado': '0', 'true': '0', '1': '0', 'off': '1', 'desligado': '1', 'false': '1', 'manter': '2'}
+            nv = num_map.get(str(v).strip().lower(), str(v).strip())
+            _kwrite('kcminputrc', ['Keyboard'], 'NumLock', nv)
+            reloads.add('kcminputrc')
+            changed.append(f'NumLock → {v}')
         else:
             raise KDESettingsError(f'Ajuste de entrada não reconhecido: {k}')
     for f in reloads:
@@ -850,6 +1020,67 @@ def _domain_connectivity(action: str, *, target: str = '', key: str = '', value:
         sr = '; '.join(f'{"*" if s["default"] else ""}{s["id"]}:{s["name"]}' for s in sources) or 'nenhum'
         return f'Saídas de áudio: {sk}\nMicrofones: {sr}'
 
+    if act in ('mute_mic', 'unmute_mic'):
+        flag = '1' if act == 'mute_mic' else '0'
+        res = _run(['wpctl', 'set-mute', '@DEFAULT_AUDIO_SOURCE@', flag], timeout=4)
+        if res.returncode != 0:
+            raise KDESettingsError((res.stderr or res.stdout).strip() or 'Falha ao mutar microfone.')
+        return 'Microfone silenciado.' if flag == '1' else 'Microfone ativado.'
+
+    if act in ('audio_streams', 'apps_audio'):
+        res = _run(['pactl', 'list', 'sink-inputs'], timeout=4)
+        streams = []
+        cur_id = ''
+        cur_name = ''
+        cur_vol = ''
+        cur_mute = ''
+        for line in res.stdout.splitlines():
+            s = line.strip()
+            if s.startswith('Sink Input #') or s.startswith('Entrada de destino #'):
+                if cur_id:
+                    streams.append(f'#{cur_id} {cur_name or "app"} ({cur_vol}, mudo={cur_mute})')
+                cur_id = s.split('#', 1)[1].strip()
+                cur_name = cur_vol = cur_mute = ''
+            elif 'application.name =' in s:
+                cur_name = s.split('=', 1)[1].strip().strip('"')
+            elif s.startswith('Volume:') or s.startswith('Volume '):
+                m = re.search(r'(\d+%)', s)
+                cur_vol = m.group(1) if m else s[:30]
+            elif s.startswith('Mute:') or s.startswith('Mudo:'):
+                cur_mute = s.split(':', 1)[1].strip()
+        if cur_id:
+            streams.append(f'#{cur_id} {cur_name or "app"} ({cur_vol}, mudo={cur_mute})')
+        return ('Fluxos de áudio ativos:\n' + '\n'.join(streams)) if streams else 'Nenhum aplicativo tocando áudio agora.'
+
+    if act in ('set_app_volume', 'mute_app'):
+        app_q = actions.norm(target or str(params.get('app') or ''))
+        if not app_q:
+            raise KDESettingsError('Informe o aplicativo ou ID do fluxo de áudio.')
+        res = _run(['pactl', 'list', 'sink-inputs'], timeout=4)
+        hit_id = ''
+        cur_id = ''
+        for line in res.stdout.splitlines():
+            s = line.strip()
+            if s.startswith('Sink Input #') or s.startswith('Entrada de destino #'):
+                cur_id = s.split('#', 1)[1].strip()
+                if cur_id == app_q:
+                    hit_id = cur_id
+                    break
+            elif 'application.name =' in s:
+                nm = s.split('=', 1)[1].strip().strip('"')
+                if app_q in actions.norm(nm):
+                    hit_id = cur_id
+                    break
+        if not hit_id:
+            raise KDESettingsError(f'Fluxo de áudio "{target}" não encontrado.')
+        if act == 'mute_app':
+            val_m = 'toggle' if value is None else ('1' if _parse_bool(value) else '0')
+            _run(['pactl', 'set-sink-input-mute', hit_id, val_m], timeout=4)
+            return f'Mudo ({val_m}) aplicado ao fluxo #{hit_id} ({target}).'
+        pct = max(0, min(150, int(round(float(str(value).rstrip('%'))))))
+        _run(['pactl', 'set-sink-input-volume', hit_id, f'{pct}%'], timeout=4)
+        return f'Volume de {target} (#{hit_id}) ajustado para {pct}%.'
+
     if act in ('set_audio_output', 'set_audio_input'):
         want = target or str(value or params.get('device') or '').strip()
         if not want:
@@ -879,6 +1110,47 @@ def _domain_connectivity(action: str, *, target: str = '', key: str = '', value:
         return f'Wi-Fi {"ligado" if st == "on" else "desligado"}.'
     if act == 'wifi_list':
         return _run(['nmcli', '-f', 'IN-USE,SSID,SIGNAL,SECURITY', 'dev', 'wifi', 'list'], timeout=8).stdout.strip()
+    if act == 'wifi_disconnect':
+        res = _run(['nmcli', 'dev', 'disconnect', target or 'wlan0'], timeout=6)
+        if res.returncode != 0:
+            raise KDESettingsError((res.stderr or res.stdout).strip() or 'Falha ao desconectar Wi-Fi.')
+        return 'Wi-Fi desconectado.'
+    if act in ('vpn_list', 'vpn_status'):
+        res = _run(['nmcli', '-t', '-f', 'NAME,TYPE,ACTIVE', 'connection', 'show'], timeout=5)
+        vpns = [ln for ln in res.stdout.splitlines() if ':vpn:' in ln or ':wireguard:' in ln]
+        return ('Conexões VPN/WireGuard:\n' + '\n'.join(vpns)) if vpns else 'Nenhuma conexão VPN/WireGuard configurada.'
+    if act in ('vpn_up', 'vpn_down'):
+        cname = target or str(value or params.get('name') or '').strip()
+        if not cname:
+            raise KDESettingsError('Informe o nome da VPN.')
+        sub = 'up' if act == 'vpn_up' else 'down'
+        res = _run(['nmcli', 'connection', sub, cname], timeout=12)
+        if res.returncode != 0:
+            raise KDESettingsError((res.stderr or res.stdout).strip() or f'Falha ao executar VPN {sub}.')
+        return f'VPN "{cname}": {sub}.'
+    if act in ('proxy_status', 'proxy_set'):
+        if act == 'proxy_status':
+            pt = _kread('kioslaverc', ['Proxy Settings'], 'ProxyType', '0')
+            hp = _kread('kioslaverc', ['Proxy Settings'], 'httpProxy', '')
+            return f'Proxy KDE: tipo={pt} (0=direto, 1=manual, 2=PAC), http={hp or "nenhum"}.'
+        pt_val = str(value if value is not None else params.get('type', '0')).strip()
+        _kwrite('kioslaverc', ['Proxy Settings'], 'ProxyType', pt_val)
+        if params.get('http'):
+            _kwrite('kioslaverc', ['Proxy Settings'], 'httpProxy', str(params['http']))
+        _reload_for_file('kioslaverc')
+        return f'Proxy KDE atualizado (ProxyType={pt_val}).'
+    if act in ('kdeconnect_status', 'kdeconnect_ping'):
+        if not shutil.which('kdeconnect-cli'):
+            raise KDESettingsError('kdeconnect-cli não está instalado.')
+        if act == 'kdeconnect_status':
+            return _run(['kdeconnect-cli', '-l'], timeout=6).stdout.strip() or 'Nenhum dispositivo KDE Connect encontrado.'
+        dev = target or str(value or '').strip()
+        cmd = ['kdeconnect-cli', '--ping'] + (['-n', dev] if dev else [])
+        res = _run(cmd, timeout=6)
+        if res.returncode != 0:
+            raise KDESettingsError((res.stderr or res.stdout).strip() or 'Falha ao enviar ping KDE Connect.')
+        return f'Ping enviado via KDE Connect{f" para {dev}" if dev else ""}.'
+
     if act == 'wifi_connect':
         ssid = target or str(params.get('ssid') or value or '').strip()
         if not ssid:
@@ -966,6 +1238,10 @@ def _domain_connectivity(action: str, *, target: str = '', key: str = '', value:
 
 def _domain_shortcuts(action: str, *, target: str = '', key: str = '', value: Any = None) -> str:
     act = _key_norm(action or 'list')
+    if act in ('components', 'componentes', 'list_components'):
+        raw = _qdbus('--literal', 'org.kde.kglobalaccel', '/kglobalaccel', 'org.kde.KGlobalAccel.allComponents')
+        clean = sorted(set(re.findall(r'/component/([A-Za-z0-9_.\-]+)', raw)))
+        return f'Componentes de atalhos ({len(clean)}): ' + ', '.join(clean[:50])
     comp = str(key or 'kwin').strip() or 'kwin'
     if act in ('list', 'list_shortcuts', 'status', 'listar'):
         names = _qdbus('org.kde.kglobalaccel', f'/component/{comp}',
@@ -983,6 +1259,39 @@ def _domain_shortcuts(action: str, *, target: str = '', key: str = '', value: An
     raise KDESettingsError(f'Ação de atalhos desconhecida: {action}')
 
 
+_KCM_ALIASES: dict[str, str] = {
+    'sobre': 'kcm_about-distro', 'sistema': 'kcm_about-distro', 'acessibilidade': 'kcm_access',
+    'atividades': 'kcm_activities', 'animacoes': 'kcm_animations', 'inicializacao': 'kcm_autostart',
+    'autostart': 'kcm_autostart', 'indexacao': 'kcm_baloofile', 'baloo': 'kcm_baloofile',
+    'bluetooth': 'kcm_bluetooth', 'data e hora': 'kcm_clock', 'relogio': 'kcm_clock',
+    'cores': 'kcm_colors', 'esquema de cores': 'kcm_colors', 'aplicativos padrao': 'kcm_componentchooser',
+    'apps padrao': 'kcm_componentchooser', 'cursor': 'kcm_cursortheme', 'ponteiro': 'kcm_cursortheme',
+    'caminhos': 'kcm_desktoppaths', 'tema plasma': 'kcm_desktoptheme', 'estilo plasma': 'kcm_desktoptheme',
+    'discos': 'kcm_disks', 'energia': 'kcm_powerdevilprofilesconfig', 'bateria': 'kcm_powerdevilprofilesconfig',
+    'associacoes': 'kcm_filetypes', 'firewall': 'kcm_firewall', 'instalar fontes': 'kcm_fontinst',
+    'fontes': 'kcm_fonts', 'controles': 'kcm_gamecontroller', 'icones': 'kcm_icons',
+    'servicos': 'kcm_kded', 'teclado': 'kcm_keyboard', 'atalhos': 'kcm_keys',
+    'monitores': 'kcm_kscreen', 'telas': 'kcm_kscreen', 'display': 'kcm_kscreen',
+    'efeitos': 'kcm_kwin_effects', 'scripts kwin': 'kcm_kwin_scripts',
+    'areas de trabalho': 'kcm_kwin_virtualdesktops', 'desktops virtuais': 'kcm_kwin_virtualdesktops',
+    'decoracao': 'kcm_kwindecoration', 'bordas janela': 'kcm_kwinoptions',
+    'comportamento janela': 'kcm_kwinoptions', 'regras janela': 'kcm_kwinrules',
+    'bordas da tela': 'kcm_kwinscreenedges', 'cantos ativos': 'kcm_kwinscreenedges',
+    'alt tab': 'kcm_kwintabbox', 'tema global': 'kcm_lookandfeel', 'aparencia': 'kcm_lookandfeel',
+    'mouse': 'kcm_mouse', 'rede': 'kcm_networkmanagement', 'wifi': 'kcm_networkmanagement',
+    'luz noturna': 'kcm_nightlight', 'notificacoes': 'kcm_notifications',
+    'pesquisa': 'kcm_plasmasearch', 'krunner': 'kcm_plasmasearch', 'impressoras': 'kcm_printer_manager',
+    'proxy': 'kcm_proxy', 'audio': 'kcm_pulseaudio', 'som': 'kcm_pulseaudio',
+    'idioma': 'kcm_regionandlang', 'regiao': 'kcm_regionandlang', 'bloqueio de tela': 'kcm_screenlocker',
+    'tela de login': 'kcm_sddm', 'sddm': 'kcm_sddm', 'sessao': 'kcm_smserver',
+    'tema sonoro': 'kcm_soundtheme', 'ortografia': 'kcm_spellchecking',
+    'tela de apresentacao': 'kcm_splashscreen', 'splash': 'kcm_splashscreen',
+    'estilo': 'kcm_style', 'touchpad': 'kcm_touchpad', 'usuarios': 'kcm_users',
+    'papel de parede': 'kcm_wallpaper', 'wallpaper': 'kcm_wallpaper', 'espaco de trabalho': 'kcm_workspace',
+    'wayland': 'kcm_wayland', 'memoria': 'kcm_memory', 'cpu': 'kcm_cpu', 'usb': 'kcm_usb',
+}
+
+
 def _domain_kcm(action: str, *, target: str = '', value: Any = None) -> str:
     act = _key_norm(action or 'list_kcm')
     res = _run(['kcmshell6', '--list'], timeout=5)
@@ -992,24 +1301,286 @@ def _domain_kcm(action: str, *, target: str = '', value: Any = None) -> str:
         if m:
             modules.append((m.group(1), m.group(2).strip()))
 
-    if act in ('list', 'list_kcm', 'status', 'listar'):
+    if act in ('list', 'list_kcm', 'status', 'listar', 'search', 'buscar'):
         q = actions.norm(target or str(value or ''))
         if q:
-            modules = [(mid, desc) for mid, desc in modules if q in actions.norm(mid) or q in actions.norm(desc)]
-        return '\n'.join(f'- {mid}: {desc}' for mid, desc in modules[:45]) or 'Nenhum módulo KCM encontrado.'
+            alias_id = _KCM_ALIASES.get(q)
+            modules = [
+                (mid, desc) for mid, desc in modules
+                if (alias_id and mid == alias_id) or q in actions.norm(mid) or q in actions.norm(desc)
+            ]
+        return '\n'.join(f'- {mid}: {desc}' for mid, desc in modules[:90]) or 'Nenhum módulo KCM encontrado.'
 
     if act in ('open', 'open_kcm', 'abrir'):
         q = target or str(value or '').strip()
         if not q:
             raise KDESettingsError('Informe qual página das Configurações do Sistema abrir.')
         qn = actions.norm(q)
-        hit = next((mid for mid, desc in modules if actions.norm(mid) == qn or qn in actions.norm(mid) or qn in actions.norm(desc)), q)
+        alias_id = _KCM_ALIASES.get(qn)
+        hit = alias_id if alias_id and any(m[0] == alias_id for m in modules) else next(
+            (mid for mid, desc in modules if actions.norm(mid) == qn or qn in actions.norm(mid) or qn in actions.norm(desc)),
+            q,
+        )
         if shutil.which('systemsettings'):
             actions._spawn(['systemsettings', hit])
         else:
             actions._spawn(['kcmshell6', hit])
         return f'Abrindo Configurações do Sistema em "{hit}".'
     raise KDESettingsError(f'Ação KCM desconhecida: {action}')
+
+
+# -- 9b. Notifications (Notificações e Não Perturbe) ---------------------------------------------
+
+
+def _domain_notifications(action: str, *, key: str = '', value: Any = None, settings: Any = None) -> str:
+    act = _key_norm(action or 'status')
+    if act == 'status':
+        st = _run_foco('--status')
+        dnd = bool(st.get('active') or st.get('dbus_inhibited'))
+        pos = _kread('plasmanotifyrc', ['Notifications'], 'PopupPosition', 'TopRight')
+        tmo = _kread('plasmanotifyrc', ['Notifications'], 'PopupTimeout', '5000')
+        fs = _kread('plasmanotifyrc', ['Notifications'], 'NormalInFullscreen', 'false')
+        crit = _kread('plasmanotifyrc', ['DoNotDisturb'], 'WhenFullscreen', 'false')
+        return f'Notificações: Não Perturbe={"ativo" if dnd else "desativado"} | posição={pos} | tempo={tmo}ms | em tela cheia={fs} | DND tela cheia={crit}.'
+    if act in ('dnd_on', 'dnd_off', 'dnd_toggle'):
+        return _domain_connectivity(act)
+    params = _parse_kv(value, settings)
+    if key and value is not None and not isinstance(value, dict):
+        params[_key_norm(key)] = value
+    changed = []
+    pos_map = {
+        'top_left': 'TopLeft', 'topo_esquerda': 'TopLeft',
+        'top_center': 'TopCenter', 'topo_centro': 'TopCenter',
+        'top_right': 'TopRight', 'topo_direita': 'TopRight',
+        'bottom_left': 'BottomLeft', 'base_esquerda': 'BottomLeft',
+        'bottom_center': 'BottomCenter', 'base_centro': 'BottomCenter',
+        'bottom_right': 'BottomRight', 'base_direita': 'BottomRight',
+    }
+    for k, v in params.items():
+        nk = _key_norm(k)
+        if nk in ('popup_position', 'posicao'):
+            pv = pos_map.get(_key_norm(str(v)), str(v).strip())
+            _kwrite('plasmanotifyrc', ['Notifications'], 'PopupPosition', pv)
+            changed.append(f'posição → {pv}')
+        elif nk in ('popup_timeout', 'timeout', 'tempo'):
+            ms = max(1000, min(60000, int(round(float(v)))))
+            _kwrite('plasmanotifyrc', ['Notifications'], 'PopupTimeout', str(ms))
+            changed.append(f'tempo → {ms}ms')
+        elif nk in ('show_in_fullscreen', 'tela_cheia'):
+            b = _parse_bool(v)
+            _kwrite('plasmanotifyrc', ['Notifications'], 'NormalInFullscreen', b)
+            changed.append(f'em tela cheia → {b}')
+        elif nk in ('critical_in_dnd', 'criticas_dnd'):
+            b = _parse_bool(v)
+            _kwrite('plasmanotifyrc', ['Notifications'], 'CriticalInDoNotDisturb', b)
+            changed.append(f'críticas no DND → {b}')
+        else:
+            raise KDESettingsError(f'Ajuste de notificações desconhecido: {k}')
+    if not changed:
+        raise KDESettingsError('Informe um ajuste (popup_position, popup_timeout, show_in_fullscreen, critical_in_dnd).')
+    _reload_for_file('plasmanotifyrc')
+    return 'Notificações atualizadas: ' + ', '.join(changed) + '.'
+
+
+# -- 9c. Session (Autostart, Sessão, Atividades e Bloqueio) --------------------------------------
+
+
+def _domain_session(action: str, *, target: str = '', key: str = '', value: Any = None) -> str:
+    act = _key_norm(action or 'status')
+    autostart_dir = _CONFIG_DIR / 'autostart'
+
+    if act in ('status', 'autostart_list', 'listar_autostart'):
+        items = sorted(p.name for p in autostart_dir.glob('*.desktop')) if autostart_dir.is_dir() else []
+        mode = _kread('ksmserverrc', ['General'], 'loginMode', 'restorePreviousLogout')
+        return f'Sessão (loginMode={mode}) | Autostart ({len(items)}): ' + (', '.join(items[:40]) or 'vazio')
+
+    if act == 'autostart_add':
+        want = target or str(value or '').strip()
+        if not want:
+            raise KDESettingsError('Informe o aplicativo ou comando para iniciar no login.')
+        autostart_dir.mkdir(parents=True, exist_ok=True)
+        app_obj = actions.find_app(want)
+        if app_obj is not None and getattr(app_obj, 'path', '') and Path(app_obj.path).is_file():
+            dst = autostart_dir / Path(app_obj.path).name
+            shutil.copy2(app_obj.path, dst)
+            return f'Adicionado ao início automático: {app_obj.name} ({dst.name}).'
+        safe = re.sub(r'[^a-zA-Z0-9._-]+', '-', want).strip('-') or 'app'
+        dst = autostart_dir / f'{safe}.desktop'
+        cmd = str(value or want).strip()
+        dst.write_text(f'[Desktop Entry]\nType=Application\nName={want}\nExec={cmd}\nX-GNOME-Autostart-enabled=true\n', encoding='utf-8')
+        return f'Adicionado ao início automático: {dst.name} ({cmd}).'
+
+    if act == 'autostart_remove':
+        want = actions.norm(target or str(value or ''))
+        if not want or not autostart_dir.is_dir():
+            raise KDESettingsError('Informe o nome do item de autostart a remover.')
+        hit = next((p for p in autostart_dir.glob('*.desktop') if want in actions.norm(p.name)), None)
+        if hit is None:
+            raise KDESettingsError(f'Item de autostart "{target}" não encontrado.')
+        hit.unlink()
+        return f'Removido do início automático: {hit.name}.'
+
+    if act == 'session_restore':
+        val = str(value or target or 'restorePreviousLogout').strip()
+        mode_map = {
+            'restaurar': 'restorePreviousLogout', 'anterior': 'restorePreviousLogout',
+            'salva': 'restoreSavedSession', 'vazia': 'default', 'limpa': 'default',
+        }
+        chosen = mode_map.get(actions.norm(val), val)
+        _kwrite('ksmserverrc', ['General'], 'loginMode', chosen)
+        _reload_for_file('ksmserverrc')
+        return f'Modo de restauração de sessão ajustado para "{chosen}".'
+
+    if act in ('activities_list', 'atividades'):
+        ids = _qdbus('org.kde.ActivityManager', '/ActivityManager/Activities',
+                     'org.kde.ActivityManager.Activities.ListActivities').splitlines()
+        cur = _qdbus('org.kde.ActivityManager', '/ActivityManager/Activities',
+                     'org.kde.ActivityManager.Activities.CurrentActivity')
+        rows = []
+        for aid in ids:
+            aid = aid.strip()
+            if not aid:
+                continue
+            nm = _qdbus('org.kde.ActivityManager', '/ActivityManager/Activities',
+                        'org.kde.ActivityManager.Activities.ActivityName', aid)
+            rows.append(f'{"* " if aid == cur else "- "}{nm} ({aid})')
+        return 'Atividades:\n' + ('\n'.join(rows) or 'nenhuma')
+
+    if act == 'activity_switch':
+        want = actions.norm(target or str(value or ''))
+        ids = [x.strip() for x in _qdbus('org.kde.ActivityManager', '/ActivityManager/Activities',
+                                         'org.kde.ActivityManager.Activities.ListActivities').splitlines() if x.strip()]
+        for aid in ids:
+            nm = _qdbus('org.kde.ActivityManager', '/ActivityManager/Activities',
+                        'org.kde.ActivityManager.Activities.ActivityName', aid)
+            if aid == target or want in actions.norm(nm):
+                _qdbus('org.kde.ActivityManager', '/ActivityManager/Activities',
+                       'org.kde.ActivityManager.Activities.SetCurrentActivity', aid)
+                return f'Atividade alterada para "{nm}".'
+        raise KDESettingsError(f'Atividade "{target}" não encontrada.')
+
+    if act == 'activity_create':
+        nm = (target or str(value or '')).strip()
+        if not nm:
+            raise KDESettingsError('Informe o nome da nova atividade.')
+        aid = _qdbus('org.kde.ActivityManager', '/ActivityManager/Activities',
+                     'org.kde.ActivityManager.Activities.AddActivity', nm)
+        return f'Atividade "{nm}" criada ({aid}).'
+
+    if act in ('lock_now', 'bloquear'):
+        _qdbus('org.freedesktop.ScreenSaver', '/ScreenSaver', 'org.freedesktop.ScreenSaver.Lock')
+        return 'Tela bloqueada.'
+
+    raise KDESettingsError(f'Ação de sessão desconhecida: {action}')
+
+
+# -- 9d. System (Info, Apps padrão, Data/Hora, Idioma, Baloo, KRunner, Acessibilidade, Impressoras) --
+
+
+def _domain_system(action: str, *, target: str = '', key: str = '', value: Any = None) -> str:
+    act = _key_norm(action or 'system_info')
+
+    if act in ('system_info', 'status', 'info'):
+        os_name = 'Linux'
+        if Path('/etc/os-release').is_file():
+            for ln in Path('/etc/os-release').read_text(encoding='utf-8').splitlines():
+                if ln.startswith('PRETTY_NAME='):
+                    os_name = ln.split('=', 1)[1].strip().strip('"')
+                    break
+        kernel = subprocess.run(['uname', '-r'], capture_output=True, text=True, timeout=2, check=False).stdout.strip()
+        plasma = subprocess.run(['plasmashell', '--version'], capture_output=True, text=True, timeout=3, check=False).stdout.strip()
+        mem = ''
+        if Path('/proc/meminfo').is_file():
+            kv = {}
+            for ln in Path('/proc/meminfo').read_text().splitlines()[:10]:
+                if ':' in ln:
+                    k, v = ln.split(':', 1)
+                    kv[k.strip()] = v.strip()
+            mem = f'RAM total={kv.get("MemTotal", "?")}, disponível={kv.get("MemAvailable", "?")}'
+        return f'{os_name} | Kernel {kernel} | {plasma or "KDE Plasma"} | {mem}'
+
+    if act == 'default_apps_status':
+        browser = subprocess.run(['xdg-settings', 'get', 'default-web-browser'], capture_output=True, text=True, timeout=3, check=False).stdout.strip()
+        term = _kread('kdeglobals', ['General'], 'TerminalApplication', 'konsole')
+        return f'Navegador padrão: {browser or "desconhecido"} | Terminal padrão: {term}'
+
+    if act == 'set_default_browser':
+        want = target or str(value or '').strip()
+        if not want:
+            raise KDESettingsError('Informe o navegador (ex.: firefox.desktop).')
+        app_obj = actions.find_app(want)
+        desk = app_obj.id if app_obj is not None else (want if want.endswith('.desktop') else f'{want}.desktop')
+        res = _run(['xdg-settings', 'set', 'default-web-browser', desk], timeout=5)
+        if res.returncode != 0:
+            raise KDESettingsError((res.stderr or res.stdout).strip() or f'Falha ao definir navegador padrão {desk}.')
+        return f'Navegador padrão definido para {desk}.'
+
+    if act == 'set_default_terminal':
+        want = target or str(value or '').strip()
+        if not want:
+            raise KDESettingsError('Informe o terminal padrão (ex.: konsole).')
+        _kwrite('kdeglobals', ['General'], 'TerminalApplication', want)
+        _reload_for_file('kdeglobals')
+        return f'Terminal padrão definido para {want}.'
+
+    if act == 'datetime_status':
+        return _run(['timedatectl', 'status'], timeout=4).stdout.strip() if shutil.which('timedatectl') else actions.now_text()
+
+    if act == 'region_status':
+        lang = _kread('plasma-localerc', ['Translations'], 'LANGUAGE', os.environ.get('LANG', ''))
+        loc = _kread('plasma-localerc', ['Formats'], 'LANG', os.environ.get('LANG', ''))
+        return f'Idioma: {lang or "padrão"} | Formato regional: {loc or "padrão"}.'
+
+    if act in ('baloo_status', 'baloo_on', 'baloo_off'):
+        if not shutil.which('balooctl6'):
+            raise KDESettingsError('balooctl6 não está instalado.')
+        sub = 'status' if act == 'baloo_status' else ('enable' if act == 'baloo_on' else 'disable')
+        res = _run(['balooctl6', sub], timeout=6)
+        return (res.stdout or res.stderr).strip() or f'Baloo {sub}.'
+
+    if act == 'krunner_status':
+        cfg_path = _CONFIG_DIR / 'krunnerrc'
+        if not cfg_path.is_file():
+            return 'KRunner usando configuração padrão.'
+        cp = configparser.ConfigParser(interpolation=None, strict=False)
+        cp.optionxform = str
+        cp.read(cfg_path, encoding='utf-8')
+        plugins = cp['Plugins'] if 'Plugins' in cp else {}
+        return 'KRunner Plugins: ' + (', '.join(f'{k}={v}' for k, v in plugins.items()) or 'padrão')
+
+    if act == 'krunner_plugin':
+        pname = target or key
+        if not pname:
+            raise KDESettingsError('Informe o nome do plugin do KRunner.')
+        b = _parse_bool(value if value is not None else True)
+        if not pname.endswith('Enabled'):
+            pname = f'{pname}Enabled'
+        _kwrite('krunnerrc', ['Plugins'], pname, b)
+        _reload_for_file('krunnerrc')
+        return f'Plugin KRunner {pname} → {b}.'
+
+    if act == 'accessibility_status':
+        bell = _kread('kaccessrc', ['Bell'], 'SystemBell', 'false')
+        vis = _kread('kaccessrc', ['Bell'], 'VisibleBell', 'false')
+        sticky = _kread('kaccessrc', ['Keyboard'], 'StickyKeys', 'false')
+        return f'Acessibilidade: campainha={bell}, campainha visual={vis}, teclas de aderência={sticky}.'
+
+    if act == 'accessibility_set':
+        k = key or target
+        if not k or value is None:
+            raise KDESettingsError('Informe key (StickyKeys/SlowKeys/BounceKeys/VisibleBell) e value.')
+        grp = 'Bell' if 'bell' in k.lower() else 'Keyboard'
+        _kwrite('kaccessrc', [grp], k, _parse_bool(value))
+        _reload_for_file('kaccessrc')
+        return f'Acessibilidade atualizada: {k}={value}.'
+
+    if act == 'printers_status':
+        if not shutil.which('lpstat'):
+            return 'CUPS (lpstat) não instalado.'
+        res = _run(['lpstat', '-p'], timeout=4)
+        return (res.stdout or res.stderr).strip() or 'Nenhuma impressora configurada.'
+
+    raise KDESettingsError(f'Ação de sistema desconhecida: {action}')
 
 
 # -- 10. Motor KConfig Universal (qualquer configuração existente no KDE Plasma) ----------------
@@ -1101,6 +1672,9 @@ _DOMAIN_ALIASES = {
     'connectivity': 'connectivity', 'conectividade': 'connectivity', 'rede': 'connectivity', 'wifi': 'connectivity', 'bluetooth': 'connectivity', 'audio': 'connectivity',
     'shortcuts': 'shortcuts', 'atalhos': 'shortcuts', 'atalho': 'shortcuts',
     'kcm': 'kcm', 'modulos': 'kcm', 'systemsettings': 'kcm',
+    'notifications': 'notifications', 'notificacoes': 'notifications', 'notificacao': 'notifications', 'dnd': 'notifications',
+    'session': 'session', 'sessao': 'session', 'autostart': 'session', 'atividades': 'session',
+    'system': 'system', 'sistema': 'system', 'geral_sistema': 'system',
     'config': 'config', 'kconfig': 'config', 'avancado': 'config', 'geral': 'config',
 }
 
@@ -1123,7 +1697,7 @@ def kde_settings(
     if not dom:
         raise KDESettingsError(
             f'Domínio KDE desconhecido: "{domain}". Use appearance, display, night_light, power, '
-            'effects, panels, input, connectivity, shortcuts, kcm ou config.'
+            'effects, panels, input, connectivity, shortcuts, kcm, notifications, session, system ou config.'
         )
     if dom == 'appearance':
         return _domain_appearance(action, key=key, value=value, settings=settings)
@@ -1145,6 +1719,12 @@ def kde_settings(
         return _domain_shortcuts(action, target=target, key=key, value=value)
     if dom == 'kcm':
         return _domain_kcm(action, target=target, value=value)
+    if dom == 'notifications':
+        return _domain_notifications(action, key=key, value=value, settings=settings)
+    if dom == 'session':
+        return _domain_session(action, target=target, key=key, value=value)
+    if dom == 'system':
+        return _domain_system(action, target=target, key=key, value=value)
     return _domain_config(
         action, file=file, group=group, groups=groups, key=key, value=value, target=target, val_type=val_type,
     )

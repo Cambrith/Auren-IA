@@ -34,8 +34,10 @@ from minerva_voice.desktop_widgets import (
     desktop_widgets,
     wallpaper_music,
 )
+from minerva_voice.kde_menu import KDEMenuError, kde_menu
 from minerva_voice.kde_settings import KDESettingsError, kde_settings
 from minerva_voice.kwin_windows import KWinWindowError, kwin_windows
+from minerva_voice.zapzap_bridge import ZapZapError, whatsapp_zapzap
 
 # -- utilidades de texto ------------------------------------------------------------------
 
@@ -1968,14 +1970,18 @@ TOOL_DECLARATIONS = [
     {
         'name': 'kde_settings',
         'description': (
-            'Controle pleno sobre qualquer configuração do KDE Plasma 6 com recarga ao vivo via D-Bus e CLI oficial: '
-            'appearance (tema claro/escuro, esquema de cores, cor de destaque, cursor, ícones, wallpaper, fonte), '
-            'display (brilho de monitores, escala, resolução, taxa Hz, monitor principal, rotação, HDR, VRR), '
-            'night_light (Luz Noturna e temperatura K), power (perfil power-saver/balanced/performance, bateria, tempos de energia), '
-            'effects (efeitos KWin, velocidade de animação, foco, padding de tiling), panels (painéis/dock: altura, posição, auto-ocultar, flutuante, widgets), '
-            'input (layout teclado, velocidade mouse, rolagem natural, toque para clicar, clique único), '
-            'connectivity (saída de áudio/microfone, Wi-Fi, Bluetooth, Não Perturbe, bloqueio de tela), '
-            'shortcuts (listar/disparar atalhos globais), kcm (listar/abrir páginas das Configurações do Sistema) e '
+            'Controle pleno sobre qualquer configuração do KDE Plasma 6 (todos os 89 módulos do Meta+I) com recarga ao vivo via D-Bus e CLI oficial: '
+            'appearance (tema claro/escuro, esquema de cores, cor de destaque, decoração de janela, estilo de apps, cursor, ícones, wallpaper, splash, tema sonoro, fontes), '
+            'display (brilho de monitores, escala, resolução, taxa Hz, monitor principal, rotação, overscan, RGB range, HDR, VRR), '
+            'night_light (Luz Noturna, temperatura K, horários início/fim/transição), power (perfil power-saver/balanced/performance, bateria, tempos de energia), '
+            'effects (efeitos KWin, scripts/plugins KWin, regras de janela, bordas/cantos ativos, Alt+Tab, velocidade de animação, foco, padding de tiling), '
+            'panels (painéis/dock: altura, posição, auto-ocultar, flutuante, widgets), '
+            'input (layout teclado, repetição, NumLock, velocidade/canhoto/rolagem mouse, touchpad), '
+            'connectivity (saída/microfone padrão, mudo microfone, fluxos/volume por app, Wi-Fi, VPN/WireGuard, Bluetooth, proxy, KDE Connect, Não Perturbe, bloqueio de tela), '
+            'shortcuts (componentes, listar e disparar atalhos globais), kcm (listar/buscar/abrir qualquer uma das 89 páginas do System Settings), '
+            'notifications (posição, tempo, tela cheia e Não Perturbe), '
+            'session (autostart listar/adicionar/remover, restauração de sessão, atividades listar/trocar/criar, bloquear tela), '
+            'system (info do sistema, apps padrão, data/hora, região/idioma, Baloo, plugins KRunner, acessibilidade, impressoras) e '
             'config (motor universal kreadconfig6/kwriteconfig6 em qualquer arquivo ~/.config/*rc ou kdeglobals).'
         ),
         'parameters': {
@@ -1986,19 +1992,30 @@ TOOL_DECLARATIONS = [
                     'enum': [
                         'appearance', 'display', 'night_light', 'power',
                         'effects', 'panels', 'input', 'connectivity',
-                        'shortcuts', 'kcm', 'config',
+                        'shortcuts', 'kcm', 'notifications', 'session',
+                        'system', 'config',
                     ],
                     'description': 'Domínio de configuração do KDE Plasma',
                 },
                 'action': {
                     'type': 'STRING',
-                    'description': 'Ação no domínio: status, list, set, configure, enable, disable, toggle, brightness, set_profile, audio_status, set_audio_output, set_audio_input, wifi_on, wifi_off, wifi_connect, bluetooth_on, bluetooth_off, bluetooth_connect, dnd_on, dnd_off, dnd_toggle, trigger, open, list_configs, config_get, config_set, config_delete',
+                    'description': (
+                        'Ação no domínio: status, list, search, set, configure, enable, disable, toggle, brightness, set_profile, '
+                        'kwin_scripts_list, script_enable, script_disable, window_rules_list, '
+                        'audio_status, audio_streams, set_app_volume, mute_app, mute_mic, unmute_mic, set_audio_output, set_audio_input, '
+                        'wifi_on, wifi_off, wifi_connect, wifi_disconnect, vpn_list, vpn_up, vpn_down, proxy_status, proxy_set, kdeconnect_status, kdeconnect_ping, '
+                        'bluetooth_on, bluetooth_off, bluetooth_connect, dnd_on, dnd_off, dnd_toggle, components, trigger, open, '
+                        'autostart_list, autostart_add, autostart_remove, session_restore, activities_list, activity_switch, activity_create, lock_now, '
+                        'system_info, default_apps_status, set_default_browser, set_default_terminal, datetime_status, region_status, '
+                        'baloo_status, baloo_on, baloo_off, krunner_status, krunner_plugin, accessibility_status, accessibility_set, printers_status, '
+                        'list_configs, config_get, config_set, config_delete'
+                    ),
                 },
-                'target': {'type': 'STRING', 'description': 'Alvo opcional (monitor, efeito, painel, dispositivo Bluetooth/áudio, módulo KCM, nome do atalho ou filtro)'},
+                'target': {'type': 'STRING', 'description': 'Alvo opcional (monitor, efeito/script, painel, dispositivo Bluetooth/áudio/app, módulo KCM, nome do atalho, atividade ou filtro)'},
                 'key': {'type': 'STRING', 'description': 'Chave específica (ou componente no domínio shortcuts)'},
                 'value': {'type': 'STRING', 'description': 'Valor direto para a configuração ou brilho/perfil/dispositivo'},
-                'settings': {'type': 'STRING', 'description': 'JSON com múltiplos ajustes para o domínio (ex.: {"scale":1.25,"primary":true} ou {"color_scheme":"escuro"})'},
-                'file': {'type': 'STRING', 'description': 'Nome do arquivo em ~/.config para domain="config" (ex.: kwinrc, kdeglobals, plasma-org.kde.plasma.desktop-appletsrc)'},
+                'settings': {'type': 'STRING', 'description': 'JSON com múltiplos ajustes para o domínio (ex.: {"scale":1.25,"hz":144} ou {"color_scheme":"escuro"})'},
+                'file': {'type': 'STRING', 'description': 'Nome do arquivo em ~/.config para domain="config" (ex.: kwinrc, kdeglobals, plasmanotifyrc)'},
                 'group': {'type': 'STRING', 'description': 'Nome do grupo para domain="config" (ex.: NightColor)'},
                 'groups': {
                     'type': 'ARRAY',
@@ -2008,6 +2025,61 @@ TOOL_DECLARATIONS = [
                 'val_type': {'type': 'STRING', 'description': 'Tipo opcional do kwriteconfig6: bool, int, path'},
             },
             'required': ['domain'],
+        },
+    },
+    {
+        'name': 'kde_menu',
+        'description': (
+            'Acessa diretamente o Menu do KDE Plasma (tecla Meta / Kickoff), suas categorias em PT-BR '
+            '(incluindo as 10 personalizadas como Inteligência Artificial, Desenvolvimento, Jogos, etc.), '
+            'favoritos fixados, subações ([Desktop Action]) de qualquer aplicativo e KRunner.'
+        ),
+        'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+                'action': {
+                    'type': 'STRING',
+                    'enum': [
+                        'categories', 'list_category', 'search', 'favorites', 'actions',
+                        'launch', 'open_menu', 'toggle_menu', 'krunner', 'widget_explorer', 'activity_manager',
+                    ],
+                    'description': 'Ação no menu do KDE Plasma',
+                },
+                'category': {'type': 'STRING', 'description': 'Categoria do menu para list_category (ex.: "Inteligência Artificial", "Desenvolvimento")'},
+                'app': {'type': 'STRING', 'description': 'Aplicativo do menu para actions ou launch'},
+                'query': {'type': 'STRING', 'description': 'Termo de busca para search ou krunner'},
+                'desktop_action': {'type': 'STRING', 'description': 'Nome ou ID da subação [Desktop Action] para executar em launch'},
+            },
+            'required': ['action'],
+        },
+    },
+    {
+        'name': 'whatsapp_zapzap',
+        'description': (
+            'Integração oficial com o ZapZap / WhatsApp instalado no computador (sem precisar de mouse ou OCR). '
+            'Consulta status, contas ativas e contagem de não lidas (badge D-Bus), gerencia agenda local de contatos '
+            'e abre conversas com a mensagem já preenchida via esquema oficial Click-to-Chat (whatsapp://send?phone=...&text=...), '
+            'respeitando integralmente as diretrizes do WhatsApp/Meta. Suporta também envio via Cloud API oficial se configurada.'
+        ),
+        'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+                'action': {
+                    'type': 'STRING',
+                    'enum': [
+                        'status', 'accounts', 'contacts_list', 'contact_save', 'contact_delete',
+                        'open_app', 'open_chat', 'compose_message', 'send_message',
+                    ],
+                    'description': 'Ação no ZapZap / WhatsApp',
+                },
+                'contact': {'type': 'STRING', 'description': 'Nome ou apelido do contato na agenda local'},
+                'phone': {'type': 'STRING', 'description': 'Número de telefone com DDD (ex.: 11999998888 ou +5511999998888)'},
+                'message': {'type': 'STRING', 'description': 'Texto da mensagem para compor ou enviar (1 destinatário)'},
+                'name': {'type': 'STRING', 'description': 'Nome do contato para contact_save ou contact_delete'},
+                'aliases': {'type': 'STRING', 'description': 'Apelidos separados por vírgula para contact_save'},
+                'account': {'type': 'STRING', 'description': 'Conta opcional do ZapZap (ex.: "1" ou "2")'},
+            },
+            'required': ['action'],
         },
     },
     {
@@ -2126,6 +2198,24 @@ def run_tool(name: str, args: dict) -> str:
                 groups=args.get('groups'),
                 val_type=args.get('val_type'),
             )
+        if name == 'kde_menu':
+            return kde_menu(
+                str(args.get('action') or 'categories'),
+                category=str(args.get('category') or ''),
+                app=str(args.get('app') or ''),
+                query=str(args.get('query') or ''),
+                desktop_action=str(args.get('desktop_action') or ''),
+            )
+        if name == 'whatsapp_zapzap':
+            return whatsapp_zapzap(
+                str(args.get('action') or 'status'),
+                contact=str(args.get('contact') or ''),
+                phone=str(args.get('phone') or ''),
+                message=str(args.get('message') or ''),
+                name=str(args.get('name') or ''),
+                aliases=args.get('aliases'),
+                account=str(args.get('account') or ''),
+            )
         if name == 'lock_screen':
             return lock_screen()
         if name == 'get_datetime':
@@ -2133,7 +2223,7 @@ def run_tool(name: str, args: dict) -> str:
         if name == 'run_command':
             return run_command(str(args.get('command') or ''))
         return f'Ferramenta desconhecida: {name}'
-    except (ActionError, DesktopWidgetError, KWinWindowError, KDESettingsError) as exc:
+    except (ActionError, DesktopWidgetError, KWinWindowError, KDESettingsError, KDEMenuError, ZapZapError) as exc:
         return f'Erro: {exc}'
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return f'Erro: {type(exc).__name__}'
@@ -2156,5 +2246,5 @@ __all__ = [
     'run_tool', 'TOOL_DECLARATIONS', 'find_app', 'list_apps', 'app_inventory',
     'open_app', 'open_apps', 'close_app', 'close_apps', 'list_open_apps',
     'desktop_widgets', 'desktop_weather', 'wallpaper_music', 'ai_agents_status',
-    'kwin_windows', 'kde_settings', 'json_schema',
+    'kwin_windows', 'kde_settings', 'kde_menu', 'whatsapp_zapzap', 'json_schema',
 ]
