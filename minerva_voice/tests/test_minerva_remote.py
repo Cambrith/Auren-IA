@@ -106,9 +106,26 @@ def test_orb_js_and_inter_font_served(client: TestClient):
     orb = client.get('/minerva-remote/orb.js')
     assert orb.status_code == 200
     assert 'MinervaOrb' in orb.text
+    assert 'gl_FragColor' in orb.text
+    assert 'mat3(uModelView)' not in orb.text
+    assert 'fbm(' in orb.text
+    snd = client.get('/minerva-remote/sound.js')
+    assert snd.status_code == 200
+    assert 'MinervaSound' in snd.text
     font = client.get('/minerva-remote/fonts/Inter-Variable.ttf')
     assert font.status_code == 200
     assert len(font.content) > 100000
+
+
+def test_sessions_kind_filter(client: TestClient, isolated_devices: str):
+    headers = {'X-Minerva-Device-Token': isolated_devices}
+    with patch('minerva_voice.memory.list_voice_chats', return_value=[{'id': 'v1', 'is_voice': True}]) as mock_list:
+        r_v = client.get('/api/v1/voice/sessions?kind=voice&limit=20', headers=headers)
+        assert r_v.status_code == 200
+        mock_list.assert_called_with(limit=20, only_voice=False, kind='voice')
+        r_c = client.get('/api/v1/voice/sessions?kind=chat&limit=15', headers=headers)
+        assert r_c.status_code == 200
+        mock_list.assert_called_with(limit=15, only_voice=False, kind='chat')
 
 
 def test_minerva_service_actions_and_confirmations(client: TestClient, isolated_devices: str):

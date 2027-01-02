@@ -36,8 +36,10 @@
 
   <!-- Shell Principal (espelho de /voice) -->
   <div id="app-shell" class="voice-shell hidden">
-    <!-- Orbe real da Minerva em tela cheia (dim quando outra aba está ativa) -->
-    <canvas id="orb-canvas" class="orb-layer" aria-hidden="true"></canvas>
+    <!-- Minerva Resonance Core em tela cheia (WebGL + overlay 2D; dim nas outras abas) -->
+    <div id="orb-stage" class="orb-layer" aria-hidden="true">
+      <canvas id="orb-canvas" class="orb-gl-canvas" aria-hidden="true"></canvas>
+    </div>
 
     <!-- Cabeçalho minimalista -->
     <header class="topbar">
@@ -60,25 +62,32 @@
 
     <!-- Painéis das abas secundárias -->
     <main id="panel-stage" class="panel-stage hidden">
-      <!-- CONVERSAS -->
+      <!-- CONVERSAS (estilo ChatGPT: limpo, agrupado por data, filtro Todas | Voz | Chat) -->
       <section id="panel-sessions" class="panel hidden" role="tabpanel" aria-label="Conversas">
-        <div class="panel-head">
-          <h2>Conversas</h2>
-          <div class="head-actions">
-            <button id="sessions-refresh-btn" class="btn-ghost" type="button">Atualizar</button>
+        <div id="sessions-list-view">
+          <div class="panel-head">
+            <h2>Conversas</h2>
             <button id="sessions-new-btn" class="btn-outline" type="button">Nova</button>
           </div>
+          <div class="seg-bar" role="tablist" aria-label="Origem das conversas">
+            <button class="seg active" data-sess-kind="all" type="button">Todas</button>
+            <button class="seg" data-sess-kind="voice" type="button">Voz</button>
+            <button class="seg" data-sess-kind="chat" type="button">Chat</button>
+          </div>
+          <input id="sessions-search-input" class="field mt-8" type="search" placeholder="Buscar conversas…" />
+          <div id="sessions-list" class="session-groups mt-12"></div>
         </div>
-        <div id="sessions-list" class="flat-list"></div>
 
         <div id="session-detail" class="detail-view hidden">
-          <div class="panel-head sub-head-bar">
-            <h3 id="session-detail-title">Conversa</h3>
-            <div class="head-actions">
-              <button id="session-back-btn" class="btn-ghost" type="button">Fechar</button>
-              <button id="session-resume-btn" class="btn-outline accent" type="button">Retomar por voz</button>
-            </div>
+          <div class="panel-head">
+            <button id="session-back-btn" class="btn-ghost" type="button">
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8l4.5 4.5"/></svg>
+              Conversas
+            </button>
+            <button id="session-resume-btn" class="btn-outline accent" type="button">Retomar por voz</button>
           </div>
+          <h3 id="session-detail-title" class="detail-title">Conversa</h3>
+          <p id="session-detail-meta" class="meta-line"></p>
           <div id="session-turns" class="turns-list"></div>
         </div>
       </section>
@@ -319,6 +328,10 @@
             <label class="cfg-row">
               <span>Segurar botão para falar (PTT)</span>
               <input id="cfg-ptt" type="checkbox" class="check" />
+            </label>
+            <label class="cfg-row">
+              <span>Sons da interface</span>
+              <input id="cfg-sfx" type="checkbox" class="check" checked />
             </label>
           </div>
           <p id="cfg-status" class="meta-line mt-8"></p>

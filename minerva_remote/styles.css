@@ -114,6 +114,13 @@ button { cursor: pointer; }
   transition: opacity 0.35s ease, transform 0.35s ease;
   pointer-events: none;
 }
+.orb-gl-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
 .orb-layer.dim {
   opacity: 0.2;
   transform: scale(0.88);
@@ -230,8 +237,10 @@ button { cursor: pointer; }
   overflow-y: auto;
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
   z-index: 15;
 }
+.panel-stage::-webkit-scrollbar { display: none; }
 .panel {
   max-width: 560px;
   margin: 0 auto;
@@ -407,9 +416,60 @@ button { cursor: pointer; }
 .turns-list {
   display: flex;
   flex-direction: column;
+  gap: 12px;
+  padding-top: 8px;
+}
+
+/* Conversas estilo ChatGPT (agrupamento limpo, 1 linha sem poluição) */
+.session-groups { display: flex; flex-direction: column; gap: 18px; }
+.session-group { display: flex; flex-direction: column; gap: 2px; }
+.group-label {
+  padding: 0 12px 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #64748b;
+  letter-spacing: 0.01em;
+}
+.session-row {
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text);
+  display: flex;
+  align-items: center;
   gap: 10px;
-  max-height: 320px;
-  overflow-y: auto;
+  text-align: left;
+  transition: background-color 0.12s ease;
+}
+.session-row:active, .session-row.active {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-strong);
+}
+.session-ic {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: rgba(56, 189, 248, 0.82);
+}
+.session-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  mask-image: linear-gradient(90deg, #000 88%, transparent);
+  -webkit-mask-image: linear-gradient(90deg, #000 88%, transparent);
+}
+.detail-title {
+  margin: 4px 0 4px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-strong);
+  word-break: break-word;
 }
 
 /* Telemetria e controle */
@@ -619,7 +679,12 @@ button { cursor: pointer; }
   display: flex;
   flex-direction: column;
   gap: 10px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.25) transparent;
 }
+.transcript-card::-webkit-scrollbar { width: 4px; }
+.transcript-card::-webkit-scrollbar-track { background: transparent; }
+.transcript-card::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.25); border-radius: 999px; }
 .msg { display: flex; flex-direction: column; gap: 2px; text-align: left; }
 .msg-user { padding-bottom: 8px; border-bottom: 1px solid rgba(148, 163, 184, 0.1); }
 .msg-assistant { padding-left: 10px; border-left: 2px solid rgba(56, 189, 248, 0.45); }

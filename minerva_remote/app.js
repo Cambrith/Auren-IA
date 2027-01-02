@@ -1,9 +1,11 @@
-/* Minerva (/minerva-remote/) — cliente PWA fiel a /voice + JarvisOrb real. */
+/* Minerva (/minerva-remote/) — cliente PWA fiel a /voice + Minerva Resonance Core WebGL. */
 import { MinervaOrb } from '/minerva-remote/orb.js';
+import { MinervaSound } from '/minerva-remote/sound.js';
 
 const TOKEN_KEY = 'minerva_remote_token';
 const AUDIO_MODE_KEY = 'minerva_remote_audio_mode';
 const PTT_KEY = 'minerva_remote_ptt';
+const SFX_KEY = 'minerva_remote_sfx';
 const IN_RATE = 16000;
 const OUT_RATE = 24000;
 
@@ -24,6 +26,8 @@ const STATE_LABELS = {
 let token = '';
 let audioMode = localStorage.getItem(AUDIO_MODE_KEY) || 'remote';
 let pttMode = localStorage.getItem(PTT_KEY) === '1';
+let sfxEnabled = localStorage.getItem(SFX_KEY) !== '0';
+const sfx = new MinervaSound(sfxEnabled);
 let currentTab = 'orb';
 let ws = null;
 let wsConnected = false;
@@ -37,6 +41,8 @@ let partialText = '';
 let toolSteps = [];
 let agentLogs = [];
 let activeChatId = '';
+let sessionKind = 'all';
+let sessionsCache = [];
 let selectedWaAcc = 'all';
 let screenVisible = false;
 let screenAutoTimer = null;
@@ -376,11 +382,13 @@ function handleEvent(ev) {
       renderTranscript();
       renderLogs();
       break;
-    case 'state':
+    case 'state': {
+      const prevState = voiceState;
       voiceState = ev.state || 'idle';
       micOpen = !!ev.mic;
       if (voiceState === 'tool_call' && ev.detail) {
         toolSteps = [...toolSteps.filter((x) => x !== ev.detail), ev.detail].slice(-6);
+        if (prevState !== 'tool_call') sfx.playTool();
       } else if (voiceState === 'listening' || voiceState === 'standby') {
         toolSteps = [];
       }
@@ -392,12 +400,15 @@ function handleEvent(ev) {
       renderState(ev.detail || '');
       renderSteps();
       break;
+    }
     case 'wake':
       partialText = '';
       toolSteps = [];
       setError('');
       voiceState = 'listening';
       orb.setState('listening');
+      orb.pulse(0.95);
+      sfx.playWake();
       renderState();
       renderSteps();
       renderTranscript();
@@ -408,6 +419,7 @@ function handleEvent(ev) {
       toolSteps = [];
       voiceState = 'standby';
       orb.setState('standby');
+      sfx.playSleep();
       renderState();
       renderSteps();
       renderTranscript();
@@ -824,53 +836,111 @@ async function loadCatalog(q = '') {
   } catch (e) { toast(e.message); }
 }
 
-// -- Conversas & Memória -----------------------------------------------------------------
+// -- Conversas (estilo ChatGPT: agrupamento temporal + filtro Todas | Voz | Chat) -------
 
-async function loadSessions() {
+function groupSessionsByDate(items) {
+  const now = new Date();
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000;
+  const startYesterday = startToday - 86400;
+  const start7d = startToday - 6 * 86400;
+  const startMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime() / 1000;
+  const buckets = [
+    ['Hoje', []],
+    ['Ontem', []],
+    ['Últimos 7 dias', []],
+    ['Este mês', []],
+    ['Anteriores', []],
+  ];
+  for (const s of items) {
+    const ts = s.updated_at || 0;
+    if (ts >= startToday) buckets[0][1].push(s);
+    else if (ts >= startYesterday) buckets[1][1].push(s);
+    else if (ts >= start7d) buckets[2][1].push(s);
+    else if (ts >= startMonth) buckets[3][1].push(s);
+    else buckets[4][1].push(s);
+  }
+  return buckets.filter(([, arr]) => arr.length > 0);
+}
+
+function renderSessionsList() {
   const list = $('sessions-list');
-  try {
-    const res = await apiFetch('/api/v1/voice/sessions?limit=30');
-    const data = await res.json();
-    const sessions = data.sessions || [];
-    list.innerHTML = '';
-    if (!sessions.length) {
-      list.innerHTML = '<p class="meta-line">Nenhuma conversa salva ainda.</p>';
-      return;
-    }
-    sessions.forEach((s) => {
-      const row = document.createElement('div');
-      row.className = 'list-row';
-      const main = document.createElement('button');
-      main.className = 'list-main';
-      main.type = 'button';
-      const title = document.createElement('span');
-      title.className = 'list-title';
-      if (s.is_voice) {
-        const tag = document.createElement('span');
-        tag.className = 'tag';
-        tag.textContent = 'Voz';
-        title.appendChild(tag);
+  const q = ($('sessions-search-input')?.value || '').trim().toLowerCase();
+  const filtered = q
+    ? sessionsCache.filter((s) => (s.title || '').toLowerCase().includes(q))
+    : sessionsCache;
+
+  list.innerHTML = '';
+  const groups = groupSessionsByDate(filtered);
+  if (!groups.length) {
+    const msg = q
+      ? 'Nenhuma conversa encontrada.'
+      : sessionKind === 'voice'
+        ? 'Nenhuma conversa da Minerva Voz.'
+        : sessionKind === 'chat'
+          ? 'Nenhuma conversa do Minerva Chat.'
+          : 'Nenhuma conversa salva ainda.';
+    list.innerHTML = `<p class="meta-line" style="padding: 16px 12px;">${msg}</p>`;
+    return;
+  }
+
+  for (const [label, items] of groups) {
+    const groupEl = document.createElement('div');
+    groupEl.className = 'session-group';
+    const head = document.createElement('div');
+    head.className = 'group-label';
+    head.textContent = label;
+    groupEl.appendChild(head);
+
+    for (const s of items) {
+      const btn = document.createElement('button');
+      btn.className = `session-row${s.id === activeChatId ? ' active' : ''}`;
+      btn.type = 'button';
+      if (s.is_voice && sessionKind !== 'voice') {
+        const ic = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        ic.setAttribute('viewBox', '0 0 16 16');
+        ic.setAttribute('fill', 'none');
+        ic.setAttribute('stroke', 'currentColor');
+        ic.setAttribute('stroke-width', '1.6');
+        ic.setAttribute('stroke-linecap', 'round');
+        ic.setAttribute('stroke-linejoin', 'round');
+        ic.setAttribute('class', 'session-ic');
+        ic.innerHTML = '<rect x="5.75" y="2" width="4.5" height="7.5" rx="2.25"/><path d="M3.5 7.75a4.5 4.5 0 0 0 9 0M8 12.25V14"/>';
+        btn.appendChild(ic);
       }
-      title.appendChild(document.createTextNode(s.title || s.id));
-      const meta = document.createElement('span');
-      meta.className = 'list-meta';
-      meta.textContent = `${s.msg_count ?? 0} falas · ${fmtDate(s.updated_at)}`;
-      main.append(title, meta);
-      main.addEventListener('click', () => openSession(s.id, s.title || s.id));
-      row.appendChild(main);
-      list.appendChild(row);
-    });
-  } catch {
-    list.innerHTML = '<p class="meta-line">Não foi possível carregar as conversas.</p>';
+      const title = document.createElement('span');
+      title.className = 'session-title';
+      title.textContent = s.title || 'Sem título';
+      btn.appendChild(title);
+      btn.addEventListener('click', () => openSession(s));
+      groupEl.appendChild(btn);
+    }
+    list.appendChild(groupEl);
   }
 }
 
-async function openSession(chatId, title) {
-  activeChatId = chatId;
+async function loadSessions(kind = sessionKind) {
+  sessionKind = kind;
+  document.querySelectorAll('[data-sess-kind]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.sessKind === sessionKind);
+  });
   try {
-    const res = await apiFetch(`/api/v1/voice/sessions/${encodeURIComponent(chatId)}`);
+    const res = await apiFetch(`/api/v1/voice/sessions?limit=80&kind=${encodeURIComponent(sessionKind)}`);
     const data = await res.json();
-    $('session-detail-title').textContent = title;
+    sessionsCache = data.sessions || [];
+    renderSessionsList();
+  } catch {
+    $('sessions-list').innerHTML = '<p class="meta-line" style="padding: 16px 12px;">Não foi possível carregar as conversas.</p>';
+  }
+}
+
+async function openSession(sess) {
+  activeChatId = sess.id;
+  try {
+    const res = await apiFetch(`/api/v1/voice/sessions/${encodeURIComponent(sess.id)}`);
+    const data = await res.json();
+    $('session-detail-title').textContent = sess.title || 'Sem título';
+    const srcLabel = sess.is_voice ? 'Minerva Voz' : 'Minerva Chat';
+    $('session-detail-meta').textContent = `${srcLabel} · ${sess.msg_count ?? 0} falas · ${fmtDate(sess.updated_at)}`;
     const box = $('session-turns');
     box.innerHTML = '';
     (data.turns || []).forEach((turn) => {
@@ -885,6 +955,7 @@ async function openSession(chatId, title) {
       div.append(sp, p);
       box.appendChild(div);
     });
+    $('sessions-list-view').classList.add('hidden');
     $('session-detail').classList.remove('hidden');
   } catch {}
 }
@@ -949,6 +1020,7 @@ async function loadMemory(q = '') {
 async function loadSettings() {
   updateInstallUi();
   $('cfg-ptt').checked = pttMode;
+  $('cfg-sfx').checked = sfxEnabled;
   try {
     const wRes = await apiFetch('/minerva-remote/api/whoami');
     const w = await wRes.json();
@@ -1042,17 +1114,39 @@ function bindEvents() {
     }
   });
 
-  // Orbe / Microfone
+  // Orbe / Microfone + parallax interativo
   const toggleMic = () => {
+    orb.pulse(1.0);
     if (audioMode === 'local') {
       vibrate();
+      sfx.playTap();
       sendCmd({ cmd: 'toggle' });
       return;
     }
-    if (micStreaming) stopMicCapture();
-    else startMicCapture();
+    if (micStreaming) {
+      sfx.playSleep();
+      stopMicCapture();
+    } else {
+      sfx.playWake();
+      startMicCapture();
+    }
   };
-  $('orb-hit-area').addEventListener('click', () => { if (!pttMode) toggleMic(); });
+  const hitArea = $('orb-hit-area');
+  hitArea.addEventListener('click', () => { if (!pttMode) toggleMic(); });
+  hitArea.addEventListener('pointermove', (e) => {
+    const r = hitArea.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    const nx = ((e.clientX - r.left) / r.width) * 2 - 1;
+    const ny = ((e.clientY - r.top) / r.height) * 2 - 1;
+    orb.setPointer(nx, ny);
+  });
+  hitArea.addEventListener('pointerleave', () => orb.setPointer(0, 0));
+  window.addEventListener('pointermove', (e) => {
+    if (currentTab !== 'orb') return;
+    const nx = (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
+    const ny = (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
+    orb.setPointer(nx * 0.7, ny * 0.7);
+  }, { passive: true });
   const micBtn = $('mic-btn');
   micBtn.addEventListener('click', () => { if (!pttMode) toggleMic(); });
   micBtn.addEventListener('pointerdown', () => { if (pttMode && audioMode === 'remote') startMicCapture(); });
@@ -1089,7 +1183,13 @@ function bindEvents() {
   });
 
   // Conversas
-  $('sessions-refresh-btn').addEventListener('click', loadSessions);
+  document.querySelectorAll('[data-sess-kind]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      vibrate(8);
+      loadSessions(btn.dataset.sessKind);
+    });
+  });
+  $('sessions-search-input').addEventListener('input', renderSessionsList);
   $('sessions-new-btn').addEventListener('click', async () => {
     await apiFetch('/api/v1/voice/sessions/new', { method: 'POST' });
     transcript = [];
@@ -1097,7 +1197,11 @@ function bindEvents() {
     toast('Nova conversa iniciada.');
     switchTab('orb');
   });
-  $('session-back-btn').addEventListener('click', () => $('session-detail').classList.add('hidden'));
+  $('session-back-btn').addEventListener('click', () => {
+    $('session-detail').classList.add('hidden');
+    $('sessions-list-view').classList.remove('hidden');
+    renderSessionsList();
+  });
   $('session-resume-btn').addEventListener('click', () => {
     if (!activeChatId) return;
     sendCmd({ cmd: 'set_chat', chat_id: activeChatId });
@@ -1300,6 +1404,12 @@ function bindEvents() {
     pttMode = e.target.checked;
     localStorage.setItem(PTT_KEY, pttMode ? '1' : '0');
     if (pttMode && micStreaming) stopMicCapture();
+  });
+  $('cfg-sfx').addEventListener('change', (e) => {
+    sfxEnabled = e.target.checked;
+    localStorage.setItem(SFX_KEY, sfxEnabled ? '1' : '0');
+    sfx.setEnabled(sfxEnabled);
+    if (sfxEnabled) sfx.playTap();
   });
   $('cfg-save-btn').addEventListener('click', async () => {
     try {

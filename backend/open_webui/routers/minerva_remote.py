@@ -183,6 +183,14 @@ async def serve_orb_js():
     return FileResponse(path, media_type='application/javascript; charset=utf-8', headers={'Cache-Control': 'no-cache'})
 
 
+@router.get('/sound.js')
+async def serve_sound_js():
+    path = STATIC_DIR / 'sound.js'
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail='sound.js não encontrado')
+    return FileResponse(path, media_type='application/javascript; charset=utf-8', headers={'Cache-Control': 'no-cache'})
+
+
 @router.get('/fonts/Inter-Variable.ttf')
 async def serve_inter_font():
     path = REPO_ROOT / 'static' / 'assets' / 'fonts' / 'Inter-Variable.ttf'

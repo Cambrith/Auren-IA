@@ -371,6 +371,14 @@ class ChatTitleIdResponse(BaseModel):
     active: bool = False
     pending_approval: bool = False
     archived: bool = False
+    is_voice: bool = False
+
+
+def _is_voice_meta(meta: Any) -> bool:
+    if not isinstance(meta, dict):
+        return False
+    tags = meta.get('tags') or []
+    return meta.get('source') == 'minerva_voice' or (isinstance(tags, list) and 'minerva-voz' in tags)
 
 
 class SharedChatResponse(BaseModel):
@@ -1732,7 +1740,7 @@ class ChatTable:
     ) -> list[ChatTitleIdResponse]:
         async with get_async_db_context(db) as session:
             stmt = select(
-                Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at, Chat.archived
+                Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at, Chat.archived, Chat.meta
             ).filter_by(user_id=user_id)
             stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
 
@@ -1766,6 +1774,7 @@ class ChatTable:
                         'created_at': chat[3],
                         'last_read_at': chat[4],
                         'archived': bool(chat[5]),
+                        'is_voice': _is_voice_meta(chat[6]),
                     }
                 )
                 for chat in all_chats
@@ -2223,7 +2232,9 @@ class ChatTable:
         self, user_id: str, db: AsyncSession | None = None
     ) -> list[ChatTitleIdResponse]:
         async with get_async_db_context(db) as session:
-            stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at).filter_by(
+            stmt = select(
+                Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at, Chat.meta
+            ).filter_by(
                 user_id=user_id, pinned=True, archived=False
             )
             stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
@@ -2237,6 +2248,7 @@ class ChatTable:
                         'updated_at': chat[2],
                         'created_at': chat[3],
                         'last_read_at': chat[4],
+                        'is_voice': _is_voice_meta(chat[5]),
                     }
                 )
                 for chat in all_chats

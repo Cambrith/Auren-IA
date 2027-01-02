@@ -391,11 +391,18 @@ async def voice_status(_auth=Depends(_auth_user_or_device)):
 
 @router.get('/sessions')
 async def voice_sessions(
-    limit: int = Query(30, ge=1, le=100),
+    limit: int = Query(50, ge=1, le=100),
     only_voice: bool = Query(False),
+    kind: str = Query('all'),
     _auth=Depends(_auth_user_or_device),
 ):
-    return {'sessions': await asyncio.to_thread(minerva_mem.list_voice_chats, limit=limit, only_voice=only_voice)}
+    sessions = await asyncio.to_thread(
+        minerva_mem.list_voice_chats,
+        limit=limit,
+        only_voice=only_voice,
+        kind=kind,
+    )
+    return {'sessions': sessions}
 
 
 @router.get('/sessions/{chat_id}')

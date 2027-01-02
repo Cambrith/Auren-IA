@@ -104,6 +104,7 @@
 	export let archived = false;
 	export let active = false;
 	export let pendingApproval = false;
+	export let isVoice = false;
 
 	export let selected = false;
 	export let shiftKey = false;
@@ -188,19 +189,15 @@
 		($pendingChatRequest && $pendingChatRequest.id === $page.params.id
 			? id === $page.params.id
 			: (id === $chatId && !$selectedFolder) || id === $activeChatTabId);
-	$: chatItemClass = ` w-full flex justify-between rounded-xl px-2 py-1.5 ${
+	$: chatItemClass = ` w-full flex justify-between rounded-lg px-2.5 py-[7px] text-[13.5px] leading-5 ${
 		current || confirmEdit
-			? ($settings?.highContrastMode ?? false)
-				? 'bg-base-1000/[0.035] dark:bg-base-0/[0.06] selected'
-				: 'bg-base-1000/[0.035] dark:bg-base-0/[0.045] selected'
+			? 'bg-black/[0.06] dark:bg-white/[0.08] text-base-900 dark:text-base-50 selected'
 			: selected || multiSelected
-				? ($settings?.highContrastMode ?? false)
-					? 'bg-base-1000/[0.035] dark:bg-base-0/[0.055] selected'
-					: 'bg-base-1000/[0.035] dark:bg-base-0/[0.045] selected'
+				? 'bg-black/[0.045] dark:bg-white/[0.065] selected'
 				: $mobile
 					? ''
-					: ' hover:bg-base-100 dark:hover:bg-base-900 group-hover:bg-base-100 dark:group-hover:bg-base-900'
-	}  whitespace-nowrap text-ellipsis transition`;
+					: 'text-base-700 dark:text-base-300 hover:bg-black/[0.035] dark:hover:bg-white/[0.045] group-hover:bg-black/[0.035] dark:group-hover:bg-white/[0.045]'
+	} whitespace-nowrap text-ellipsis transition-colors duration-100`;
 
 	const selectChatHandler = (event?: MouseEvent) => {
 		openPreview = false;
@@ -623,7 +620,7 @@
 </script>
 
 {#snippet chatItemContent()}
-	{#if pendingApproval || active || unread}
+	{#if pendingApproval || active}
 		<div class="shrink-0 self-center pr-2">
 			<div class="size-3 flex items-center justify-center">
 				{#if pendingApproval}
@@ -633,23 +630,27 @@
 						aria-label={$i18n.t('Waiting for approval')}
 						title={$i18n.t('Waiting for approval')}
 					></div>
-				{:else if active}
-					<Spinner className="size-3" />
 				{:else}
-					<div class="size-1.5 bg-sky-500 rounded-full"></div>
+					<Spinner className="size-3" />
 				{/if}
 			</div>
 		</div>
+	{:else if isVoice}
+		<span class="shrink-0 self-center mr-2 text-sky-400/75" title="Minerva Voz" aria-label="Minerva Voz">
+			<svg viewBox="0 0 16 16" class="size-[13px]" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+				<rect x="5.75" y="2" width="4.5" height="7.5" rx="2.25" />
+				<path d="M3.5 7.75a4.5 4.5 0 0 0 9 0M8 12.25V14" />
+			</svg>
+		</span>
 	{/if}
 
 	<div class="flex self-center flex-1 w-full min-w-0">
 		<div
 			dir="auto"
-			class="text-left self-center overflow-hidden w-full h-5 truncate {unread
-				? 'font-normal text-base-800 dark:text-base-200'
-				: ''} {($mobile || showInlineActions) && (!readonly || canRename) && !selecting
-				? 'pr-12'
+			class="text-left self-center overflow-hidden w-full h-5 whitespace-nowrap {showInlineActions && (!readonly || canRename) && !selecting
+				? 'pr-8'
 				: ''}"
+			style="mask-image: linear-gradient(90deg, #000 88%, transparent); -webkit-mask-image: linear-gradient(90deg, #000 88%, transparent);"
 		>
 			{title}
 		</div>
@@ -661,16 +662,6 @@
 				.locale(getDayjsLocale($i18n.language))
 				.fromNow()}
 		</span>
-	{/if}
-
-	<!-- Time ago indicator -->
-	{#if (updatedAt ?? createdAt) && !showInlineActions && !($mobile && (!readonly || canRename))}
-		<div
-			class="shrink-0 self-center text-[0.625rem] text-base-400 dark:text-base-500 pl-2"
-			aria-hidden="true"
-		>
-			{formatTimeAgo((updatedAt ?? createdAt) as number)}
-		</div>
 	{/if}
 {/snippet}
 

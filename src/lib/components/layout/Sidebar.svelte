@@ -385,6 +385,31 @@
 	let showFolders = false;
 	let showSharedFolders = false;
 	let showChatsMenu = false;
+	type ChatSourceFilter = 'all' | 'chat' | 'voice';
+	let chatSourceFilter: ChatSourceFilter =
+		(typeof localStorage !== 'undefined' &&
+			(['all', 'chat', 'voice'].includes(localStorage.getItem('minerva.sidebarChatFilter') || '')
+				? (localStorage.getItem('minerva.sidebarChatFilter') as ChatSourceFilter)
+				: 'all')) ||
+		'all';
+	const setChatSourceFilter = (mode: ChatSourceFilter) => {
+		chatSourceFilter = mode;
+		try {
+			localStorage.setItem('minerva.sidebarChatFilter', mode);
+		} catch {}
+	};
+	$: filteredChats = ($chats ?? []).filter((chat) => {
+		const isV = chat?.is_voice === true;
+		if (chatSourceFilter === 'voice') return isV;
+		if (chatSourceFilter === 'chat') return !isV;
+		return true;
+	});
+	$: filteredPinnedChats = ($pinnedChats ?? []).filter((chat) => {
+		const isV = chat?.is_voice === true;
+		if (chatSourceFilter === 'voice') return isV;
+		if (chatSourceFilter === 'chat') return !isV;
+		return true;
+	});
 	$: chatListMenus = [
 		{
 			label: $i18n.t('Status'),
@@ -2172,7 +2197,34 @@
 							</Dropdown>
 						</svelte:fragment>
 
-						{#if $pinnedChats.length > 0}
+						<div class="px-2 pt-1 pb-1.5">
+							<div
+								class="grid grid-cols-3 gap-0.5 rounded-lg bg-black/[0.04] dark:bg-white/[0.04] p-0.5"
+								role="tablist"
+								aria-label="Filtrar conversas"
+							>
+								{#each [
+									{ id: 'all', label: 'Todas' },
+									{ id: 'chat', label: 'Chat' },
+									{ id: 'voice', label: 'Voz' }
+								] as opt}
+									<button
+										type="button"
+										role="tab"
+										aria-selected={chatSourceFilter === opt.id}
+										class="h-[26px] rounded-md text-[11.5px] font-medium transition-colors {chatSourceFilter ===
+										opt.id
+											? 'bg-base-0 dark:bg-white/[0.10] text-base-900 dark:text-base-50 shadow-[0_1px_2px_rgba(0,0,0,0.18)]'
+											: 'text-base-500 hover:text-base-800 dark:hover:text-base-200'}"
+										on:click={() => setChatSourceFilter(opt.id as ChatSourceFilter)}
+									>
+										{opt.label}
+									</button>
+								{/each}
+							</div>
+						</div>
+
+						{#if filteredPinnedChats.length > 0}
 							<div class="mb-1">
 								<div class="flex flex-col space-y-1 rounded-xl">
 									<Folder
@@ -2242,7 +2294,7 @@
 											class="ml-3 pl-1 mt-[0.0625rem] flex flex-col overflow-y-auto scrollbar-hidden border-s border-base-100 dark:border-base-900 text-base-700 dark:text-base-300"
 											role="list"
 										>
-											{#each $pinnedChats as chat, idx (`pinned-chat-${chat?.id ?? idx}`)}
+											{#each filteredPinnedChats as chat, idx (`pinned-chat-${chat?.id ?? idx}`)}
 												<div role="listitem">
 													<ChatItem
 														className=""
@@ -2253,6 +2305,7 @@
 														lastReadAt={chat.last_read_at}
 														active={chat.active ?? false}
 														pendingApproval={chat.pending_approval ?? false}
+														isVoice={chat.is_voice === true}
 														{shiftKey}
 														selected={selectedChatId === chat.id}
 														on:select={() => {
@@ -2281,14 +2334,23 @@
 						<div class=" flex-1 flex flex-col overflow-y-auto scrollbar-none">
 							<div class="pt-1.5">
 								{#if $chats}
+									{#if filteredChats.length === 0}
+										<div class="px-3 py-6 text-center text-xs text-base-500">
+											{chatSourceFilter === 'voice'
+												? 'Nenhuma conversa por voz carregada.'
+												: chatSourceFilter === 'chat'
+													? 'Nenhuma conversa de chat carregada.'
+													: 'Nenhuma conversa ainda.'}
+										</div>
+									{:else}
 									<div role="list">
-										{#each $chats as chat, idx (`chat-${chat?.id ?? idx}`)}
+										{#each filteredChats as chat, idx (`chat-${chat?.id ?? idx}`)}
 											<div role="listitem">
-												{#if idx === 0 || (idx > 0 && chat.time_range !== $chats[idx - 1].time_range)}
+												{#if idx === 0 || (idx > 0 && chat.time_range !== filteredChats[idx - 1].time_range)}
 													<h3
-														class="w-full pl-2.5 text-xs text-base-500 dark:text-base-500 font-normal {idx ===
+														class="w-full px-2.5 text-[11.5px] text-base-400/80 dark:text-base-500 font-medium {idx ===
 														0
-															? ''
+															? 'pt-1'
 															: 'pt-4'} pb-1"
 													>
 														{$i18n.t(chat.time_range)}
@@ -2323,6 +2385,7 @@
 													archived={chat.archived === true}
 													active={chat.active ?? false}
 													pendingApproval={chat.pending_approval ?? false}
+													isVoice={chat.is_voice === true}
 													{shiftKey}
 													selected={selectedChatId === chat.id}
 													on:select={() => {
@@ -2343,6 +2406,7 @@
 											</div>
 										{/each}
 									</div>
+									{/if}
 
 									{#if chatListReady && !allChatsLoaded}
 										<Loader

@@ -774,10 +774,16 @@ def sync_turn_to_webui_chat(
     return {'chat_id': cid, 'title': final_title, 'synced': True, 'turns_count': len(turns)}
 
 
-def list_voice_chats(*, limit: int = 30, only_voice: bool = False) -> list[dict[str, Any]]:
+def list_voice_chats(*, limit: int = 50, only_voice: bool = False, kind: str = 'all') -> list[dict[str, Any]]:
     if not AUREN_DB.is_file():
         return []
-    lim = max(1, min(100, int(limit or 30)))
+    lim = max(1, min(100, int(limit or 50)))
+    mode = (kind or 'all').strip().lower()
+    if only_voice:
+        mode = 'voice'
+    if mode not in ('all', 'voice', 'chat'):
+        mode = 'all'
+    fetch_lim = lim * 3 if mode != 'all' else lim
     con = sqlite3.connect(f'file:{AUREN_DB}?mode=ro', uri=True, timeout=2.0)
     try:
         rows = con.execute(
@@ -785,7 +791,7 @@ def list_voice_chats(*, limit: int = 30, only_voice: bool = False) -> list[dict[
             '(SELECT COUNT(*) FROM chat_message m WHERE m.chat_id = c.id) AS msg_count '
             'FROM chat c WHERE c.archived = 0 OR c.archived IS NULL '
             'ORDER BY c.updated_at DESC LIMIT ?',
-            (lim * 2 if only_voice else lim,),
+            (fetch_lim,),
         ).fetchall()
     finally:
         con.close()
@@ -797,7 +803,9 @@ def list_voice_chats(*, limit: int = 30, only_voice: bool = False) -> list[dict[
             meta = {}
         tags = meta.get('tags') or []
         is_voice = (meta.get('source') == 'minerva_voice') or ('minerva-voz' in tags)
-        if only_voice and not is_voice:
+        if mode == 'voice' and not is_voice:
+            continue
+        if mode == 'chat' and is_voice:
             continue
         out.append({
             'id': str(cid),
@@ -806,6 +814,7 @@ def list_voice_chats(*, limit: int = 30, only_voice: bool = False) -> list[dict[
             'created_at': int(created_at or 0),
             'msg_count': int(msg_count or 0),
             'is_voice': is_voice,
+            'source': 'voice' if is_voice else 'chat',
         })
         if len(out) >= lim:
             break
