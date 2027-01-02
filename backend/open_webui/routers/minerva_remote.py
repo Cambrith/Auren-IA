@@ -75,19 +75,19 @@ MANIFEST: dict[str, Any] = {
     'categories': ['productivity', 'utilities'],
     'icons': [
         {
-            'src': '/minerva-remote/icons/icon-192.png?v=2',
+            'src': '/minerva-remote/icons/icon-192.png?v=3',
             'sizes': '192x192',
             'type': 'image/png',
             'purpose': 'any',
         },
         {
-            'src': '/minerva-remote/icons/icon-512.png?v=2',
+            'src': '/minerva-remote/icons/icon-512.png?v=3',
             'sizes': '512x512',
             'type': 'image/png',
             'purpose': 'any',
         },
         {
-            'src': '/minerva-remote/icons/icon-maskable-512.png?v=2',
+            'src': '/minerva-remote/icons/icon-maskable-512.png?v=3',
             'sizes': '512x512',
             'type': 'image/png',
             'purpose': 'maskable',
@@ -98,19 +98,19 @@ MANIFEST: dict[str, Any] = {
             'name': 'Orbe',
             'short_name': 'Orbe',
             'url': '/minerva-remote/#orb',
-            'icons': [{'src': '/minerva-remote/icons/icon-192.png?v=2', 'sizes': '192x192'}],
+            'icons': [{'src': '/minerva-remote/icons/icon-192.png?v=3', 'sizes': '192x192'}],
         },
         {
             'name': 'Controle',
             'short_name': 'Controle',
             'url': '/minerva-remote/#control',
-            'icons': [{'src': '/minerva-remote/icons/icon-192.png?v=2', 'sizes': '192x192'}],
+            'icons': [{'src': '/minerva-remote/icons/icon-192.png?v=3', 'sizes': '192x192'}],
         },
         {
             'name': 'Conversas',
             'short_name': 'Conversas',
             'url': '/minerva-remote/#sessions',
-            'icons': [{'src': '/minerva-remote/icons/icon-192.png?v=2', 'sizes': '192x192'}],
+            'icons': [{'src': '/minerva-remote/icons/icon-192.png?v=3', 'sizes': '192x192'}],
         },
     ],
 }

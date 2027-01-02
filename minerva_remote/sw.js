@@ -1,5 +1,5 @@
 /* Service Worker exclusivo da Minerva (/minerva-remote/, escopo isolado). */
-const CACHE_NAME = 'minerva-remote-v7';
+const CACHE_NAME = 'minerva-remote-v8';
 const SHELL_ASSETS = [
   '/minerva-remote/',
   '/minerva-remote/styles.css',
@@ -8,9 +8,9 @@ const SHELL_ASSETS = [
   '/minerva-remote/sound.js',
   '/minerva-remote/fonts/Inter-Variable.ttf',
   '/minerva-remote/manifest.webmanifest',
-  '/minerva-remote/icons/icon-192.png?v=2',
-  '/minerva-remote/icons/icon-512.png?v=2',
-  '/minerva-remote/icons/icon-maskable-512.png?v=2',
+  '/minerva-remote/icons/icon-192.png?v=3',
+  '/minerva-remote/icons/icon-512.png?v=3',
+  '/minerva-remote/icons/icon-maskable-512.png?v=3',
 ];
 
 self.addEventListener('install', (event) => {

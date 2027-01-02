@@ -75,7 +75,7 @@ def test_manifest_is_isolated_from_open_webui(client: TestClient):
     assert len(data['icons']) == 3
     for icon in data['icons']:
         assert icon['src'].startswith('/minerva-remote/icons/')
-        assert '?v=2' in icon['src']
+        assert '?v=3' in icon['src']
 
 
 def test_index_redirect_and_sw_headers(client: TestClient):
