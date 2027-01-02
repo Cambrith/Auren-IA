@@ -37,6 +37,7 @@ from minerva_voice.desktop_widgets import (
 from minerva_voice.kde_menu import KDEMenuError, kde_menu
 from minerva_voice.kde_settings import KDESettingsError, kde_settings
 from minerva_voice.kwin_windows import KWinWindowError, kwin_windows
+from minerva_voice.memory import MinervaMemoryError, minerva_memory
 from minerva_voice.zapzap_bridge import ZapZapError, whatsapp_zapzap
 
 # -- utilidades de texto ------------------------------------------------------------------
@@ -2104,6 +2105,37 @@ TOOL_DECLARATIONS = [
         },
     },
     {
+        'name': 'minerva_memory',
+        'description': (
+            'Memória persistente de longo prazo da Minerva (SQLite FTS5 + vetores leves + Obsidian Vault). '
+            'Permite salvar fatos/decisões/preferências do Mestre (remember), lembrar informações de sessões anteriores '
+            '(recall), listar episódios recentes (episodes), pesquisar notas do Obsidian respeitando a separação '
+            'pessoal/trabalho (vault_search), reindexar o Vault (reindex_vault), esquecer (forget) ou ver status.'
+        ),
+        'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+                'action': {
+                    'type': 'STRING',
+                    'enum': ['status', 'remember', 'recall', 'forget', 'episodes', 'vault_search', 'reindex_vault'],
+                    'description': 'Ação na memória persistente',
+                },
+                'query': {'type': 'STRING', 'description': 'Consulta para recall, vault_search ou forget'},
+                'content': {'type': 'STRING', 'description': 'Fato, preferência ou decisão para remember'},
+                'scope': {
+                    'type': 'STRING',
+                    'enum': ['geral', 'identidade', 'projetos', 'sistema', 'trabalho', 'pessoal'],
+                    'description': 'Escopo da memória (mantém trabalho e pessoal isolados)',
+                },
+                'category': {'type': 'STRING', 'description': 'Categoria curta (ex.: preferencia, decisao, projeto, estudo)'},
+                'area': {'type': 'STRING', 'description': 'Pasta/área opcional para vault_search'},
+                'fact_id': {'type': 'INTEGER', 'description': 'ID numérico para forget'},
+                'limit': {'type': 'INTEGER', 'description': 'Máximo de resultados (padrão 8)'},
+            },
+            'required': ['action'],
+        },
+    },
+    {
         'name': 'lock_screen',
         'description': 'Bloqueia a tela do computador.',
         'parameters': {'type': 'OBJECT', 'properties': {}},
@@ -2252,6 +2284,19 @@ def run_tool(name: str, args: dict) -> str:
                 confirm=bool(args.get('confirm')),
                 settings=raw_settings if isinstance(raw_settings, dict) else None,
             )
+        if name == 'minerva_memory':
+            raw_fid = args.get('fact_id')
+            raw_lim = args.get('limit')
+            return minerva_memory(
+                str(args.get('action') or 'status'),
+                query=str(args.get('query') or ''),
+                content=str(args.get('content') or ''),
+                scope=str(args.get('scope') or 'geral'),
+                category=str(args.get('category') or 'fato'),
+                area=str(args.get('area') or ''),
+                fact_id=int(raw_fid) if isinstance(raw_fid, (int, float)) else None,
+                limit=int(raw_lim) if isinstance(raw_lim, (int, float)) else None,
+            )
         if name == 'lock_screen':
             return lock_screen()
         if name == 'get_datetime':
@@ -2259,7 +2304,7 @@ def run_tool(name: str, args: dict) -> str:
         if name == 'run_command':
             return run_command(str(args.get('command') or ''))
         return f'Ferramenta desconhecida: {name}'
-    except (ActionError, DesktopWidgetError, KWinWindowError, KDESettingsError, KDEMenuError, ZapZapError) as exc:
+    except (ActionError, DesktopWidgetError, KWinWindowError, KDESettingsError, KDEMenuError, ZapZapError, MinervaMemoryError) as exc:
         return f'Erro: {exc}'
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return f'Erro: {type(exc).__name__}'
@@ -2282,5 +2327,5 @@ __all__ = [
     'run_tool', 'TOOL_DECLARATIONS', 'find_app', 'list_apps', 'app_inventory',
     'open_app', 'open_apps', 'close_app', 'close_apps', 'list_open_apps',
     'desktop_widgets', 'desktop_weather', 'wallpaper_music', 'ai_agents_status',
-    'kwin_windows', 'kde_settings', 'kde_menu', 'whatsapp_zapzap', 'json_schema',
+    'kwin_windows', 'kde_settings', 'kde_menu', 'whatsapp_zapzap', 'minerva_memory', 'json_schema',
 ]

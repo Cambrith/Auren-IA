@@ -218,7 +218,7 @@ _PARALLEL_TOOLS = {
     'open_app', 'close_app', 'open_url', 'open_web_search',
     'list_open_apps', 'media', 'volume', 'get_datetime',
     'desktop_widgets', 'desktop_weather', 'wallpaper_music', 'ai_agents_status',
-    'kwin_windows', 'kde_settings', 'kde_menu', 'whatsapp_zapzap',
+    'kwin_windows', 'kde_settings', 'kde_menu', 'whatsapp_zapzap', 'minerva_memory',
 }
 
 
@@ -360,6 +360,15 @@ def friendly(name: str, a: dict, computer=None) -> str:
         if act == 'sync_contacts':
             return 'Sincronizando contatos do WhatsApp'
         return 'Consultando ZapZap (WhatsApp)'
+    if name == 'minerva_memory':
+        act = str(a.get('action') or 'status').strip().lower()
+        if act in ('remember', 'save', 'salvar', 'lembrar'):
+            return 'Salvando na memória persistente'
+        if act in ('forget', 'delete', 'apagar', 'esquecer'):
+            return 'Atualizando memória persistente'
+        if act in ('vault_search', 'obsidian', 'reindex_vault'):
+            return 'Pesquisando no Obsidian Vault'
+        return 'Consultando memória persistente'
     if name == 'ask_minerva':
         return 'Consultando a memória'
     if name == 'ver_tela':
@@ -451,12 +460,13 @@ class BargeInGate:
 class GeminiLive:
     """Uma sessão de conversa contínua. `run()` dura enquanto o Modo Voz estiver ouvindo."""
 
-    def __init__(self, daemon, model: str, voice: str, api_key: str, barge_in: bool) -> None:
+    def __init__(self, daemon, model: str, voice: str, api_key: str, barge_in: bool, *, player=None) -> None:
         self.d = daemon
         self.model = model if model.startswith('models/') else f'models/{model}'
         self.voice = voice
         self.key = api_key
         self.barge_in = barge_in
+        self._player = player
         self.ws = None
         self.out_q: asyncio.Queue | None = None
         self.play_task: asyncio.Task | None = None
@@ -557,6 +567,12 @@ class GeminiLive:
             '4) confira o resultado com ver_tela ou screenshot_after="window" (sem piscar o indicador no KDE Wayland). '
             'Só diga que clicou, digitou ou fez algo depois de a ferramenta confirmar ("Cliquei…", "Digitei…"). '
             'Toda pergunta sobre a tela exige um ver_tela novo. Widgets, painéis e papel de parede do Plasma: plasma_script.'
+            + '\n\nMemória persistente de longo prazo (Voz + Chat + Dev + Obsidian): '
+            'use minerva_memory(action="remember") sempre que o Mestre pedir para lembrar uma preferência/decisão '
+            'ou quando algo importante sobre projetos/estudos for decidido; use recall/episodes para resgatar contexto '
+            'de sessões anteriores e vault_search para consultar notas do Obsidian (respeitando o isolamento entre '
+            'trabalho e pessoal). Suas conversas de voz são sincronizadas automaticamente com o Minerva Chat.'
+            + (('\n\n' + _mem_blk) if (_mem_blk := _safe(lambda: __import__('minerva_voice.memory', fromlist=['build_voice_memory_block']).build_voice_memory_block(getattr(self.d, 'active_chat_id', '')))) else '')
             + (('\n\nRegras do dono para Computer Use:\n' + _notes) if (_notes := _safe(lambda: __import__('minerva_voice.computer', fromlist=['owner_notes']).owner_notes())) else '')
         )
         if self.d.brain.briefing:
@@ -887,9 +903,10 @@ class GeminiLive:
             self.d.set_state('speaking')
 
         try:
-            await self.d.player.play_stream(chunks(), on_start=started)
+            pl = self._player if self._player is not None else self.d.player
+            await pl.play_stream(chunks(), on_start=started)
         finally:
-            pl = self.d.player
+            pl = self._player if self._player is not None else self.d.player
             if (dbg := os.environ.get('MINERVA_AUDIO_DEBUG')) and getattr(self, '_arrivals', None):
                 Path(dbg, f'chegadas-{int(time.time())}.json').write_text(json.dumps(self._arrivals))
                 self._arrivals = []
@@ -907,7 +924,8 @@ class GeminiLive:
             q.put_nowait(None)
         if task is not None:
             if cancel:
-                await self.d.player.stop()
+                pl = self._player if self._player is not None else self.d.player
+                await pl.stop()
                 await cancel_task(task, timeout=1.0)
             else:
                 await task
@@ -991,9 +1009,11 @@ class GeminiLive:
             self._reply_entry['text'] = reply
         lead = len(self.reply_text) - len(self.reply_text.lstrip())
         self.d.emit({'t': 'reply_done', 'text': reply, 'breaks': [b - lead for b in self._breaks if b > lead]})
+        asked = (self._user_entry or {}).get('text') or self._last_user_text or ''
+        if hasattr(self.d, 'record_turn'):
+            asyncio.ensure_future(self.d.record_turn(asked, reply))
         if self._closing:
             return
-        asked = (self._user_entry or {}).get('text') or self._last_user_text or ''
         if asked and is_off_command(asked):
             self.d.log('info', f'Pedido de encerramento detectado ("{asked[:50]}"): encerrando.')
             self._schedule_off(wait_for_reply=False)
@@ -1192,9 +1212,9 @@ async def open_live_session(daemon, settings, timeout: float = 8.0):
         raise
 
 
-async def run_live(daemon, mic, settings, on_error: Callable[[str], Awaitable[None]], *, pre_ws=None) -> None:
+async def run_live(daemon, mic, settings, on_error: Callable[[str], Awaitable[None]], *, pre_ws=None, player=None) -> None:
     """Abre a sessão do Gemini Live e a mantém até ser cancelada."""
-    live = GeminiLive(daemon, settings.live_model, settings.live_voice, settings.gemini_api_key, settings.live_barge_in)
+    live = GeminiLive(daemon, settings.live_model, settings.live_voice, settings.gemini_api_key, settings.live_barge_in, player=player)
     daemon.live = live
     try:
         await live.run(mic, pre_ws=pre_ws)

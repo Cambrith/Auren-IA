@@ -12,6 +12,7 @@ Comandos recebidos ({"cmd": ...}): toggle, listen, standby, pause, interrupt, te
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import os
@@ -19,12 +20,13 @@ import signal
 import socket
 import sys
 import time
+import uuid
 from collections import deque
 
 import numpy as np
 
-from minerva_voice import actions
-from minerva_voice.audio import MIC_RATE, AudioWatcher, MicStream, Player, cancel_task, list_real_sources
+from minerva_voice import actions, memory
+from minerva_voice.audio import MIC_RATE, AudioWatcher, MicStream, Player, RemoteMicStream, RemotePlayer, cancel_task, list_real_sources
 from minerva_voice.brain import Brain
 from minerva_voice.computer import ComputerUse
 from minerva_voice.config import Settings
@@ -93,6 +95,12 @@ class VoiceDaemon:
         self._idle_tick = 0
         self.voice_level = 0.0
         self._voice_level_at = 0.0
+        self.active_chat_id = ''
+        self.active_chat_title = ''
+        self.audio_mode = 'local'  # 'local' | 'remote'
+        self.remote_writer: asyncio.StreamWriter | None = None
+        self.remote_mic: RemoteMicStream | None = None
+        self.remote_player: RemotePlayer | None = None
         self.audio_watcher = AudioWatcher(self._on_audio_change)
         self.server: asyncio.base_events.Server | None = None
         self.stopping = asyncio.Event()
@@ -130,11 +138,15 @@ class VoiceDaemon:
             self.emit({'t': 'level', 'src': 'none', 'level': 0, 'bins': []})
 
     def snapshot(self) -> dict:
+        try:
+            mem_stats = memory.get_status()
+        except Exception:
+            mem_stats = {}
         return {
             't': 'snapshot',
             'state': self.state,
             'detail': self.detail,
-            'mic': self.mic.open,
+            'mic': bool(self.remote_mic.open) if (self.audio_mode == 'remote' and self.remote_mic) else self.mic.open,
             'view': self.view,
             'transcript': list(self.transcript),
             'logs': list(self.logs)[-40:],
@@ -144,7 +156,61 @@ class VoiceDaemon:
             'gemini': bool(self.s.gemini_api_key),
             'jarvis': self.jarvis_ok,
             'wake': self.s.wake,
+            'chat_id': self.active_chat_id,
+            'chat_title': self.active_chat_title,
+            'audio_mode': self.audio_mode,
+            'voice': self.s.live_voice,
+            'barge_in': self.s.live_barge_in,
+            'wake_isolated_only': self.s.wake_isolated_only,
+            'wake_speaker_gate': self.s.wake_speaker_gate,
+            'memory_stats': mem_stats,
         }
+
+    async def record_turn(self, user_text: str, assistant_text: str) -> None:
+        """Persiste cada turno da voz no `webui.db` (Minerva Chat) e em `memory.db` sem travar o áudio."""
+        ut = str(user_text or '').strip()
+        at = str(assistant_text or '').strip()
+        if not ut and not at:
+            return
+        # Nunca polui o webui.db real durante testes unitários
+        if 'pytest' in sys.modules and memory.AUREN_DB == __import__('pathlib').Path.home() / '.local/share/auren/data/webui.db':
+            return
+        if not self.active_chat_id:
+            self.active_chat_id = str(uuid.uuid4())
+        cid = self.active_chat_id
+        title = self.active_chat_title
+        try:
+            res = await asyncio.to_thread(
+                memory.sync_turn_to_webui_chat, cid, ut, at, title=title, source='minerva_voice'
+            )
+            self.active_chat_title = str(res.get('title') or title)
+            self.emit({
+                't': 'chat_synced',
+                'chat_id': self.active_chat_id,
+                'title': self.active_chat_title,
+                'synced': bool(res.get('synced')),
+            })
+        except Exception as exc:
+            self.log('debug', f'Sync de conversa ignorado ({type(exc).__name__}).')
+
+    def _persist_env_updates(self, updates: dict[str, str]) -> None:
+        env_path = __import__('pathlib').Path(__file__).resolve().parent / '.env'
+        lines: list[str] = []
+        if env_path.is_file():
+            lines = env_path.read_text(encoding='utf-8').splitlines()
+        remaining = dict(updates)
+        new_lines: list[str] = []
+        for raw in lines:
+            stripped = raw.strip()
+            if stripped and not stripped.startswith('#') and '=' in stripped:
+                k = stripped.split('=', 1)[0].strip()
+                if k in remaining:
+                    new_lines.append(f'{k}={remaining.pop(k)}')
+                    continue
+            new_lines.append(raw)
+        for k, v in remaining.items():
+            new_lines.append(f'{k}={v}')
+        env_path.write_text('\n'.join(new_lines).rstrip() + '\n', encoding='utf-8')
 
     def _voice_level(self, level: float, bins: list[float]) -> None:
         now = time.monotonic()
@@ -179,23 +245,134 @@ class VoiceDaemon:
                 except ValueError:
                     continue
                 if isinstance(msg, dict):
-                    await self.command(msg)
+                    await self.command(msg, writer=writer)
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
         finally:
             self.clients.discard(writer)
             self.last_client_at = time.monotonic()
-            if not self.clients and self.state not in ('idle', 'off', 'standby'):
+            if writer is self.remote_writer:
+                self.log('info', 'Cliente remoto desconectado: restaurando modo local.')
+                asyncio.ensure_future(self.stop_remote())
+            elif not self.clients and self.audio_mode == 'local' and self.state not in ('idle', 'off', 'standby'):
                 # ninguém olhando: volta para a espera (ou fecha o microfone, sem palavra de ativação)
                 self.log('info', f'O orbe se desconectou durante "{self.state}": de volta à espera.')
                 asyncio.ensure_future(self.standby(play_bye_chime=True) if self.s.wake else self._pause_all())
             with contextlib.suppress(Exception):
                 writer.close()
 
-    async def command(self, msg: dict) -> None:
+    async def start_remote(self, writer: asyncio.StreamWriter) -> None:
+        """Ativa bridge de áudio bidirecional com o cliente mobile (PWA) mantendo PC silencioso."""
+        from minerva_voice import live as live_mod
+
+        async with self._state_lock:
+            self._listen_gen += 1
+            await self._stop_wake()
+            await self.stop_live()
+            await self.mic.stop()
+            await self.player.stop()
+
+            self.audio_mode = 'remote'
+            self.remote_writer = writer
+            rmic = RemoteMicStream()
+            await rmic.start()
+            self.remote_mic = rmic
+
+            def _send_audio_to_mobile(pcm: bytes, rate: int) -> None:
+                rw = self.remote_writer
+                if rw is None or rw.transport.is_closing() or rw.transport.get_write_buffer_size() > 1 << 20:
+                    return
+                ev = {
+                    't': 'remote_audio',
+                    'rate': int(rate),
+                    'pcm16': base64.b64encode(pcm).decode('ascii'),
+                }
+                rw.write((json.dumps(ev) + '\n').encode('utf-8'))
+
+            self.remote_player = RemotePlayer(_send_audio_to_mobile, self._voice_level)
+            self.last_activity = time.monotonic()
+
+            async def _failed(msg: str) -> None:
+                self.log('error', f'Minerva Remote falhou ({msg}).')
+                self.emit({'t': 'error', 'msg': 'A Minerva remota perdeu conexão. Tente de novo.'})
+                await self.stop_remote()
+
+            self.set_state('starting', 'Conectando (celular)…')
+            self.live_task = asyncio.create_task(
+                live_mod.run_live(self, rmic, self.s, _failed, player=self.remote_player)
+            )
+            self.log('info', 'Minerva Remote ativa (áudio bidirecional pelo celular).')
+
+    async def stop_remote(self) -> None:
+        async with self._state_lock:
+            was_remote = self.audio_mode == 'remote'
+            self.audio_mode = 'local'
+            self.remote_writer = None
+            rmic, self.remote_mic = self.remote_mic, None
+            rplay, self.remote_player = self.remote_player, None
+            await self.stop_live()
+            if rmic is not None:
+                await rmic.stop()
+            if rplay is not None:
+                await rplay.stop()
+            if was_remote:
+                if self.s.wake:
+                    await self._standby_unlocked()
+                else:
+                    await self._pause_unlocked()
+
+    async def command(self, msg: dict, *, writer: asyncio.StreamWriter | None = None) -> None:
         cmd = msg.get('cmd')
-        if cmd in ('toggle', 'listen', 'standby', 'pause', 'interrupt'):
+        if cmd in ('toggle', 'listen', 'standby', 'pause', 'interrupt', 'remote_start', 'remote_stop', 'new_chat', 'set_chat'):
             self.log('debug', f'Comando "{cmd}" recebido em "{self.state}".')
+        if cmd == 'remote_audio':
+            if self.audio_mode == 'remote' and self.remote_mic is not None:
+                b64 = msg.get('pcm16')
+                if isinstance(b64, str) and b64:
+                    with contextlib.suppress(Exception):
+                        self.remote_mic.push_pcm16(base64.b64decode(b64))
+            return
+        if cmd == 'remote_start' and writer is not None:
+            await self.start_remote(writer)
+            return
+        if cmd == 'remote_stop':
+            await self.stop_remote()
+            return
+        if cmd == 'new_chat':
+            self.active_chat_id = str(uuid.uuid4())
+            self.active_chat_title = ''
+            self.transcript.clear()
+            self.emit(self.snapshot())
+            return
+        if cmd == 'set_chat' and isinstance(msg.get('chat_id'), str):
+            cid = msg['chat_id'].strip()
+            turns = await asyncio.to_thread(memory.load_chat_turns, cid, limit=40)
+            self.active_chat_id = cid
+            self.active_chat_title = str(msg.get('title') or '')
+            self.transcript.clear()
+            for t in turns:
+                self.transcript.append({'role': t['role'], 'text': t['text']})
+            self.emit(self.snapshot())
+            return
+        if cmd == 'set_config':
+            env_updates: dict[str, str] = {}
+            if isinstance(msg.get('voice'), str) and msg['voice'].strip():
+                self.s.live_voice = msg['voice'].strip()
+                env_updates['MINERVA_LIVE_VOICE'] = self.s.live_voice
+            if isinstance(msg.get('barge_in'), bool):
+                self.s.live_barge_in = msg['barge_in']
+                env_updates['MINERVA_LIVE_BARGE_IN'] = '1' if msg['barge_in'] else '0'
+            if isinstance(msg.get('wake_isolated_only'), bool):
+                self.s.wake_isolated_only = msg['wake_isolated_only']
+                env_updates['MINERVA_WAKE_ISOLATED_ONLY'] = '1' if msg['wake_isolated_only'] else '0'
+            if isinstance(msg.get('wake_speaker_gate'), bool):
+                self.s.wake_speaker_gate = msg['wake_speaker_gate']
+                env_updates['MINERVA_WAKE_SPEAKER_GATE'] = '1' if msg['wake_speaker_gate'] else '0'
+            if env_updates:
+                with contextlib.suppress(OSError):
+                    await asyncio.to_thread(self._persist_env_updates, env_updates)
+            self.emit(self.snapshot())
+            return
         if cmd in ('toggle', 'listen'):
             asyncio.ensure_future(self.computer.note_focus())  # chamada pelo atalho: anota a janela em uso
         if cmd == 'toggle':
@@ -1128,6 +1305,7 @@ class VoiceDaemon:
             await asyncio.sleep(1)
             if (
                 self.s.wake
+                and self.audio_mode == 'local'
                 and self.state == 'listening'
                 and time.monotonic() - self.last_activity > self.s.conversation_idle_s
             ):
@@ -1178,7 +1356,23 @@ class VoiceDaemon:
             if await self.brain.load_briefing():
                 self.log('info', 'Briefing do dia carregado.')
 
+        async def _warm_memory() -> None:
+            try:
+                stats = await asyncio.to_thread(memory.reindex_vault)
+                recent = await asyncio.to_thread(memory.list_voice_chats, limit=1, only_voice=True)
+                if recent and (time.time() - recent[0]['updated_at']) < 4 * 3600:
+                    self.active_chat_id = recent[0]['id']
+                    self.active_chat_title = recent[0]['title']
+                    turns = await asyncio.to_thread(memory.load_chat_turns, self.active_chat_id, limit=20)
+                    for t in turns:
+                        self.transcript.append({'role': t['role'], 'text': t['text']})
+                if stats.get('updated'):
+                    self.log('info', f'Memória/Obsidian: {stats["files_total"]} notas ({stats["updated"]} atualizadas).')
+            except Exception as exc:
+                self.log('debug', f'Aquecimento de memória ignorado ({type(exc).__name__}).')
+
         asyncio.ensure_future(_load_briefing())
+        asyncio.ensure_future(_warm_memory())
         asyncio.ensure_future(self.brain.warm())  # 1ª pergunta não paga o arranque do OpenJarvis
         asyncio.ensure_future(asyncio.to_thread(actions.app_inventory))  # catálogo pronto em memória
         if self.state == 'starting':

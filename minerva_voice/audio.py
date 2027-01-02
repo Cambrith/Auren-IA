@@ -474,6 +474,116 @@ class Player:
         await _terminate(proc)
 
 
+class RemoteMicStream:
+    """Microfone remoto (Minerva Remote / PWA Android): recebe PCM16 LE 16 kHz mono via WebSocket."""
+
+    def __init__(self, max_frames: int = 200) -> None:
+        self.open = False
+        self.reopening = False
+        self.stalled = False
+        self.last_error = ''
+        self.active_source = 'remote'
+        self._buf = bytearray()
+        self._q: asyncio.Queue[np.ndarray | None] = asyncio.Queue(maxsize=max_frames)
+
+    async def check_available(self) -> tuple[bool, str, str]:
+        return True, 'remote', 'Microfone remoto (Mobile)'
+
+    async def describe(self) -> str:
+        return 'Microfone remoto (Mobile)'
+
+    async def start(self) -> None:
+        self.open = True
+        self.reopening = False
+        self.stalled = False
+        self._buf.clear()
+        while not self._q.empty():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self._q.get_nowait()
+
+    def push_pcm16(self, raw: bytes) -> None:
+        """Enfileira PCM16 LE 16 kHz mono fatiado em quadros exatos de `FRAME` amostras (32 ms)."""
+        if not self.open or not raw:
+            return
+        self._buf.extend(raw)
+        frame_bytes = FRAME * 2
+        while len(self._buf) >= frame_bytes:
+            chunk = bytes(self._buf[:frame_bytes])
+            del self._buf[:frame_bytes]
+            frame = np.frombuffer(chunk, dtype='<i2').astype(np.float32) / 32768.0
+            if self._q.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    self._q.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                self._q.put_nowait(frame)
+
+    async def read(self) -> np.ndarray | None:
+        if not self.open:
+            return None
+        return await self._q.get()
+
+    async def trigger_reopen(self) -> None:
+        self.reopening = True
+        with contextlib.suppress(asyncio.QueueFull):
+            self._q.put_nowait(None)
+
+    async def stop(self) -> None:
+        self.open = False
+        self._buf.clear()
+        with contextlib.suppress(asyncio.QueueFull):
+            self._q.put_nowait(None)
+
+
+class RemotePlayer:
+    """Saída de voz remota (Minerva Remote): envia PCM16 LE 24 kHz mono para o celular sem tocar no PC."""
+
+    def __init__(
+        self,
+        on_chunk: Callable[[bytes, int], None],
+        on_level: Callable[[float, list[float]], None] | None = None,
+    ) -> None:
+        self._on_chunk = on_chunk
+        self._on_level = on_level
+        self._stop = False
+        self.gaps = 0
+        self.gap_s = 0.0
+        self.lag_max = 0.0
+
+    async def play_stream(self, chunks, on_start=None) -> None:
+        self._stop = False
+        started = False
+        try:
+            async for samples, rate in chunks:
+                if self._stop:
+                    break
+                if samples is None or len(samples) == 0:
+                    continue
+                if not started:
+                    started = True
+                    if on_start:
+                        on_start()
+                arr = np.asarray(samples, dtype=np.float32)
+                pcm = (np.clip(arr, -1.0, 1.0) * 32767.0).astype('<i2').tobytes()
+                self._on_chunk(pcm, int(rate))
+                if self._on_level is not None:
+                    lvl, bins = analyze(arr[: min(arr.size, 2048)], int(rate))
+                    self._on_level(lvl, bins)
+        finally:
+            if self._on_level is not None:
+                self._on_level(0.0, [])
+
+    async def play(self, samples: np.ndarray, rate: int) -> None:
+        async def _one():
+            yield samples, rate
+
+        await self.play_stream(_one())
+
+    async def stop(self) -> None:
+        self._stop = True
+        if self._on_level is not None:
+            self._on_level(0.0, [])
+
+
 async def cancel_task(task: asyncio.Task | None, timeout: float = 1.5) -> None:
     """Cancela `task` e espera encerrar sem nunca engolir o CancelledError da tarefa atual."""
     if task is None or task.done() or task is asyncio.current_task():

@@ -99,12 +99,24 @@ def owner_block() -> str:
     return f"## Sobre o Mestre\n{text[:1500]}" if text else ''
 
 
+def shared_memory_block() -> str:
+    """Bloco compacto da memória persistente unificada (Voz + Chat + Dev), seguro se indisponível."""
+    try:
+        from minerva_voice.memory import build_shared_memory_block
+
+        return build_shared_memory_block()
+    except Exception:
+        return ''
+
+
 def build_minerva_chat_system_prompt() -> str:
     """System prompt oficial da Minerva Chat (identidade vassala + dados do sistema do Mestre)."""
     profile = load_master_system_profile()
     base = MINERVA_VASSAL_CORE_PROMPT if not profile else f"{MINERVA_VASSAL_CORE_PROMPT}\n\n{profile}"
     if owner := owner_block():
         base = f"{base}\n\n{owner}"
+    if mem := shared_memory_block():
+        base = f"{base}\n\n{mem}"
     return f"{base}\n\n{MINERVA_WEB_SEARCH_GUIDE}\n\n{current_datetime_block()}"
 
 
@@ -123,4 +135,6 @@ def build_minerva_dev_system_prompt(*, folderless: bool = False) -> str:
         base = f"{base}\n\n{profile}"
     if owner := owner_block():
         base = f"{base}\n\n{owner}"
+    if mem := shared_memory_block():
+        base = f"{base}\n\n{mem}"
     return f"{base}\n\n{current_datetime_block()}"
