@@ -852,6 +852,9 @@ app.include_router(configs.router, prefix='/api/v1/configs', tags=['configs'])
 app.include_router(dev.router, prefix='/api/v1/dev', tags=['dev'])
 app.include_router(voice.router, prefix='/api/v1/voice', tags=['voice'])
 
+from open_webui.routers import minerva_remote
+app.include_router(minerva_remote.router, prefix='/minerva-remote', tags=['minerva-remote'])
+
 from open_webui.env import UVICORN_WORKERS, REDIS_URL
 from open_webui.routers import tether
 

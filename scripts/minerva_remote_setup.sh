@@ -31,10 +31,11 @@ TS_DNS="$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys; d=j
 echo ""
 echo "Pronto! URL segura (acessível apenas pelos seus dispositivos na tailnet):"
 if [[ -n "$TS_DNS" ]]; then
-  echo "  https://${TS_DNS}/voice?mobile=1"
+  echo "  https://${TS_DNS}/minerva-remote/"
 else
   echo "  Execute 'tailscale serve status' para ver sua URL HTTPS."
 fi
 echo ""
 echo "No app Minerva (/voice -> Config & Remoto), gere o link de pareamento para o"
-echo "Motorola Edge 60 Pro, abra usando a URL HTTPS acima e toque em 'Adicionar à tela inicial'."
+echo "Motorola Edge 60 Pro, abra usando a URL HTTPS acima (/minerva-remote/?remote_token=...)"
+echo "e toque em 'Instalar aplicativo' no Chrome."
