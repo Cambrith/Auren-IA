@@ -75,25 +75,25 @@ MANIFEST: dict[str, Any] = {
     'categories': ['productivity', 'utilities'],
     'icons': [
         {
-            'src': '/minerva-remote/icons/minerva-white-192.png',
+            'src': '/minerva-remote/icons/minerva-v2w-192.png',
             'sizes': '192x192',
             'type': 'image/png',
             'purpose': 'any',
         },
         {
-            'src': '/minerva-remote/icons/minerva-white-512.png',
+            'src': '/minerva-remote/icons/minerva-v2w-512.png',
             'sizes': '512x512',
             'type': 'image/png',
             'purpose': 'any',
         },
         {
-            'src': '/minerva-remote/icons/minerva-maskable-192.png',
+            'src': '/minerva-remote/icons/minerva-v2w-maskable-192.png',
             'sizes': '192x192',
             'type': 'image/png',
             'purpose': 'maskable',
         },
         {
-            'src': '/minerva-remote/icons/minerva-maskable-512.png',
+            'src': '/minerva-remote/icons/minerva-v2w-maskable-512.png',
             'sizes': '512x512',
             'type': 'image/png',
             'purpose': 'maskable',
@@ -106,7 +106,7 @@ MANIFEST: dict[str, Any] = {
             'url': '/minerva-remote/#orb',
             'icons': [
                 {
-                    'src': '/minerva-remote/icons/minerva-white-192.png',
+                    'src': '/minerva-remote/icons/minerva-v2w-192.png',
                     'sizes': '192x192',
                     'type': 'image/png',
                     'purpose': 'any',
@@ -119,7 +119,7 @@ MANIFEST: dict[str, Any] = {
             'url': '/minerva-remote/#control',
             'icons': [
                 {
-                    'src': '/minerva-remote/icons/minerva-white-192.png',
+                    'src': '/minerva-remote/icons/minerva-v2w-192.png',
                     'sizes': '192x192',
                     'type': 'image/png',
                     'purpose': 'any',
@@ -132,7 +132,7 @@ MANIFEST: dict[str, Any] = {
             'url': '/minerva-remote/#sessions',
             'icons': [
                 {
-                    'src': '/minerva-remote/icons/minerva-white-192.png',
+                    'src': '/minerva-remote/icons/minerva-v2w-192.png',
                     'sizes': '192x192',
                     'type': 'image/png',
                     'purpose': 'any',

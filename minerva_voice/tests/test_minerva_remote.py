@@ -74,10 +74,10 @@ def test_manifest_is_isolated_from_open_webui(client: TestClient):
     assert data['background_color'] == '#080d17'
     assert len(data['icons']) == 4
     expected_icons = {
-        ('/minerva-remote/icons/minerva-white-192.png', '192x192', 'any'),
-        ('/minerva-remote/icons/minerva-white-512.png', '512x512', 'any'),
-        ('/minerva-remote/icons/minerva-maskable-192.png', '192x192', 'maskable'),
-        ('/minerva-remote/icons/minerva-maskable-512.png', '512x512', 'maskable'),
+        ('/minerva-remote/icons/minerva-v2w-192.png', '192x192', 'any'),
+        ('/minerva-remote/icons/minerva-v2w-512.png', '512x512', 'any'),
+        ('/minerva-remote/icons/minerva-v2w-maskable-192.png', '192x192', 'maskable'),
+        ('/minerva-remote/icons/minerva-v2w-maskable-512.png', '512x512', 'maskable'),
     }
     got_icons = {(i['src'], i['sizes'], i['purpose']) for i in data['icons']}
     assert got_icons == expected_icons
@@ -87,7 +87,7 @@ def test_manifest_is_isolated_from_open_webui(client: TestClient):
     for sc in data['shortcuts']:
         assert len(sc['icons']) == 1
         sc_icon = sc['icons'][0]
-        assert sc_icon['src'] == '/minerva-remote/icons/minerva-white-192.png'
+        assert sc_icon['src'] == '/minerva-remote/icons/minerva-v2w-192.png'
         assert sc_icon['sizes'] == '192x192'
         assert sc_icon['type'] == 'image/png'
         assert sc_icon['purpose'] == 'any'
@@ -114,11 +114,10 @@ def test_index_redirect_and_sw_headers(client: TestClient):
 
 def test_icons_valid_png_and_traversal_blocked(client: TestClient):
     for name in (
-        'minerva-white-192.png',
-        'minerva-white-512.png',
-        'minerva-maskable-192.png',
-        'minerva-maskable-512.png',
-        'minerva-transparent-192.png',
+        'minerva-v2w-192.png',
+        'minerva-v2w-512.png',
+        'minerva-v2w-maskable-192.png',
+        'minerva-v2w-maskable-512.png',
         'icon-192.png',
         'icon-512.png',
         'icon-maskable-512.png',
