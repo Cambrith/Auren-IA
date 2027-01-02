@@ -61,33 +61,33 @@ _last_cpu_sample: tuple[int, int] | None = None
 
 MANIFEST: dict[str, Any] = {
     'id': '/minerva-remote/',
-    'name': 'Minerva Remote',
+    'name': 'Minerva',
     'short_name': 'Minerva',
-    'description': 'Controle total e voz bidirecional da sua Minerva no PC, sem créditos extras.',
+    'description': 'Acesso remoto e controle completo da sua Minerva no PC.',
     'lang': 'pt-BR',
     'start_url': '/minerva-remote/',
     'scope': '/minerva-remote/',
     'display': 'standalone',
     'display_override': ['standalone', 'minimal-ui'],
     'orientation': 'portrait',
-    'background_color': '#060a14',
-    'theme_color': '#060a14',
+    'background_color': '#080d17',
+    'theme_color': '#080d17',
     'categories': ['productivity', 'utilities'],
     'icons': [
         {
-            'src': '/minerva-remote/icons/icon-192.png',
+            'src': '/minerva-remote/icons/icon-192.png?v=2',
             'sizes': '192x192',
             'type': 'image/png',
             'purpose': 'any',
         },
         {
-            'src': '/minerva-remote/icons/icon-512.png',
+            'src': '/minerva-remote/icons/icon-512.png?v=2',
             'sizes': '512x512',
             'type': 'image/png',
             'purpose': 'any',
         },
         {
-            'src': '/minerva-remote/icons/icon-maskable-512.png',
+            'src': '/minerva-remote/icons/icon-maskable-512.png?v=2',
             'sizes': '512x512',
             'type': 'image/png',
             'purpose': 'maskable',
@@ -95,22 +95,22 @@ MANIFEST: dict[str, Any] = {
     ],
     'shortcuts': [
         {
-            'name': 'Falar agora',
-            'short_name': 'Voz',
-            'url': '/minerva-remote/#voice',
-            'icons': [{'src': '/minerva-remote/icons/icon-192.png', 'sizes': '192x192'}],
+            'name': 'Orbe',
+            'short_name': 'Orbe',
+            'url': '/minerva-remote/#orb',
+            'icons': [{'src': '/minerva-remote/icons/icon-192.png?v=2', 'sizes': '192x192'}],
         },
         {
-            'name': 'Controle do PC',
-            'short_name': 'PC',
-            'url': '/minerva-remote/#pc',
-            'icons': [{'src': '/minerva-remote/icons/icon-192.png', 'sizes': '192x192'}],
+            'name': 'Controle',
+            'short_name': 'Controle',
+            'url': '/minerva-remote/#control',
+            'icons': [{'src': '/minerva-remote/icons/icon-192.png?v=2', 'sizes': '192x192'}],
         },
         {
-            'name': 'Espiar WhatsApp',
-            'short_name': 'WhatsApp',
-            'url': '/minerva-remote/#whatsapp',
-            'icons': [{'src': '/minerva-remote/icons/icon-192.png', 'sizes': '192x192'}],
+            'name': 'Conversas',
+            'short_name': 'Conversas',
+            'url': '/minerva-remote/#sessions',
+            'icons': [{'src': '/minerva-remote/icons/icon-192.png?v=2', 'sizes': '192x192'}],
         },
     ],
 }
@@ -173,6 +173,22 @@ async def serve_js():
     if not path.is_file():
         raise HTTPException(status_code=404, detail='app.js não encontrado')
     return FileResponse(path, media_type='application/javascript; charset=utf-8', headers={'Cache-Control': 'no-cache'})
+
+
+@router.get('/orb.js')
+async def serve_orb_js():
+    path = STATIC_DIR / 'orb.js'
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail='orb.js não encontrado')
+    return FileResponse(path, media_type='application/javascript; charset=utf-8', headers={'Cache-Control': 'no-cache'})
+
+
+@router.get('/fonts/Inter-Variable.ttf')
+async def serve_inter_font():
+    path = REPO_ROOT / 'static' / 'assets' / 'fonts' / 'Inter-Variable.ttf'
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail='Inter-Variable.ttf não encontrada')
+    return FileResponse(path, media_type='font/ttf', headers={'Cache-Control': 'public, max-age=604800'})
 
 
 @router.get('/icons/{filename}')
@@ -444,6 +460,74 @@ def _dnd_action(sub: str) -> str:
     return 'Ação de Não Perturbe inválida.'
 
 
+def _systemd_state(unit: str, user: bool = True) -> str:
+    cmd = ['systemctl', '--user', 'is-active', unit] if user else ['systemctl', 'is-active', unit]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0)
+        val = (res.stdout or res.stderr or '').strip().splitlines()
+        return val[0].strip() if val else 'unknown'
+    except Exception:
+        return 'unknown'
+
+
+def _read_linger() -> bool:
+    try:
+        import pwd
+        username = pwd.getpwuid(os.getuid()).pw_name
+        res = subprocess.run(
+            ['loginctl', 'show-user', username, '-p', 'Linger', '--value'],
+            capture_output=True, text=True, timeout=2.0,
+        )
+        return (res.stdout or '').strip().lower() == 'yes'
+    except Exception:
+        return False
+
+
+def _services_status() -> dict[str, Any]:
+    return {
+        'backend': _systemd_state('auren-backend.service', user=True),
+        'pipeline': _systemd_state('minerva-voz-pipeline.service', user=True),
+        'orbe': _systemd_state('minerva-orbe.service', user=True),
+        'jarvis': _systemd_state('minerva-voz.service', user=True),
+        'tailscaled': _systemd_state('tailscaled.service', user=False),
+        'linger': _read_linger(),
+    }
+
+
+def _minerva_service_action_sync(sub: str, confirm: bool) -> Any:
+    sub = (sub or 'status').strip().lower()
+    if sub == 'status':
+        return _services_status()
+    if sub == 'start_pipeline':
+        subprocess.run(['systemctl', '--user', 'start', 'minerva-voz-pipeline.service'], timeout=8.0, check=False)
+        return _services_status()
+    if sub == 'restart_pipeline':
+        subprocess.run(['systemctl', '--user', 'restart', 'minerva-voz-pipeline.service'], timeout=12.0, check=False)
+        return _services_status()
+    if sub == 'stop_pipeline':
+        if not confirm:
+            raise HTTPException(status_code=400, detail='Confirmação obrigatória (confirm: true)')
+        subprocess.run(['systemctl', '--user', 'stop', 'minerva-voz-pipeline.service'], timeout=10.0, check=False)
+        return _services_status()
+    if sub == 'restart_orbe':
+        subprocess.run(['systemctl', '--user', 'restart', 'minerva-orbe.service'], timeout=10.0, check=False)
+        return _services_status()
+    if sub == 'stop_orbe':
+        subprocess.run(['systemctl', '--user', 'stop', 'minerva-orbe.service'], timeout=10.0, check=False)
+        return _services_status()
+    if sub == 'restart_backend':
+        if not confirm:
+            raise HTTPException(status_code=400, detail='Confirmação obrigatória (confirm: true)')
+        subprocess.Popen(
+            ['bash', '-c', 'sleep 0.7 && systemctl --user restart auren-backend.service'],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return 'Reiniciando servidor Minerva…'
+    raise HTTPException(status_code=400, detail=f'Ação de serviço inválida: {sub}')
+
+
 def _execute_action_sync(action: str, params: dict[str, Any]) -> Any:
     from minerva_voice import actions
 
@@ -576,7 +660,7 @@ async def remote_whoami(request: Request, auth=Depends(_auth_user_or_device)):
 
 @router.get('/api/telemetry')
 async def remote_telemetry(_auth=Depends(_auth_user_or_device)):
-    cpu, mem, battery, uptime_s, vol, media, ts, running = await asyncio.gather(
+    cpu, mem, battery, uptime_s, vol, media, ts, services, running = await asyncio.gather(
         asyncio.to_thread(_read_cpu_percent),
         asyncio.to_thread(_read_mem_info),
         asyncio.to_thread(_read_battery),
@@ -584,6 +668,7 @@ async def remote_telemetry(_auth=Depends(_auth_user_or_device)):
         asyncio.to_thread(_read_volume),
         asyncio.to_thread(_read_media),
         asyncio.to_thread(_tailscale_info),
+        asyncio.to_thread(_services_status),
         supervisor.running(),
     )
     return {
@@ -595,6 +680,8 @@ async def remote_telemetry(_auth=Depends(_auth_user_or_device)):
         'volume': vol,
         'media': media,
         'pipeline': {'running': running, 'mode': supervisor.mode, 'clients': supervisor.clients},
+        'services': services,
+        'linger': services.get('linger', False),
         'tailscale': ts,
         'hostname': socket.gethostname(),
     }
@@ -631,6 +718,20 @@ async def remote_action(payload: dict = Body(...), _auth=Depends(_auth_user_or_d
     if action == 'wake_pc_orb':
         ok = await supervisor.send_cmd({'cmd': 'listen'})
         return {'ok': ok, 'action': action, 'result': 'Orbe acordado no PC.' if ok else 'Pipeline de voz indisponível.'}
+
+    if action == 'minerva_service':
+        sub = str(params.get('action') or 'status').strip().lower()
+        if sub == 'standby':
+            ok = await supervisor.send_cmd({'cmd': 'standby'})
+            return {'ok': ok, 'action': action, 'result': 'Minerva em espera.' if ok else 'Pipeline indisponível.'}
+        if sub == 'pause':
+            ok = await supervisor.send_cmd({'cmd': 'pause'})
+            return {'ok': ok, 'action': action, 'result': 'Escuta pausada.' if ok else 'Pipeline indisponível.'}
+        if sub == 'wake':
+            ok = await supervisor.send_cmd({'cmd': 'listen'})
+            return {'ok': ok, 'action': action, 'result': 'Ouvindo no PC.' if ok else 'Pipeline indisponível.'}
+        result = await asyncio.to_thread(_minerva_service_action_sync, sub, params.get('confirm') is True)
+        return {'ok': True, 'action': action, 'result': result}
 
     if action == 'send_text':
         text = str(params.get('text') or '').strip()

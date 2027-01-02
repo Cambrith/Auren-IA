@@ -3,375 +3,407 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1" />
-  <meta name="theme-color" content="#060a14" />
+  <meta name="theme-color" content="#080d17" />
   <meta name="color-scheme" content="dark" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Minerva" />
-  <title>Minerva Remote</title>
+  <title>Minerva</title>
   <link rel="manifest" href="/minerva-remote/manifest.webmanifest" />
-  <link rel="icon" type="image/png" sizes="192x192" href="/minerva-remote/icons/icon-192.png" />
-  <link rel="apple-touch-icon" href="/minerva-remote/icons/icon-192.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/minerva-remote/icons/icon-192.png?v=2" />
+  <link rel="apple-touch-icon" href="/minerva-remote/icons/icon-192.png?v=2" />
   <link rel="stylesheet" href="/minerva-remote/styles.css" />
 </head>
 <body>
-  <!-- Tela de Pareamento (exibida quando não há token salvo) -->
+  <!-- Tela de Pareamento -->
   <div id="pair-screen" class="pair-screen hidden" aria-hidden="true">
-    <div class="pair-card">
+    <div class="pair-panel">
       <div class="pair-brand">
-        <img src="/minerva-remote/icons/icon-192.png" alt="Minerva Remote" class="pair-logo" />
-        <h1>Minerva Remote</h1>
-        <p class="muted">Controle total e voz bidirecional do seu PC, zero créditos extras.</p>
+        <img src="/minerva-remote/icons/icon-192.png?v=2" alt="Minerva" class="pair-icon" />
+        <span class="wordmark">MINERVA</span>
+        <p class="pair-sub">Conecte este celular ao seu computador.</p>
       </div>
-      <form id="pair-form" class="stack-sm">
-        <label class="label" for="pair-token-input">Token de pareamento (<code>mr_...</code>)</label>
-        <input id="pair-token-input" class="input" type="password" autocomplete="off" placeholder="Cole o token ou abra o link de pareamento" />
-        <button type="submit" class="btn btn-primary btn-block">Conectar ao PC</button>
+      <form id="pair-form" class="pair-form">
+        <label class="field-label" for="pair-token-input">Token de pareamento</label>
+        <input id="pair-token-input" class="field" type="password" autocomplete="off" placeholder="mr_..." />
+        <button type="submit" class="btn-solid btn-block">Conectar</button>
       </form>
-      <p id="pair-error" class="error-text hidden"></p>
-      <p class="hint">Gere um link em <strong>Minerva → /voice → Config &amp; Remoto</strong> no PC.</p>
+      <p id="pair-error" class="inline-error hidden"></p>
+      <p class="pair-hint">No computador, gere um link em Minerva → Modo Voz → Config &amp; Remoto.</p>
     </div>
   </div>
 
-  <!-- Shell Principal -->
-  <div id="app-shell" class="app-shell hidden">
+  <!-- Shell Principal (espelho de /voice) -->
+  <div id="app-shell" class="voice-shell hidden">
+    <!-- Orbe real da Minerva em tela cheia (dim quando outra aba está ativa) -->
+    <canvas id="orb-canvas" class="orb-layer" aria-hidden="true"></canvas>
+
+    <!-- Cabeçalho minimalista -->
     <header class="topbar">
-      <div class="topbar-left">
-        <img src="/minerva-remote/icons/icon-192.png" alt="" class="topbar-icon" />
-        <div class="topbar-meta">
-          <div class="topbar-title">Minerva Remote</div>
-          <div class="topbar-status">
-            <span id="conn-dot" class="status-dot offline"></span>
-            <span id="conn-label">Desconectado</span>
-          </div>
-        </div>
+      <div class="brand">
+        <img src="/minerva-remote/icons/icon-192.png?v=2" alt="" class="brand-icon" />
+        <span class="wordmark">MINERVA</span>
+        <span id="state-badge" class="state-badge idle">
+          <span id="state-dot" class="mic-dot"></span>
+          <span id="state-label">Conectando…</span>
+        </span>
       </div>
-      <div class="topbar-actions">
-        <button id="install-banner-btn" class="chip-btn chip-accent hidden" type="button">Instalar App</button>
-        <button id="mode-toggle-btn" class="chip-btn" type="button" title="Alternar áudio entre Celular e PC">
-          <span id="mode-toggle-label">Áudio: Celular</span>
-        </button>
+      <div class="topbar-right">
+        <button id="install-top-btn" class="pill-btn accent hidden" type="button">Instalar</button>
+        <button id="audio-mode-btn" class="pill-btn active" type="button" title="Alternar saída de áudio">Celular</button>
       </div>
     </header>
 
-    <main class="main-scroll">
-      <!-- ABA 1: VOZ -->
-      <section id="tab-voice" class="tab-panel active" role="tabpanel">
-        <div class="orb-stage">
-          <canvas id="orb-canvas" width="260" height="260" aria-hidden="true"></canvas>
-          <div id="voice-state-pill" class="state-pill">Pronta</div>
-          <div id="voice-detail" class="voice-detail">Toque no microfone para falar direto com o PC</div>
+    <!-- Área de toque central para o Orbe (aba Orbe) -->
+    <button id="orb-hit-area" class="orb-hit-area" type="button" aria-label="Alternar escuta"></button>
+
+    <!-- Painéis das abas secundárias -->
+    <main id="panel-stage" class="panel-stage hidden">
+      <!-- CONVERSAS -->
+      <section id="panel-sessions" class="panel hidden" role="tabpanel" aria-label="Conversas">
+        <div class="panel-head">
+          <h2>Conversas</h2>
+          <div class="head-actions">
+            <button id="sessions-refresh-btn" class="btn-ghost" type="button">Atualizar</button>
+            <button id="sessions-new-btn" class="btn-outline" type="button">Nova</button>
+          </div>
+        </div>
+        <div id="sessions-list" class="flat-list"></div>
+
+        <div id="session-detail" class="detail-view hidden">
+          <div class="panel-head sub-head-bar">
+            <h3 id="session-detail-title">Conversa</h3>
+            <div class="head-actions">
+              <button id="session-back-btn" class="btn-ghost" type="button">Fechar</button>
+              <button id="session-resume-btn" class="btn-outline accent" type="button">Retomar por voz</button>
+            </div>
+          </div>
+          <div id="session-turns" class="turns-list"></div>
+        </div>
+      </section>
+
+      <!-- MEMÓRIA -->
+      <section id="panel-memory" class="panel hidden" role="tabpanel" aria-label="Memória">
+        <div class="panel-head">
+          <h2>Memória</h2>
+          <button id="mem-reindex-btn" class="btn-ghost" type="button">Reindexar Obsidian</button>
+        </div>
+        <p id="mem-stats" class="meta-line">—</p>
+
+        <div class="search-row">
+          <input id="mem-search-input" class="field" type="search" placeholder="Buscar fatos ou notas…" />
+          <button id="mem-search-btn" class="btn-outline" type="button">Buscar</button>
         </div>
 
-        <div class="voice-controls">
-          <button id="mic-main-btn" class="mic-btn" type="button" aria-label="Ativar microfone">
-            <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
-              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
-              <line x1="12" x2="12" y1="19" y2="22"/>
-            </svg>
-            <span id="mic-main-label">Falar</span>
-          </button>
-          <button id="interrupt-btn" class="ctrl-circle hidden" type="button" title="Interromper fala">
-            <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
-          </button>
-          <button id="ptt-toggle-btn" class="chip-btn" type="button" aria-pressed="false">
-            Modo: Contínuo
-          </button>
-        </div>
-
-        <div id="tool-pills" class="tool-pills"></div>
-
-        <div class="quick-chips">
-          <button class="quick-chip" data-prompt="Me dê um resumo rápido do dia, clima e status do PC.">Resumo do dia</button>
-          <button class="quick-chip" data-prompt="Espie minhas mensagens não lidas do WhatsApp sem visualizar.">Espiar WhatsApp</button>
-          <button class="quick-chip" data-prompt="Como estão meus agentes de IA agora?">Agentes de IA</button>
-          <button class="quick-chip" data-prompt="Ative a rotina de estudo.">Modo estudo</button>
-        </div>
-
-        <div id="transcript-feed" class="transcript-feed">
-          <div class="empty-hint">As conversas por voz e texto aparecem aqui em tempo real e ficam sincronizadas com o Minerva Chat.</div>
-        </div>
-
-        <form id="text-cmd-form" class="composer">
-          <input id="text-cmd-input" class="input" type="text" placeholder="Escreva um comando para a Minerva..." autocomplete="off" />
-          <button class="btn btn-primary send-btn" type="submit" aria-label="Enviar">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <line x1="22" y1="2" x2="11" y2="13"/>
-              <polygon points="22 2 15 22 11 13 2 9 22 2"/>
-            </svg>
-          </button>
+        <form id="mem-add-form" class="mem-add-form">
+          <input id="mem-add-input" class="field" type="text" placeholder="Salvar preferência ou decisão…" />
+          <div class="mem-add-controls">
+            <select id="mem-scope-select" class="field">
+              <option value="geral">geral</option>
+              <option value="projetos">projetos</option>
+              <option value="sistema">sistema</option>
+              <option value="identidade">identidade</option>
+              <option value="trabalho">trabalho</option>
+              <option value="pessoal">pessoal</option>
+            </select>
+            <button type="submit" class="btn-solid">Salvar</button>
+          </div>
         </form>
+
+        <div id="mem-facts-list" class="flat-list"></div>
+
+        <div id="mem-episodes-wrap" class="section-block hidden">
+          <div class="section-label">Episódios recentes</div>
+          <div id="mem-episodes-list" class="flat-list"></div>
+        </div>
       </section>
 
-      <!-- ABA 2: PC (CONTROLE TOTAL) -->
-      <section id="tab-pc" class="tab-panel" role="tabpanel">
-        <div class="telemetry-grid">
-          <div class="stat-card">
-            <span class="stat-label">CPU</span>
-            <strong id="stat-cpu">--%</strong>
+      <!-- CONTROLE (Minerva & PC) -->
+      <section id="panel-control" class="panel hidden" role="tabpanel" aria-label="Controle">
+        <div class="panel-head">
+          <h2>Controle</h2>
+          <button id="ctrl-refresh-btn" class="btn-ghost" type="button">Atualizar</button>
+        </div>
+
+        <!-- Telemetria em linha única -->
+        <div class="telemetry-strip" aria-label="Estado do computador">
+          <span class="t-item">CPU <strong id="t-cpu">—</strong></span>
+          <span class="t-sep">·</span>
+          <span class="t-item">RAM <strong id="t-ram">—</strong></span>
+          <span class="t-sep">·</span>
+          <span class="t-item">Bat <strong id="t-bat">—</strong></span>
+          <span class="t-sep">·</span>
+          <span class="t-item">Rede <strong id="t-net">—</strong></span>
+        </div>
+
+        <!-- Grupo 1: Minerva no PC -->
+        <div class="section-block">
+          <div class="section-label">Minerva no computador</div>
+          <div class="service-rows">
+            <div class="svc-row"><span class="svc-name">Voz</span><span id="svc-pipeline" class="svc-state">—</span></div>
+            <div class="svc-row"><span class="svc-name">Orbe</span><span id="svc-orbe" class="svc-state">—</span></div>
+            <div class="svc-row"><span class="svc-name">Servidor</span><span id="svc-backend" class="svc-state">—</span></div>
+            <div class="svc-row"><span class="svc-name">Jarvis</span><span id="svc-jarvis" class="svc-state">—</span></div>
           </div>
-          <div class="stat-card">
-            <span class="stat-label">RAM</span>
-            <strong id="stat-ram">--</strong>
+          <div class="btn-grid-3 mt-12">
+            <button class="btn-outline" data-svc="wake" type="button">Ouvir</button>
+            <button class="btn-outline" data-svc="standby" type="button">Em espera</button>
+            <button class="btn-outline" data-svc="pause" type="button">Pausar</button>
+            <button class="btn-outline" data-svc="restart_pipeline" type="button">Reiniciar Voz</button>
+            <button class="btn-outline" data-svc="restart_orbe" type="button">Reiniciar Orbe</button>
+            <button class="btn-outline danger" data-svc="stop_pipeline" data-confirm="1" type="button">Parar Voz</button>
           </div>
-          <div class="stat-card">
-            <span class="stat-label">Bateria</span>
-            <strong id="stat-bat">--</strong>
-          </div>
-          <div class="stat-card">
-            <span class="stat-label">Pipeline</span>
-            <strong id="stat-pipe">--</strong>
+          <div class="mt-8">
+            <button class="btn-outline danger btn-block" data-svc="restart_backend" data-confirm="1" type="button">Reiniciar Servidor Minerva</button>
           </div>
         </div>
 
-        <!-- Tela do PC -->
-        <div class="card">
-          <div class="card-head">
-            <h2>Tela do PC</h2>
-            <div class="row-gap">
-              <button id="screen-auto-btn" class="chip-btn" type="button" aria-pressed="false">Auto 3s</button>
-              <button id="screen-refresh-btn" class="chip-btn chip-accent" type="button">Atualizar</button>
+        <!-- Grupo 2: Tela do PC -->
+        <div class="section-block">
+          <div class="section-head">
+            <span class="section-label">Tela do PC</span>
+            <div class="head-actions">
+              <button id="screen-auto-btn" class="btn-ghost" type="button" aria-pressed="false">Auto 3s</button>
+              <button id="screen-toggle-btn" class="btn-outline" type="button">Ver tela</button>
             </div>
           </div>
-          <div id="screen-wrap" class="screen-wrap">
-            <img id="screen-img" class="screen-img hidden" alt="Tela atual do PC" />
-            <div id="screen-placeholder" class="screen-placeholder">Toque em <strong>Atualizar</strong> para espiar a tela do PC.</div>
+          <div id="screen-box" class="screen-box hidden">
+            <img id="screen-img" alt="Tela atual do computador" />
+            <div class="screen-toolbar">
+              <button id="screen-refresh-btn" class="btn-ghost" type="button">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3"/></svg>
+                Atualizar
+              </button>
+              <button id="screen-zoom-btn" class="btn-ghost" type="button">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2h4v4M6 14H2v-4M14 2l-4.5 4.5M2 14l4.5-4.5"/></svg>
+                Ampliar
+              </button>
+              <button id="screen-hide-btn" class="btn-ghost" type="button">Ocultar</button>
+            </div>
           </div>
+          <p id="screen-msg" class="meta-line hidden"></p>
         </div>
 
-        <!-- Volume & Mídia -->
-        <div class="card">
-          <div class="card-head">
-            <h2>Volume &amp; Música</h2>
-            <button id="vol-mute-btn" class="chip-btn" type="button">Mudo</button>
+        <!-- Grupo 3: Áudio & Mídia -->
+        <div class="section-block">
+          <div class="section-head">
+            <span class="section-label">Áudio e mídia</span>
+            <button id="vol-mute-btn" class="btn-ghost" type="button">Mudo</button>
           </div>
-          <div class="slider-row">
-            <span class="muted">Vol</span>
-            <input id="vol-slider" type="range" min="0" max="100" value="50" class="range" />
-            <strong id="vol-value" class="mono">50%</strong>
+          <div class="volume-row">
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6H5l3.5-3v10L5 10H2.5z"/><path d="M11 5.5a3.5 3.5 0 0 1 0 5"/></svg>
+            <input id="vol-slider" class="range" type="range" min="0" max="100" value="50" aria-label="Volume" />
+            <span id="vol-value" class="mono-num">50%</span>
           </div>
-          <div id="media-now" class="media-now muted">Nada tocando agora</div>
-          <div class="media-controls">
-            <button class="btn btn-soft" data-media="previous" type="button">⏮ Anterior</button>
-            <button class="btn btn-primary" data-media="toggle" type="button">⏯ Play/Pause</button>
-            <button class="btn btn-soft" data-media="next" type="button">⏭ Próxima</button>
+          <div id="media-track" class="media-track">Nada reproduzindo</div>
+          <div class="media-bar">
+            <button class="btn-outline icon-only" data-media="previous" type="button" aria-label="Anterior">
+              <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 3v10"/><path d="M12.5 3.2L6 8l6.5 4.8z"/></svg>
+            </button>
+            <button class="btn-outline primary-outline" data-media="toggle" type="button" aria-label="Reproduzir ou pausar">
+              <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3.5v9l7-4.5z"/></svg>
+              Play / Pause
+            </button>
+            <button class="btn-outline icon-only" data-media="next" type="button" aria-label="Próxima">
+              <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12.5 3v10"/><path d="M3.5 3.2L10 8l-6.5 4.8z"/></svg>
+            </button>
           </div>
-          <div class="row-wrap mt-sm">
-            <button class="chip-btn" data-wmusic="status" type="button">Status Wallpaper Music</button>
-            <button class="chip-btn" data-wmusic="list_playlists" type="button">Playlists</button>
-            <button class="chip-btn" data-wmusic="next" type="button">Trocar faixa</button>
-          </div>
-          <pre id="media-output" class="output-box hidden"></pre>
+          <details id="playlists-details" class="disclosure mt-8">
+            <summary>Playlists do desktop</summary>
+            <div class="disclosure-body">
+              <div id="playlists-list" class="flat-list"></div>
+              <pre id="playlists-raw" class="raw-out hidden"></pre>
+            </div>
+          </details>
         </div>
 
-        <!-- Ações Rápidas & Rotinas -->
-        <div class="card">
-          <div class="card-head">
-            <h2>Ações Rápidas</h2>
+        <!-- Grupo 4: WhatsApp Stealth -->
+        <div class="section-block">
+          <div class="section-head">
+            <span class="section-label">WhatsApp sem visualizar</span>
+            <button id="wa-peek-btn" class="btn-outline" type="button">Espiar</button>
           </div>
-          <div class="action-grid">
-            <button class="btn btn-soft" data-routine="estudo" type="button">Estudo</button>
-            <button class="btn btn-soft" data-routine="dev" type="button">Dev</button>
-            <button class="btn btn-soft" data-routine="pesquisa" type="button">Pesquisa</button>
-            <button class="btn btn-soft" data-routine-undo="1" type="button">Desfazer</button>
-            <button class="btn btn-soft" id="btn-dnd" type="button">Não Perturbe</button>
-            <button class="btn btn-soft" id="btn-wake-orb" type="button">Acordar Orbe</button>
-            <button class="btn btn-soft" id="btn-weather" type="button">Clima</button>
-            <button class="btn btn-danger" id="btn-lock-pc" type="button">Bloquear PC</button>
+          <div class="seg-bar" role="tablist">
+            <button class="seg active" data-wa-acc="all" type="button">Todas</button>
+            <button class="seg" data-wa-acc="1" type="button">Conta 1</button>
+            <button class="seg" data-wa-acc="2" type="button">Conta 2</button>
           </div>
-          <pre id="quick-output" class="output-box hidden"></pre>
-        </div>
-
-        <!-- Janelas Abertas & Launcher -->
-        <div class="card">
-          <div class="card-head">
-            <h2>Janelas &amp; Aplicativos</h2>
-            <button id="apps-refresh-btn" class="chip-btn" type="button">Atualizar</button>
-          </div>
-          <pre id="open-apps-out" class="output-box">Toque em Atualizar para listar janelas abertas.</pre>
-          <div class="row-gap mt-sm">
-            <input id="app-search-input" class="input" type="search" placeholder="Buscar app ou PWA para abrir..." />
-            <button id="app-search-btn" class="btn btn-soft" type="button">Buscar</button>
-          </div>
-          <div id="app-catalog-list" class="list-stack mt-sm"></div>
-        </div>
-
-        <!-- Agentes de IA -->
-        <div class="card">
-          <div class="card-head">
-            <h2>Agentes de IA</h2>
-            <button id="agents-refresh-btn" class="chip-btn" type="button">Atualizar</button>
-          </div>
-          <pre id="agents-output" class="output-box">Toque em Atualizar para ver Claude, Antigravity, Codex e Minerva.</pre>
-        </div>
-      </section>
-
-      <!-- ABA 3: WHATSAPP STEALTH -->
-      <section id="tab-whatsapp" class="tab-panel" role="tabpanel">
-        <div class="card">
-          <div class="card-head">
-            <h2>Caixa Stealth (sem visualizar)</h2>
-            <button id="wa-peek-btn" class="chip-btn chip-accent" type="button">Espiar</button>
-          </div>
-          <div class="seg-group">
-            <button class="seg-btn active" data-wa-acc="all" type="button">Todas</button>
-            <button class="seg-btn" data-wa-acc="1" type="button">Conta 1</button>
-            <button class="seg-btn" data-wa-acc="2" type="button">Conta 2</button>
-          </div>
-          <pre id="wa-peek-out" class="output-box mt-sm">Toque em <strong>Espiar</strong> para ler notificações das duas contas sem marcar como lido.</pre>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2>Resposta / Envio Rápido</h2>
-            <button id="wa-contacts-btn" class="chip-btn" type="button">Contatos</button>
-          </div>
-          <form id="wa-send-form" class="stack-sm">
-            <input id="wa-target-input" class="input" type="text" placeholder="Nome do contato, grupo ou número (ex: +55...)" />
-            <select id="wa-target-type" class="input">
-              <option value="contact">Contato salvo</option>
-              <option value="group">Grupo</option>
-              <option value="phone">Número avulso</option>
-            </select>
-            <textarea id="wa-msg-input" class="input textarea" rows="3" placeholder="Escreva a mensagem..."></textarea>
-            <button type="submit" class="btn btn-primary btn-block">Enviar pelo ZapZap do PC</button>
-          </form>
-          <pre id="wa-send-out" class="output-box hidden mt-sm"></pre>
-          <pre id="wa-contacts-out" class="output-box hidden mt-sm"></pre>
-        </div>
-      </section>
-
-      <!-- ABA 4: MEMÓRIA & CONVERSAS -->
-      <section id="tab-memory" class="tab-panel" role="tabpanel">
-        <div class="seg-group mb-sm">
-          <button class="seg-btn active" data-mem-sub="sessions" type="button">Conversas</button>
-          <button class="seg-btn" data-mem-sub="facts" type="button">Memória &amp; Obsidian</button>
-        </div>
-
-        <div id="sub-sessions">
-          <div class="card">
-            <div class="card-head">
-              <h2>Conversas Sincronizadas</h2>
-              <div class="row-gap">
-                <button id="new-chat-btn" class="chip-btn chip-accent" type="button">+ Nova</button>
-                <button id="sessions-refresh-btn" class="chip-btn" type="button">Atualizar</button>
+          <div id="wa-messages-list" class="flat-list mt-8"></div>
+          <pre id="wa-raw" class="raw-out hidden mt-8"></pre>
+          <details class="disclosure mt-8">
+            <summary>Enviar mensagem</summary>
+            <form id="wa-send-form" class="disclosure-body stack-8">
+              <div class="search-row">
+                <input id="wa-target-input" class="field" type="text" placeholder="Contato, grupo ou número…" />
+                <select id="wa-target-type" class="field compact-select">
+                  <option value="contact">Contato</option>
+                  <option value="group">Grupo</option>
+                  <option value="phone">Número</option>
+                </select>
               </div>
-            </div>
-            <div id="sessions-list" class="list-stack"></div>
-          </div>
-          <div id="session-detail-card" class="card hidden">
-            <div class="card-head">
-              <h2 id="session-detail-title">Conversa</h2>
-              <button id="session-resume-btn" class="chip-btn chip-accent" type="button">Retomar por Voz</button>
-            </div>
-            <div id="session-turns" class="list-stack"></div>
-          </div>
+              <textarea id="wa-msg-input" class="field textarea" rows="2" placeholder="Mensagem…"></textarea>
+              <div class="head-actions">
+                <button id="wa-contacts-btn" class="btn-ghost" type="button">Contatos</button>
+                <button type="submit" class="btn-solid">Enviar</button>
+              </div>
+              <pre id="wa-send-out" class="raw-out hidden"></pre>
+            </form>
+          </details>
         </div>
 
-        <div id="sub-facts" class="hidden">
-          <div class="card">
-            <div class="card-head">
-              <h2>Memória Persistente</h2>
-              <button id="mem-reindex-btn" class="chip-btn" type="button">Reindexar Vault</button>
-            </div>
-            <div id="mem-stats" class="muted mb-sm">--</div>
-            <div class="row-gap">
-              <input id="mem-search-input" class="input" type="search" placeholder="Buscar fatos ou notas do Obsidian..." />
-              <button id="mem-search-btn" class="btn btn-soft" type="button">Buscar</button>
-            </div>
-            <form id="mem-add-form" class="row-gap mt-sm">
-              <input id="mem-add-input" class="input" type="text" placeholder="Adicionar fato permanente..." />
-              <select id="mem-scope-select" class="input scope-select">
-                <option value="geral">Geral</option>
-                <option value="trabalho">Trabalho</option>
-                <option value="pessoal">Pessoal</option>
-              </select>
-              <button type="submit" class="btn btn-primary">+</button>
-            </form>
-            <div id="mem-facts-list" class="list-stack mt-sm"></div>
+        <!-- Grupo 5: Sistema, Rotinas e Aplicativos -->
+        <div class="section-block">
+          <div class="section-label">Sistema e rotinas</div>
+          <div class="btn-grid-2 mt-8">
+            <button class="btn-outline" data-routine="estudo" type="button">Rotina estudo</button>
+            <button class="btn-outline" data-routine="dev" type="button">Rotina dev</button>
+            <button class="btn-outline" data-routine="pesquisa" type="button">Rotina pesquisa</button>
+            <button class="btn-outline" id="btn-routine-undo" type="button">Desfazer layout</button>
+            <button class="btn-outline" id="btn-dnd" type="button">Não perturbe</button>
+            <button class="btn-outline" id="btn-weather" type="button">Clima</button>
+            <button class="btn-outline" id="btn-agents" type="button">Agentes de IA</button>
+            <button class="btn-outline danger" id="btn-lock-pc" type="button">Bloquear PC</button>
           </div>
+          <pre id="sys-output" class="raw-out hidden mt-8"></pre>
+
+          <details id="apps-details" class="disclosure mt-8">
+            <summary>Janelas abertas e aplicativos</summary>
+            <div class="disclosure-body stack-8">
+              <div class="head-actions">
+                <button id="open-apps-btn" class="btn-ghost" type="button">Listar abertas</button>
+              </div>
+              <pre id="open-apps-out" class="raw-out hidden"></pre>
+              <div class="search-row">
+                <input id="app-search-input" class="field" type="search" placeholder="Abrir aplicativo ou PWA…" />
+                <button id="app-search-btn" class="btn-outline" type="button">Buscar</button>
+              </div>
+              <div id="app-catalog-list" class="flat-list"></div>
+            </div>
+          </details>
         </div>
       </section>
 
-      <!-- ABA 5: AJUSTES -->
-      <section id="tab-settings" class="tab-panel" role="tabpanel">
-        <div class="card">
-          <div class="card-head"><h2>Conexão &amp; App</h2></div>
-          <div class="kv-list">
-            <div class="kv"><span>Dispositivo</span><strong id="set-device">--</strong></div>
-            <div class="kv"><span>Host PC</span><strong id="set-host">--</strong></div>
-            <div class="kv"><span>Origem atual</span><strong id="set-origin" class="mono">--</strong></div>
-            <div class="kv"><span>Tailscale HTTPS</span><strong id="set-tailscale">--</strong></div>
-            <div class="kv"><span>Modo instalado</span><strong id="set-standalone">--</strong></div>
+      <!-- CONFIG -->
+      <section id="panel-settings" class="panel hidden" role="tabpanel" aria-label="Configurações">
+        <div class="panel-head">
+          <h2>Configurações</h2>
+          <button id="cfg-save-btn" class="btn-outline accent" type="button">Salvar</button>
+        </div>
+
+        <div class="section-block">
+          <div class="section-label">Minerva Voz</div>
+          <div class="cfg-list">
+            <label class="cfg-row">
+              <span>Voz</span>
+              <select id="cfg-voice" class="field compact-select">
+                <option value="Kore">Kore</option>
+                <option value="Aoede">Aoede</option>
+                <option value="Puck">Puck</option>
+                <option value="Charon">Charon</option>
+                <option value="Fenrir">Fenrir</option>
+              </select>
+            </label>
+            <label class="cfg-row">
+              <span>Interromper falando (barge-in)</span>
+              <input id="cfg-barge" type="checkbox" class="check" />
+            </label>
+            <label class="cfg-row">
+              <span>Ativar só com "Minerva" isolada</span>
+              <input id="cfg-wake-iso" type="checkbox" class="check" />
+            </label>
+            <label class="cfg-row">
+              <span>Filtro biométrico de voz</span>
+              <input id="cfg-speaker" type="checkbox" class="check" />
+            </label>
+            <label class="cfg-row">
+              <span>Segurar botão para falar (PTT)</span>
+              <input id="cfg-ptt" type="checkbox" class="check" />
+            </label>
           </div>
-          <div class="row-gap mt-sm">
-            <button id="settings-install-btn" class="btn btn-primary hidden" type="button">Instalar como App</button>
-            <button id="settings-logout-btn" class="btn btn-danger" type="button">Desconectar</button>
+          <p id="cfg-status" class="meta-line mt-8"></p>
+        </div>
+
+        <div class="section-block">
+          <div class="section-label">Conexão e disponibilidade</div>
+          <div class="kv-list">
+            <div class="kv"><span>Dispositivo</span><strong id="set-device">—</strong></div>
+            <div class="kv"><span>Computador</span><strong id="set-host">—</strong></div>
+            <div class="kv"><span>HTTPS Tailscale</span><strong id="set-tailscale">—</strong></div>
+            <div class="kv"><span>Persistência (linger)</span><strong id="set-linger">—</strong></div>
+            <div class="kv"><span>Instalação</span><strong id="set-standalone">—</strong></div>
+          </div>
+          <div class="head-actions mt-12">
+            <button id="settings-install-btn" class="btn-solid hidden" type="button">Instalar aplicativo</button>
+            <button id="settings-logout-btn" class="btn-outline danger" type="button">Desconectar</button>
           </div>
         </div>
 
-        <div class="card">
-          <div class="card-head">
-            <h2>Preferências da Minerva Voz</h2>
-            <button id="cfg-save-btn" class="chip-btn chip-accent" type="button">Salvar</button>
+        <div class="section-block">
+          <div class="section-label">Log dos agentes</div>
+          <div id="agent-log-list" class="log-list">
+            <p class="meta-line">Sem registros recentes.</p>
           </div>
-          <div class="stack-sm">
-            <label class="label" for="cfg-voice">Voz ativa</label>
-            <select id="cfg-voice" class="input">
-              <option value="Kore">Kore</option>
-              <option value="Aoede">Aoede</option>
-              <option value="Puck">Puck</option>
-              <option value="Charon">Charon</option>
-              <option value="Fenrir">Fenrir</option>
-            </select>
-            <label class="toggle-row">
-              <span>Permitir interromper fala (barge-in)</span>
-              <input id="cfg-barge" type="checkbox" />
-            </label>
-            <label class="toggle-row">
-              <span>Ativar só com "Minerva" isolada</span>
-              <input id="cfg-wake-iso" type="checkbox" />
-            </label>
-            <label class="toggle-row">
-              <span>Filtro biométrico de voz (speaker gate)</span>
-              <input id="cfg-speaker" type="checkbox" />
-            </label>
-          </div>
-          <div id="cfg-status" class="muted mt-sm"></div>
         </div>
       </section>
     </main>
 
-    <!-- Navegação Inferior Nativa -->
-    <nav class="bottom-nav" aria-label="Navegação principal">
-      <button class="nav-btn active" data-tab="voice" type="button">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
-        <span>Voz</span>
+    <!-- Dock inferior (somente na aba Orbe — fiel a /voice) -->
+    <div id="orb-dock" class="dock">
+      <div id="error-banner" class="error-banner hidden" role="alert"></div>
+      <div id="steps-row" class="steps-row hidden"></div>
+      <div id="transcript-card" class="transcript-card hidden"></div>
+
+      <div class="controls-row">
+        <button id="mic-btn" class="mic-btn" type="button" aria-label="Alternar escuta">
+          <svg viewBox="0 0 16 16" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="5.75" y="2" width="4.5" height="7.5" rx="2.25" />
+            <path d="M3.5 7.75a4.5 4.5 0 0 0 9 0M8 12.25V14M6 14h4" />
+          </svg>
+        </button>
+
+        <form id="typed-form" class="typed">
+          <input id="typed-input" type="text" placeholder="Escrever para a Minerva…" autocomplete="off" />
+          <button id="send-btn" class="send-btn hidden" type="submit" aria-label="Enviar">
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 8h10M9 4l4 4-4 4" />
+            </svg>
+          </button>
+        </form>
+
+        <button id="interrupt-btn" class="icon-pill danger hidden" type="button">Parar</button>
+        <button id="new-chat-btn" class="icon-pill" type="button">Nova</button>
+      </div>
+    </div>
+
+    <!-- Barra de navegação inferior fixa -->
+    <nav class="bottom-nav" aria-label="Seções">
+      <button class="nav-btn active" data-tab="orb" type="button">
+        <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.5"/><circle cx="10" cy="10" r="2.2"/></svg>
+        <span>Orbe</span>
       </button>
-      <button class="nav-btn" data-tab="pc" type="button">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
-        <span>PC</span>
-      </button>
-      <button class="nav-btn" data-tab="whatsapp" type="button">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5Z"/></svg>
-        <span>WhatsApp</span>
+      <button class="nav-btn" data-tab="sessions" type="button">
+        <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h9A1.5 1.5 0 0 1 16 5.5v6A1.5 1.5 0 0 1 14.5 13H8l-4 3v-10.5Z"/></svg>
+        <span>Conversas</span>
       </button>
       <button class="nav-btn" data-tab="memory" type="button">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+        <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 15.5V4.8A1.8 1.8 0 0 1 6.3 3H15.5v14H6.3a1.8 1.8 0 0 0-1.8 1.8"/><path d="M4.5 15.5A1.8 1.8 0 0 1 6.3 13.7H15.5"/></svg>
         <span>Memória</span>
       </button>
+      <button class="nav-btn" data-tab="control" type="button">
+        <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h12M4 10h12M4 14h12"/><circle cx="7" cy="6" r="1.5" fill="#080d17"/><circle cx="13" cy="10" r="1.5" fill="#080d17"/><circle cx="9" cy="14" r="1.5" fill="#080d17"/></svg>
+        <span>Controle</span>
+      </button>
       <button class="nav-btn" data-tab="settings" type="button">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
-        <span>Ajustes</span>
+        <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="2.6"/><path d="M10 3v1.6M10 15.4V17M3 10h1.6M15.4 10H17M5.1 5.1l1.1 1.1M13.8 13.8l1.1 1.1M14.9 5.1l-1.1 1.1M6.2 13.8l-1.1 1.1"/></svg>
+        <span>Config</span>
       </button>
     </nav>
   </div>
 
-  <!-- Modal Tela Cheia -->
+  <!-- Modal tela cheia -->
   <div id="screen-modal" class="screen-modal hidden" role="dialog" aria-modal="true">
-    <button id="screen-modal-close" class="btn btn-soft modal-close" type="button">Fechar</button>
+    <button id="screen-modal-close" class="btn-outline modal-close" type="button">Fechar</button>
     <img id="screen-modal-img" alt="Tela do PC em tela cheia" />
   </div>
 

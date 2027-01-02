@@ -69,10 +69,13 @@ def test_manifest_is_isolated_from_open_webui(client: TestClient):
     assert data['scope'] == '/minerva-remote/'
     assert data['start_url'] == '/minerva-remote/'
     assert data['display'] == 'standalone'
-    assert data['name'] == 'Minerva Remote'
+    assert data['name'] == 'Minerva'
+    assert data['theme_color'] == '#080d17'
+    assert data['background_color'] == '#080d17'
     assert len(data['icons']) == 3
     for icon in data['icons']:
         assert icon['src'].startswith('/minerva-remote/icons/')
+        assert '?v=2' in icon['src']
 
 
 def test_index_redirect_and_sw_headers(client: TestClient):
@@ -97,6 +100,57 @@ def test_icons_valid_png_and_traversal_blocked(client: TestClient):
         assert res.content.startswith(b'\x89PNG\r\n\x1a\n')
     bad = client.get('/minerva-remote/icons/..%2Fapp.js')
     assert bad.status_code in (400, 404)
+
+
+def test_orb_js_and_inter_font_served(client: TestClient):
+    orb = client.get('/minerva-remote/orb.js')
+    assert orb.status_code == 200
+    assert 'MinervaOrb' in orb.text
+    font = client.get('/minerva-remote/fonts/Inter-Variable.ttf')
+    assert font.status_code == 200
+    assert len(font.content) > 100000
+
+
+def test_minerva_service_actions_and_confirmations(client: TestClient, isolated_devices: str):
+    headers = {'X-Minerva-Device-Token': isolated_devices}
+
+    # Subação inválida -> 400
+    bad = client.post(
+        '/minerva-remote/api/action',
+        headers=headers,
+        json={'action': 'minerva_service', 'params': {'action': 'destroy_everything'}},
+    )
+    assert bad.status_code == 400
+
+    # Parar pipeline / reiniciar backend exigem confirm: true
+    for sub in ('stop_pipeline', 'restart_backend'):
+        no_conf = client.post(
+            '/minerva-remote/api/action',
+            headers=headers,
+            json={'action': 'minerva_service', 'params': {'action': sub}},
+        )
+        assert no_conf.status_code == 400
+
+    # Status retorna dict
+    with patch.object(minerva_remote, '_services_status', return_value={'backend': 'active', 'linger': True}):
+        ok = client.post(
+            '/minerva-remote/api/action',
+            headers=headers,
+            json={'action': 'minerva_service', 'params': {'action': 'status'}},
+        )
+        assert ok.status_code == 200
+        assert ok.json()['result']['linger'] is True
+
+    # standby / pause encaminham para supervisor.send_cmd
+    with patch.object(voice.supervisor, 'send_cmd', new=AsyncMock(return_value=True)) as mock_cmd:
+        for sub, expected_cmd in (('standby', 'standby'), ('pause', 'pause'), ('wake', 'listen')):
+            res = client.post(
+                '/minerva-remote/api/action',
+                headers=headers,
+                json={'action': 'minerva_service', 'params': {'action': sub}},
+            )
+            assert res.status_code == 200
+            mock_cmd.assert_awaited_with({'cmd': expected_cmd})
 
 
 def test_api_requires_auth(client: TestClient, isolated_devices: str):

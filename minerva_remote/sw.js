@@ -1,13 +1,15 @@
-/* Service Worker exclusivo do Minerva Remote (escopo isolado /minerva-remote/). */
-const CACHE_NAME = 'minerva-remote-v1';
+/* Service Worker exclusivo da Minerva (/minerva-remote/, escopo isolado). */
+const CACHE_NAME = 'minerva-remote-v2';
 const SHELL_ASSETS = [
   '/minerva-remote/',
   '/minerva-remote/styles.css',
   '/minerva-remote/app.js',
+  '/minerva-remote/orb.js',
+  '/minerva-remote/fonts/Inter-Variable.ttf',
   '/minerva-remote/manifest.webmanifest',
-  '/minerva-remote/icons/icon-192.png',
-  '/minerva-remote/icons/icon-512.png',
-  '/minerva-remote/icons/icon-maskable-512.png',
+  '/minerva-remote/icons/icon-192.png?v=2',
+  '/minerva-remote/icons/icon-512.png?v=2',
+  '/minerva-remote/icons/icon-maskable-512.png?v=2',
 ];
 
 self.addEventListener('install', (event) => {
@@ -36,7 +38,21 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/minerva-remote/api/')) return;
   if (url.searchParams.has('remote_token')) return;
 
-  // Network-first para HTML/JS/CSS garantir sempre a versão mais recente; cache como fallback offline
+  // Fontes e ícones versionados: cache-first com fallback de rede
+  if (url.pathname.startsWith('/minerva-remote/fonts/') || url.searchParams.has('v')) {
+    event.respondWith(
+      caches.match(req).then((cached) => cached || fetch(req).then((res) => {
+        if (res && res.ok && res.type === 'basic') {
+          const clone = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
+        }
+        return res;
+      }))
+    );
+    return;
+  }
+
+  // HTML / JS / CSS / Manifest: network-first para refletir atualizações imediatamente
   event.respondWith(
     fetch(req)
       .then((res) => {
