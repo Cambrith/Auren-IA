@@ -75,19 +75,25 @@ MANIFEST: dict[str, Any] = {
     'categories': ['productivity', 'utilities'],
     'icons': [
         {
-            'src': '/minerva-remote/icons/icon-192.png?v=3',
+            'src': '/minerva-remote/icons/minerva-white-192.png',
             'sizes': '192x192',
             'type': 'image/png',
             'purpose': 'any',
         },
         {
-            'src': '/minerva-remote/icons/icon-512.png?v=3',
+            'src': '/minerva-remote/icons/minerva-white-512.png',
             'sizes': '512x512',
             'type': 'image/png',
             'purpose': 'any',
         },
         {
-            'src': '/minerva-remote/icons/icon-maskable-512.png?v=3',
+            'src': '/minerva-remote/icons/minerva-maskable-192.png',
+            'sizes': '192x192',
+            'type': 'image/png',
+            'purpose': 'maskable',
+        },
+        {
+            'src': '/minerva-remote/icons/minerva-maskable-512.png',
             'sizes': '512x512',
             'type': 'image/png',
             'purpose': 'maskable',
@@ -98,19 +104,40 @@ MANIFEST: dict[str, Any] = {
             'name': 'Orbe',
             'short_name': 'Orbe',
             'url': '/minerva-remote/#orb',
-            'icons': [{'src': '/minerva-remote/icons/icon-192.png?v=3', 'sizes': '192x192'}],
+            'icons': [
+                {
+                    'src': '/minerva-remote/icons/minerva-white-192.png',
+                    'sizes': '192x192',
+                    'type': 'image/png',
+                    'purpose': 'any',
+                }
+            ],
         },
         {
             'name': 'Controle',
             'short_name': 'Controle',
             'url': '/minerva-remote/#control',
-            'icons': [{'src': '/minerva-remote/icons/icon-192.png?v=3', 'sizes': '192x192'}],
+            'icons': [
+                {
+                    'src': '/minerva-remote/icons/minerva-white-192.png',
+                    'sizes': '192x192',
+                    'type': 'image/png',
+                    'purpose': 'any',
+                }
+            ],
         },
         {
             'name': 'Conversas',
             'short_name': 'Conversas',
             'url': '/minerva-remote/#sessions',
-            'icons': [{'src': '/minerva-remote/icons/icon-192.png?v=3', 'sizes': '192x192'}],
+            'icons': [
+                {
+                    'src': '/minerva-remote/icons/minerva-white-192.png',
+                    'sizes': '192x192',
+                    'type': 'image/png',
+                    'purpose': 'any',
+                }
+            ],
         },
     ],
 }
@@ -127,7 +154,7 @@ async def redirect_slash(request: Request):
     return RedirectResponse(url=target, status_code=307)
 
 
-@router.get('/')
+@router.api_route('/', methods=['GET', 'HEAD'])
 async def serve_index():
     path = STATIC_DIR / 'index.html'
     if not path.is_file():
@@ -135,7 +162,7 @@ async def serve_index():
     return FileResponse(path, media_type='text/html; charset=utf-8', headers={'Cache-Control': 'no-cache'})
 
 
-@router.get('/manifest.webmanifest')
+@router.api_route('/manifest.webmanifest', methods=['GET', 'HEAD'])
 async def serve_manifest():
     return JSONResponse(
         content=MANIFEST,
@@ -144,7 +171,7 @@ async def serve_manifest():
     )
 
 
-@router.get('/sw.js')
+@router.api_route('/sw.js', methods=['GET', 'HEAD'])
 async def serve_sw():
     path = STATIC_DIR / 'sw.js'
     if not path.is_file():
@@ -159,7 +186,7 @@ async def serve_sw():
     )
 
 
-@router.get('/styles.css')
+@router.api_route('/styles.css', methods=['GET', 'HEAD'])
 async def serve_css():
     path = STATIC_DIR / 'styles.css'
     if not path.is_file():
@@ -167,7 +194,7 @@ async def serve_css():
     return FileResponse(path, media_type='text/css; charset=utf-8', headers={'Cache-Control': 'no-cache'})
 
 
-@router.get('/app.js')
+@router.api_route('/app.js', methods=['GET', 'HEAD'])
 async def serve_js():
     path = STATIC_DIR / 'app.js'
     if not path.is_file():
@@ -175,7 +202,7 @@ async def serve_js():
     return FileResponse(path, media_type='application/javascript; charset=utf-8', headers={'Cache-Control': 'no-cache'})
 
 
-@router.get('/orb.js')
+@router.api_route('/orb.js', methods=['GET', 'HEAD'])
 async def serve_orb_js():
     path = STATIC_DIR / 'orb.js'
     if not path.is_file():
@@ -183,7 +210,7 @@ async def serve_orb_js():
     return FileResponse(path, media_type='application/javascript; charset=utf-8', headers={'Cache-Control': 'no-cache'})
 
 
-@router.get('/sound.js')
+@router.api_route('/sound.js', methods=['GET', 'HEAD'])
 async def serve_sound_js():
     path = STATIC_DIR / 'sound.js'
     if not path.is_file():
@@ -199,7 +226,7 @@ async def serve_inter_font():
     return FileResponse(path, media_type='font/ttf', headers={'Cache-Control': 'public, max-age=604800'})
 
 
-@router.get('/icons/{filename}')
+@router.api_route('/icons/{filename}', methods=['GET', 'HEAD'])
 async def serve_icon(filename: str):
     if not _SAFE_ICON_RE.match(filename):
         raise HTTPException(status_code=400, detail='Nome de ícone inválido')
@@ -210,7 +237,7 @@ async def serve_icon(filename: str):
         raise HTTPException(status_code=400, detail='Caminho inválido')
     if not path.is_file():
         raise HTTPException(status_code=404, detail='Ícone não encontrado')
-    return FileResponse(path, media_type='image/png', headers={'Cache-Control': 'public, max-age=86400'})
+    return FileResponse(path, media_type='image/png', headers={'Cache-Control': 'no-cache, must-revalidate'})
 
 
 # -- Helpers de sistema -------------------------------------------------------------------

@@ -159,7 +159,7 @@ button { cursor: pointer; }
   gap: 8px;
   min-width: 0;
 }
-.brand-icon { width: 22px; height: 22px; border-radius: 6px; flex-shrink: 0; }
+.brand-icon { width: 22px; height: 22px; flex-shrink: 0; }
 .wordmark {
   font-size: 12px;
   font-weight: 600;
